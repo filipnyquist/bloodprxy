@@ -1,0 +1,52 @@
+namespace bloodprxy
+
+test "CLI version help and unknown command report through capture" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let code: u8 = run_cli(["version"])
+        assert code == 0u8
+        let version_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert version_out == "bloodprxy 0.1.0\n"
+
+        std.sys.Stdio.Capture.clear_stdout()
+        let help_code: u8 = run_cli(["help"])
+        assert help_code == 0u8
+        let help_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert help_out.contains("bloodprxy ca init")
+        assert help_out.contains("bloodprxy tls-probe")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_code: u8 = run_cli(["nonsense"])
+        assert bad_code == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("unknown command")
+    }
+}
+
+test "CLI ca init show and mint work and refuse overwrite" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-cli")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.path.join(td.path(), "ca")
+        assert run_cli(["ca", "init", dir.clone()]) == 0u8
+        let init_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert init_out.contains("CA created in")
+        assert !init_out.contains("BEGIN PRIVATE KEY")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["ca", "show", dir.clone()]) == 0u8
+        let show_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert show_out.contains("ca.pem")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_cli(["ca", "mint", "localhost", dir.clone()]) == 0u8
+        let mint_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert mint_out.contains("minted leaf for localhost")
+        assert mint_out.contains("BEGIN CERTIFICATE")
+        assert !mint_out.contains("BEGIN PRIVATE KEY")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_cli(["ca", "init", dir.clone()]) == 1u8
+        let err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("Exists")
+    }
+}

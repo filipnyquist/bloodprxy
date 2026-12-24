@@ -1,0 +1,172 @@
+namespace bloodprxy
+
+const USAGE: str = "bloodprxy ${VERSION}\n\nUsage:\n  bloodprxy version\n  bloodprxy ca init [DATA_DIR]\n  bloodprxy ca show [DATA_DIR]\n  bloodprxy ca mint <host> [DATA_DIR]\n  bloodprxy tls-probe [--data-dir DIR] [--host HOST] [--port PORT]\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR\n"
+
+@derive(Eq)
+pub enum CliError {
+    Msg { text: str },
+}
+
+impl std.Show for CliError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            CliError.Msg { text } => s.push(text),
+        }
+    }
+}
+
+priv fn cli_msg(text: str) -> CliError {
+    CliError.Msg { text: text.clone() }
+}
+
+priv fn cli_write(text: str) -> () needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out(text)? } catch { e => fail cli_msg(std.text.show(e)) }
+}
+
+priv fn cli_load_config() -> Config needs { std.sys.Env } fails { CliError } {
+    try { Config.from_env()? } catch { e => fail cli_msg(std.text.show(e)) }
+}
+
+priv fn cli_run_ca(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    if args.len() < 2u64 { fail cli_msg("missing ca subcommand (init, show, mint)") }
+    let sub: str = args[1].clone()
+    if sub == "init" {
+        let dir: str = if args.len() >= 3u64 { args[2].clone() } else { cfg.data_dir.clone() }
+        let authority: CaAuthority = try {
+            init_ca(dir, cfg.ca_common_name, std.sys.Clock.wall(), cfg.ca_validity_days)?
+        } catch {
+            e => fail cli_msg(std.text.show(e))
+        }
+        cli_write("CA created in ${authority.dir}\ncertificate: ${authority.dir}/ca.pem\nprivate key: ${authority.dir}/ca.key (mode 0600, value hidden)\n")?
+        return 0u8
+    }
+    if sub == "show" {
+        let dir: str = if args.len() >= 3u64 { args[2].clone() } else { cfg.data_dir.clone() }
+        let authority: CaAuthority = try {
+            load_ca(dir)?
+        } catch {
+            e => fail cli_msg(std.text.show(e))
+        }
+        cli_write("CA directory: ${authority.dir}\ncertificate PEM: ${authority.dir}/ca.pem\ncertificate DER: ${authority.dir}/ca.der\nprivate key: ${authority.dir}/ca.key (mode 0600, value hidden)\n")?
+        return 0u8
+    }
+    if sub == "mint" {
+        if args.len() < 3u64 { fail cli_msg("missing host for 'ca mint <host>'") }
+        let host: str = args[2].clone()
+        let dir: str = if args.len() >= 4u64 { args[3].clone() } else { cfg.data_dir.clone() }
+        let authority: CaAuthority = try {
+            load_ca(dir)?
+        } catch {
+            e => fail cli_msg(std.text.show(e))
+        }
+        let leaf: LeafCert = try {
+            authority.mint_leaf(host, std.sys.Clock.wall(), cfg.leaf_validity_days)?
+        } catch {
+            e => fail cli_msg(std.text.show(e))
+        }
+        cli_write("minted leaf for ${leaf.host} (${leaf.cert_der.len()} DER bytes; private key hidden)\n")?
+        cli_write("certificate PEM:\n")?
+        try { std.sys.Stdio.write_out(leaf.cert_pem.view_of())? } catch { e => fail cli_msg(std.text.show(e)) }
+        return 0u8
+    }
+    fail cli_msg("unknown ca subcommand '${sub}' (expected init, show, mint)")
+}
+
+priv fn cli_run_probe(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let dir: str = cfg.data_dir.clone()
+    let host: str = "localhost"
+    let port: u16 = 8443u16
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag: str = args[i].clone()
+        if flag == "--data-dir" {
+            if i + 1u64 >= args.len() { fail cli_msg("--data-dir needs a value") }
+            dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--host" {
+            if i + 1u64 >= args.len() { fail cli_msg("--host needs a value") }
+            host = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--port" {
+            if i + 1u64 >= args.len() { fail cli_msg("--port needs a value") }
+            let parsed: u64 = try {
+                std.num.parse_u64(args[i + 1u64])?
+            } catch {
+                _ => fail cli_msg("--port must be a decimal number")
+            }
+            if parsed > 65535u64 { fail cli_msg("--port must be between 0 and 65535") }
+            port = parsed.to_u16()
+            i += 2u64
+        } else {
+            fail cli_msg("unknown tls-probe option '${flag}'")
+        }
+    }
+    let _authority: CaAuthority = try {
+        load_ca(dir)?
+    } catch {
+        e => fail cli_msg(std.text.show(e))
+    }
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 8i32 })?
+    } catch {
+        e => fail cli_msg(std.text.show(e))
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual_port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => fail cli_msg(std.text.show(e))
+    }
+    cli_write("bloodprxy TLS probe listening on 127.0.0.1:${actual_port}\nCA certificate: ${dir}/ca.pem\n")?
+    let summary: ProbeSummary = try {
+        serve_tls_once(listener, dir, host, std.sys.Clock.wall(), cfg.leaf_validity_days, "bloodprxy TLS probe ok\n")?
+    } catch {
+        e => fail cli_msg(std.text.show(e))
+    }
+    let alpn: str = match summary.alpn { Option.Some { value } => value, Option.None => "none" }
+    cli_write("probe ok: alpn=${alpn} request_bytes=${summary.request_bytes} response_bytes=${summary.response_bytes}\n")?
+    0u8
+}
+
+priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let cfg: Config = cli_load_config()?
+    if args.len() == 0u64 {
+        cli_write(USAGE)?
+        return 1u8
+    }
+    let cmd: str = args[0].clone()
+    if cmd == "version" || cmd == "--version" {
+        cli_write("bloodprxy ${VERSION}\n")?
+        return 0u8
+    }
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        cli_write(USAGE)?
+        return 0u8
+    }
+    if cmd == "ca" { return cli_run_ca(args, cfg)? }
+    if cmd == "tls-probe" { return cli_run_probe(args, cfg)? }
+    fail cli_msg("unknown command '${cmd}'; run 'bloodprxy help'")
+}
+
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    match try { cli_run(args)? } {
+        Result.Ok(code) => code,
+        Result.Err(e) => {
+            std.sys.Stdio.eprintln("bloodprxy: ${e}")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Random.Live,
+        std.sys.SystemStdio,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+    } {
+        run_cli(std.os.args())
+    }
+}

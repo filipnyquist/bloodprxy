@@ -1,0 +1,161 @@
+/// Loopback TLS 1.3 probe: accepts one TCP connection, terminates TLS with a freshly minted
+/// leaf certificate from the local CA, reads one HTTP/1.1 request, and writes a short response.
+///
+/// Blood TLS is early pre-alpha and unaudited; this is a validation harness, not a production
+/// server. The real proxy listener arrives in Phase 1.
+namespace bloodprxy
+
+@derive(Eq, Show)
+pub enum ProbeError {
+    Ca(str),
+    Cert(str),
+    Random(str),
+    Net(str),
+    Tls(str),
+    Http(str),
+}
+
+@derive(Eq, Show)
+pub struct ProbeSummary {
+    pub alpn: Option<str>
+    pub request_bytes: u64
+    pub response_bytes: u64
+}
+
+priv fn probe_has_head_end(b: [u8]) -> bool {
+    if b.len < 4u64 { return false }
+    for i in 0..b.len - 3u64 {
+        if b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn serve_tls_once(
+    listener: std.os.Fd,
+    ca_dir: str,
+    host: str,
+    now: std.time.Timestamp,
+    validity_days: u64,
+    body: str,
+) -> ProbeSummary needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { ProbeError } {
+    let authority: CaAuthority = try {
+        load_ca(ca_dir)?
+    } catch {
+        e => fail ProbeError.Ca(std.text.show(e))
+    }
+    let leaf: LeafCert = try {
+        authority.mint_leaf(host, now, validity_days)?
+    } catch {
+        e => fail ProbeError.Ca(std.text.show(e))
+    }
+    let identity: tls.ServerIdentity = try {
+        leaf.identity()?
+    } catch {
+        e => fail ProbeError.Cert(std.text.show(e))
+    }
+    let server: tls.TlsServer = try {
+        tls.TlsServer.from_config(tls.ServerConfig {
+            identities: [identity],
+            fallback: Option.Some { value: 0u64 },
+            alpn: ["http/1.1"],
+        })?
+    } catch {
+        e => fail ProbeError.Cert(std.text.show(e))
+    }
+    let fd: std.os.Fd = try {
+        std.sys.Net.accept(listener)?
+    } catch {
+        e => {
+            server.close()
+            fail ProbeError.Net(std.text.show(e))
+        }
+    }
+    let raw_seed: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        e => {
+            server.close()
+            std.sys.Net.close_quiet(move fd)
+            fail ProbeError.Random(std.text.show(e))
+        }
+    }
+    let seed: [u8; 32] = tls.array32(raw_seed.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw_seed)
+    let hs: tls.io.Handshake = tls.io.Handshake.server_manual(server, move fd, seed)
+    server.close()
+    let stream: tls.io.Stream = loop (cur: tls.io.Handshake = hs) {
+        let drive: tls.io.Drive = try {
+            cur.advance()?
+        } catch {
+            e => fail ProbeError.Tls(std.text.show(e))
+        }
+        match drive {
+            .Waiting { hs: next } => continue(next),
+            .Open { stream } => break stream,
+        }
+    }
+    let alpn: Option<str> = stream.alpn()
+    let request: std.bytes.Bytes = std.bytes.Bytes.new()
+    let stream: tls.io.Stream = loop (cur: tls.io.Stream = stream, tries: u64 = 0u64) {
+        if tries >= 200u64 {
+            cur.close()
+            fail ProbeError.Http("request head timed out")
+        }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let (next, flow) = cur.read(mut chunk)
+        match flow {
+            .Moved { .. } => {
+                request.push_bytes(chunk.view_of())
+                if probe_has_head_end(request.view_of()) { break next }
+                continue(next, tries + 1u64)
+            }
+            .Ended => {
+                next.close()
+                fail ProbeError.Http("client closed before request head ended")
+            }
+            .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, tries + 1u64)
+            }
+            .Failed { error } => {
+                next.close()
+                fail ProbeError.Tls(std.text.show(error))
+            }
+        }
+    }
+    let request_bytes: u64 = request.len()
+    let response: std.bytes.Bytes = std.bytes.Bytes.new()
+    response.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ")
+    response.push_u64(body.len)
+    response.push_str("\r\nConnection: close\r\n\r\n")
+    response.push_str(body)
+    let response_bytes: u64 = response.len()
+    let stream: tls.io.Stream = loop (cur: tls.io.Stream = stream, at: u64 = 0u64, tries: u64 = 0u64) {
+        if at >= response_bytes { break cur }
+        if tries >= 200u64 {
+            cur.close()
+            fail ProbeError.Tls("response write timed out")
+        }
+        let (next, flow) = cur.write(response.view_of()[at..])
+        match flow {
+            .Moved { n } => continue(next, at + n, tries + 1u64),
+            .Blocked => {
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, at, tries + 1u64)
+            }
+            .Ended => {
+                next.close()
+                fail ProbeError.Tls("client closed during response")
+            }
+            .Failed { error } => {
+                next.close()
+                fail ProbeError.Tls(std.text.show(error))
+            }
+        }
+    }
+    let shutdown: tls.io.Shutdown = stream.shutdown_write()
+    let _ = tls.io.Shutdown.close(move shutdown)
+    ProbeSummary { alpn: alpn, request_bytes: request_bytes, response_bytes: response_bytes }
+}

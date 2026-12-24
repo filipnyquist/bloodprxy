@@ -1,0 +1,82 @@
+# Blood upstream candidates
+
+Improvements discovered while building `bloodprxy` that belong in Blood's own standard packages
+(`std/` or `pkg/`). Nothing here has been applied to the Blood checkout; each entry is scoped so it
+can become a focused PR against `anomalyco/blood`.
+
+## Candidate 1 — `pkg/tls`: expose ClientHello SNI peek
+
+**Where:** `pkg/tls` (`handshake/server_wire.blood` already contains `srv_read_server_name`).
+
+**Problem:** A MITM proxy must choose which minted leaf certificate to load before completing a
+TLS server handshake. `tls.ServerConfig` takes a fixed `identities` list and an optional `fallback`,
+so a proxy that knows only `CONNECT host:port` can create a one-identity `TlsServer` for that host,
+but cannot react to a ClientHello whose SNI differs (or to a `CONNECT` to an IP whose SNI names a
+host). Today downstream code would have to duplicate ClientHello parsing, including record
+framing, fragmentation, and extension bounds.
+
+**Suggested API:** a pure, capability-free helper (name TBD) in `pkg/tls` that inspects buffered
+TLS records and returns one of `NeedMore`, `Some(ServerName)` or `Refused`, e.g.
+`tls.client_hello_sni(rx: [u8]) -> SniPeek` with `SniPeek` covering incomplete/malformed/absent.
+It must reuse the existing strict `ServerName` and extension checks and impose the same size
+bounds as the handshake.
+
+**Tests:** reuse existing ClientHello fixtures in `pkg/tls/handshake_server_cursor_tests.blood`;
+cover fragmented ClientHello, missing SNI, malformed extension lengths, non-ASCII names and
+oversized records.
+
+## Candidate 2 — `pkg/tls/io`: clean-close convenience
+
+**Where:** `pkg/tls/io/stream.blood`.
+
+**Problem:** `Stream.close` deliberately aborts and closes the descriptor without sending
+`close_notify`. A downstream server or client that writes a response and then calls
+`Stream.close` causes the peer to observe TLS truncation (`Flow.Failed { error: Truncated }`), which
+is easy to miss because the method name reads like a normal close. We hit this in the Phase 0
+loopback probe and had to call `Stream.shutdown_write` + `Shutdown.close` instead.
+
+**Suggested API:** either add `Stream.finish(move s: Stream) needs { std.sys.Net }` that queues
+`close_notify`, drains best-effort, and closes (matching the common one-shot case of
+`shutdown_write` + `Shutdown.close`), or rename/document `close` as an abort at the API level
+(`close_abort`). Keep `close_notify`/`shutdown_write` for callers that need the socket afterwards.
+
+**Tests:** extend `pkg/tls/io/stream_tests.blood`: one side writes bytes then calls the new clean
+close; the peer reads the bytes and reaches `Flow.Ended` (not `Failed`), without a close timeout.
+
+## Candidate 3 — `pkg/http` WebSocket server state machine
+
+**Where:** `pkg/http` (`websocket.blood` has codec + upgrade helpers; `client/ws_client.blood`
+has a sans-I/O client).
+
+**Problem:** `bloodprxy` must terminate WebSocket connections on the client side to capture and
+intercept frames. Today it can reuse `ws_encode_frame`/`ws_decode_frame` and the upgrade response
+helper, but there is no `WsServer` state machine mirroring `WsClient` (handshake validation,
+fragmentation/reassembly, control-frame rules, close handshake, UTF-8 validation).
+
+**Suggested API:** a `WsServer` alongside `WsClient` with `connect_into` equivalent taking a
+validated HTTP upgrade request, `receive`, `send_text`/`send_binary`/`ping`/`pong`/`close`, and
+shared `WsEvent`/`WsMessage`/`WsClose` types, reusing the existing codec. Add optional
+`Sec-WebSocket-Extensions` refusal by default.
+
+**Tests:** mirror `pkg/http/ws_client_tests.blood` in both roles, including fragmented messages,
+interleaved pings, invalid UTF-8, masked client frames, and close-code validation.
+
+## Candidate 4 — `pkg/http/h2`: CONNECT and RFC 8441 Extended CONNECT
+
+**Where:** `pkg/http/h2` (`recv.blood` declines CONNECT with `501`; `fields.blood` refuses to
+serialize CONNECT; `H2Socket` has no tunnel stream mode).
+
+**Problem:** HTTP/2 forward-proxy semantics need stream-scoped CONNECT (RFC 9113 §8.5) and
+WebSocket over HTTP/2 needs Extended CONNECT with `:protocol websocket` (RFC 8441). Ordinary
+request/response H2 streams already work, so this is specifically for CONNECT streams and
+h2-tunneled WebSockets.
+
+**Suggested API:** allow the H2 server and client to open a CONNECT stream with a validated
+`:authority` (and optional `:protocol`, `:scheme`, `:path`), expose the stream as a bidirectional
+byte stream with `H2StreamEvent::Data`/`send_data` and correct END_STREAM/RST_STREAM
+(`CONNECT_ERROR`) mapping, and advertise/require `SETTINGS_ENABLE_CONNECT_PROTOCOL` when extended
+CONNECT is enabled.
+
+**Tests:** add wire-level tests in `pkg/http/h2_stream_tests.blood` for classic CONNECT
+(`:scheme`/`:path` rejected), extended CONNECT gating on the setting, data both directions, half
+close, reset, and connection flow-control accounting for tunnel streams.

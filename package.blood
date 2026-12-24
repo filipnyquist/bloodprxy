@@ -1,0 +1,21 @@
+Package {
+    name: "bloodprxy"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodprxy.main"
+    caps: [.Clock, .Fs, .Net, .Random, .Stdio, .Env]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep {
+            name: "clickhouse"
+            source: .Git { url: "https://github.com/filipnyquist/bloodhouse.git", tag: "v0.7.0" }
+            caps: [.Clock, .Fs, .Net, .Random]
+        }
+    ]
+    batches: [
+        Batch { name: "bloodprxy", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+}

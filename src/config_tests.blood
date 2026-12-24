@@ -1,0 +1,62 @@
+namespace bloodprxy
+
+test "config defaults stay loopback-only" {
+    let c: Config = Config.default()
+    assert c.data_dir == ".bloodprxy"
+    assert c.proxy_addr == "127.0.0.1:8080"
+    assert c.admin_addr == "127.0.0.1:8081"
+    assert c.ca_common_name == "bloodprxy local CA"
+    assert c.ca_validity_days == 365u64
+    assert c.leaf_validity_days == 30u64
+}
+
+test "config reads BLOODPROXY_DATA and address overrides from the environment" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("BLOODPROXY_DATA", "/var/lib/bloodprxy"),
+        ("BLOODPROXY_PROXY_ADDR", "127.0.0.1:9090"),
+        ("BLOODPROXY_ADMIN_ADDR", "127.0.0.1:9091"),
+    ])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let c: Config = Config.from_env()?
+        assert c.data_dir == "/var/lib/bloodprxy"
+        assert c.proxy_addr == "127.0.0.1:9090"
+        assert c.admin_addr == "127.0.0.1:9091"
+    }
+}
+
+test "config ignores empty environment overrides" {
+    let env: std.sys.EnvMap = std.sys.EnvMap.from([
+        ("BLOODPROXY_DATA", ""),
+        ("BLOODPROXY_PROXY_ADDR", ""),
+    ])?
+    provide { std.sys.Env.Fixed(move env) } {
+        let c: Config = Config.from_env()?
+        assert c.data_dir == ".bloodprxy"
+        assert c.proxy_addr == "127.0.0.1:8080"
+    }
+}
+
+test "config data_path joins under the data directory" {
+    let c: Config = Config { data_dir: "/tmp/bp data" }
+    assert c.data_path("ca.pem") == "/tmp/bp data/ca.pem"
+}
+
+test "config validation refuses empty names and zero validity" {
+    let empty_dir: bool = try {
+        let _ = Config { data_dir: "" }.validate()?
+        false
+    } catch { ConfigError.EmptyDataDir => true, err => fail err }
+    let empty_cn: bool = try {
+        let _ = Config { ca_common_name: "" }.validate()?
+        false
+    } catch { ConfigError.EmptyCommonName => true, err => fail err }
+    let zero_leaf: bool = try {
+        let _ = Config { leaf_validity_days: 0u64 }.validate()?
+        false
+    } catch { ConfigError.ZeroLeafValidity => true, err => fail err }
+    let zero_ca: bool = try {
+        let _ = Config { ca_validity_days: 0u64 }.validate()?
+        false
+    } catch { ConfigError.ZeroCaValidity => true, err => fail err }
+    assert empty_dir && empty_cn && zero_leaf && zero_ca
+}

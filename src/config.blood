@@ -1,0 +1,54 @@
+/// Proxy configuration. Data-only so tests and future config-file loaders share one type.
+namespace bloodprxy
+
+pub const VERSION: str = "0.1.0"
+pub const DEFAULT_DATA_DIR: str = ".bloodprxy"
+pub const DEFAULT_PROXY_ADDR: str = "127.0.0.1:8080"
+pub const DEFAULT_ADMIN_ADDR: str = "127.0.0.1:8081"
+pub const DEFAULT_CA_COMMON_NAME: str = "bloodprxy local CA"
+pub const DEFAULT_CA_VALIDITY_DAYS: u64 = 365u64
+pub const DEFAULT_LEAF_VALIDITY_DAYS: u64 = 30u64
+
+@derive(Eq, Show, Copy)
+pub enum ConfigError {
+    EmptyDataDir,
+    EmptyCommonName,
+    ZeroCaValidity,
+    ZeroLeafValidity,
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub data_dir: str = DEFAULT_DATA_DIR
+    pub proxy_addr: str = DEFAULT_PROXY_ADDR
+    pub admin_addr: str = DEFAULT_ADMIN_ADDR
+    pub ca_common_name: str = DEFAULT_CA_COMMON_NAME
+    pub ca_validity_days: u64 = DEFAULT_CA_VALIDITY_DAYS
+    pub leaf_validity_days: u64 = DEFAULT_LEAF_VALIDITY_DAYS
+}
+
+pub fn Config.default() -> Config {
+    Config {}
+}
+
+/// Reads only non-empty `BLOODPROXY_*` overrides from the active environment.
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
+    let base: Config = Config.default()
+    let data_dir: str = std.sys.Env.var_non_empty("BLOODPROXY_DATA") ?? base.data_dir.clone()
+    let proxy_addr: str = std.sys.Env.var_non_empty("BLOODPROXY_PROXY_ADDR") ?? base.proxy_addr.clone()
+    let admin_addr: str = std.sys.Env.var_non_empty("BLOODPROXY_ADMIN_ADDR") ?? base.admin_addr.clone()
+    let cfg: Config = Config { data_dir: data_dir, proxy_addr: proxy_addr, admin_addr: admin_addr }
+    cfg.validate()?
+    cfg
+}
+
+pub fn Config.validate(c: Config) fails { ConfigError } {
+    if c.data_dir.len == 0u64 { fail ConfigError.EmptyDataDir }
+    if c.ca_common_name.len == 0u64 { fail ConfigError.EmptyCommonName }
+    if c.ca_validity_days == 0u64 { fail ConfigError.ZeroCaValidity }
+    if c.leaf_validity_days == 0u64 { fail ConfigError.ZeroLeafValidity }
+}
+
+pub fn Config.data_path(c: Config, relative: str) -> str {
+    std.path.join(c.data_dir, relative)
+}

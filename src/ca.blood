@@ -1,0 +1,230 @@
+/// Local P-256 certificate authority and per-host leaf minting for the MITM proxy.
+///
+/// Blood TLS/X.509 is early pre-alpha and unaudited; do not use this in production. The CA
+/// private key is stored raw in `<dir>/ca.key` with mode 0600 and is never rendered by `Show`.
+namespace bloodprxy
+
+pub const CA_DER_FILE: str = "ca.der"
+pub const CA_PEM_FILE: str = "ca.pem"
+pub const CA_KEY_FILE: str = "ca.key"
+
+@derive(Eq, Show)
+pub enum CaError {
+    Exists,
+    Missing,
+    Io(str),
+    Cert(str),
+    InvalidHost,
+    InvalidValidity,
+    Random,
+}
+
+pub struct CaAuthority {
+    pub dir: str
+    pub cert_der: Vec<u8>
+    pub cert_pem: Vec<u8>
+    priv key: [u8; 32]
+}
+
+impl std.Show for CaAuthority {
+    fn show(x: Self, mut s: str) {
+        s.push("CaAuthority { dir: \"")
+        s.push(x.dir)
+        s.push("\", cert_der_len: ")
+        s.push_u64(x.cert_der.len())
+        s.push(", cert_pem_len: ")
+        s.push_u64(x.cert_pem.len())
+        s.push(", key: <REDACTED> }")
+    }
+}
+
+pub struct LeafCert {
+    pub host: str
+    pub cert_der: Vec<u8>
+    pub cert_pem: Vec<u8>
+    pub key_pem: Vec<u8>
+}
+
+impl std.Show for LeafCert {
+    fn show(x: Self, mut s: str) {
+        s.push("LeafCert { host: \"")
+        s.push(x.host)
+        s.push("\", cert_der_len: ")
+        s.push_u64(x.cert_der.len())
+        s.push(", cert_pem_len: ")
+        s.push_u64(x.cert_pem.len())
+        s.push(", key_pem: <REDACTED> }")
+    }
+}
+
+/// Builds a `tls.ServerIdentity` for this leaf (leaf cert + PKCS#8 key, one SAN name).
+pub fn LeafCert.identity(l: LeafCert) -> tls.ServerIdentity fails { tls.ServerConfigError } {
+    tls.ServerIdentity.from_pem(l.cert_pem.view_of(), l.key_pem.view_of(), [l.host.clone()])?
+}
+
+priv fn ca_io(e: std.sys.IoError) -> CaError {
+    CaError.Io(std.text.show(e))
+}
+
+priv fn ca_cert_error(e: tls.CertWriteError) -> CaError {
+    match e {
+        tls.CertWriteError.BadHost => CaError.InvalidHost,
+        tls.CertWriteError.InvalidValidity => CaError.InvalidValidity,
+        _ => CaError.Cert("certificate issuance refused"),
+    }
+}
+
+priv fn ca_write_secret(path: str, bytes: [u8]) needs { std.sys.Fs } fails { CaError } {
+    let op: std.path.OsPath = std.path.OsPath.from_str(path)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(op, std.sys.OpenHow.CreateNew, 384u32)?
+    } catch {
+        e => fail ca_io(e)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, bytes)? } catch { e => fail ca_io(e) }
+}
+
+priv fn random_scalar() -> [u8; 32] needs { std.sys.Random } fails { CaError } {
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 64u64 { fail CaError.Random }
+        let raw: Vec<u8> = try { std.sys.Random.bytes(32u64)? } catch { _ => fail CaError.Random }
+        let scalar: [u8; 32] = tls.array32(raw.view_of())
+        std.crypto.Wipe.wipe_in_place(mut raw)
+        if tls.p256_scalar_valid(scalar) { break scalar }
+        continue(attempt + 1u64)
+    }
+}
+
+priv fn random_serial() -> [u8; 16] needs { std.sys.Random } fails { CaError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch { _ => fail CaError.Random }
+    let serial: [u8; 16] = [0; 16]
+    for i in 0..16u64 { serial[i] = raw[i] }
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    let any: bool = false
+    for i in 0..16u64 { if serial[i] != 0u8 { any = true } }
+    if !any { serial[15] = 1u8 }
+    serial
+}
+
+priv fn validity_window(now: std.time.Timestamp, days: u64) -> tls.CertValidity fails { CaError } {
+    if days == 0u64 || days > 3650u64 { fail CaError.InvalidValidity }
+    let span_ns: i64 = days.to_i64() * 86_400_000_000_000i64
+    let skew_ns: i64 = 300_000_000_000i64
+    let not_before_ns: i64 = if now.ns > skew_ns { now.ns - skew_ns } else { now.ns }
+    tls.CertValidity {
+        not_before: std.time.Timestamp { ns: not_before_ns },
+        not_after: std.time.Timestamp { ns: now.ns + span_ns },
+    }
+}
+
+/// Creates a new P-256 CA under `dir`; refuses to overwrite any existing CA file.
+pub fn init_ca(
+    dir: str,
+    common_name: str,
+    now: std.time.Timestamp,
+    validity_days: u64,
+) -> CaAuthority needs { std.sys.Fs, std.sys.Random } fails { CaError } {
+    let cfg: Config = Config { data_dir: dir.clone() }
+    let der_path: str = cfg.data_path(CA_DER_FILE)
+    let pem_path: str = cfg.data_path(CA_PEM_FILE)
+    let key_path: str = cfg.data_path(CA_KEY_FILE)
+    let dir_exists: bool = try { std.sys.Fs.exists(dir)? } catch { e => fail ca_io(e) }
+    if !dir_exists {
+        try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch { e => fail ca_io(e) }
+    }
+    let exists_der: bool = try { std.sys.Fs.exists(der_path)? } catch { e => fail ca_io(e) }
+    let exists_pem: bool = try { std.sys.Fs.exists(pem_path)? } catch { e => fail ca_io(e) }
+    let exists_key: bool = try { std.sys.Fs.exists(key_path)? } catch { e => fail ca_io(e) }
+    if exists_der || exists_pem || exists_key { fail CaError.Exists }
+    let validity: tls.CertValidity = validity_window(now, validity_days)?
+    let key: [u8; 32] = random_scalar()?
+    let serial: [u8; 16] = random_serial()?
+    let cert_der: Vec<u8> = try {
+        tls.cert_ca_p256(tls.CertAuthority {
+            common_name: common_name.clone(),
+            key: key,
+            serial: serial,
+            validity: validity,
+        })?
+    } catch {
+        e => fail ca_cert_error(e)
+    }
+    let cert_pem: Vec<u8> = tls.cert_pem(cert_der.view_of())
+    try { std.sys.Fs.write(der_path, cert_der)? } catch { e => fail ca_io(e) }
+    try { std.sys.Fs.write(pem_path, cert_pem)? } catch { e => fail ca_io(e) }
+    ca_write_secret(key_path, key)?
+    let authority: CaAuthority = CaAuthority { dir: dir.clone(), cert_der: cert_der, cert_pem: cert_pem, key: key }
+    std.crypto.Wipe.wipe_in_place(mut key)
+    authority
+}
+
+/// Loads an existing CA from `dir`; fails `Missing` when any CA file is absent.
+pub fn load_ca(dir: str) -> CaAuthority needs { std.sys.Fs } fails { CaError } {
+    let cfg: Config = Config { data_dir: dir.clone() }
+    let der_path: str = cfg.data_path(CA_DER_FILE)
+    let pem_path: str = cfg.data_path(CA_PEM_FILE)
+    let key_path: str = cfg.data_path(CA_KEY_FILE)
+    let has_der: bool = try { std.sys.Fs.exists(der_path)? } catch { e => fail ca_io(e) }
+    let has_pem: bool = try { std.sys.Fs.exists(pem_path)? } catch { e => fail ca_io(e) }
+    let has_key: bool = try { std.sys.Fs.exists(key_path)? } catch { e => fail ca_io(e) }
+    if !(has_der && has_pem && has_key) { fail CaError.Missing }
+    let cert_der: Vec<u8> = try { std.sys.Fs.read(der_path)? } catch { e => fail ca_io(e) }
+    let cert_pem: Vec<u8> = try { std.sys.Fs.read(pem_path)? } catch { e => fail ca_io(e) }
+    let raw_key: Vec<u8> = try { std.sys.Fs.read(key_path)? } catch { e => fail ca_io(e) }
+    if raw_key.len() != 32u64 {
+        std.crypto.Wipe.wipe_in_place(mut raw_key)
+        fail CaError.Cert("CA key file must be 32 bytes")
+    }
+    let key: [u8; 32] = tls.array32(raw_key.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw_key)
+    if !tls.p256_scalar_valid(key) {
+        std.crypto.Wipe.wipe_in_place(mut key)
+        fail CaError.Cert("CA key is not a valid P-256 scalar")
+    }
+    let _ca = try {
+        tls.Cert.parse_anchor(cert_der.view_of())?
+    } catch {
+        _ => {
+            std.crypto.Wipe.wipe_in_place(mut key)
+            fail CaError.Cert("CA certificate is invalid")
+        }
+    }
+    CaAuthority { dir: dir.clone(), cert_der: cert_der, cert_pem: cert_pem, key: key }
+}
+
+/// Mints a fresh P-256 leaf certificate + key for `host`, valid for `validity_days`.
+pub fn CaAuthority.mint_leaf(
+    a: CaAuthority,
+    host: str,
+    now: std.time.Timestamp,
+    validity_days: u64,
+) -> LeafCert needs { std.sys.Random } fails { CaError } {
+    let validity: tls.CertValidity = validity_window(now, validity_days)?
+    let leaf_key: [u8; 32] = random_scalar()?
+    let serial: [u8; 16] = random_serial()?
+    let cert_der: Vec<u8> = try {
+        tls.cert_leaf_p256(host, validity, a.cert_der.view_of(), a.key, leaf_key, serial)?
+    } catch {
+        e => {
+            std.crypto.Wipe.wipe_in_place(mut leaf_key)
+            fail ca_cert_error(e)
+        }
+    }
+    let key_pem: Vec<u8> = try {
+        tls.p256_pkcs8_pem(leaf_key)?
+    } catch {
+        _ => {
+            std.crypto.Wipe.wipe_in_place(mut leaf_key)
+            fail CaError.Cert("leaf key encoding refused")
+        }
+    }
+    std.crypto.Wipe.wipe_in_place(mut leaf_key)
+    let cert_pem: Vec<u8> = tls.cert_pem(cert_der.view_of())
+    LeafCert {
+        host: host.clone(),
+        cert_der: cert_der,
+        cert_pem: cert_pem,
+        key_pem: key_pem,
+    }
+}

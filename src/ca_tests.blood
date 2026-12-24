@@ -1,0 +1,153 @@
+namespace bloodprxy
+
+priv const CA_TEST_NOW: std.time.Timestamp = std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 }
+
+priv fn ca_test_leaf_spans(leaf: LeafCert) -> Vec<std.bytes.Span> {
+    [std.bytes.Span { off: 0u32, len: leaf.cert_der.len().to_u32() }]
+}
+
+test "init_ca creates a private P-256 CA and load_ca round-trips" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-ca")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.path.join(td.path(), "ca")
+        let a: CaAuthority = init_ca(dir, "bloodprxy test CA", CA_TEST_NOW, 365u64)?
+        assert a.dir == dir
+        let cert_pem_path: str = std.path.join(dir, "ca.pem")
+        let cert_der_path: str = std.path.join(dir, "ca.der")
+        let key_path: str = std.path.join(dir, "ca.key")
+        assert std.sys.Fs.exists(cert_pem_path)?
+        assert std.sys.Fs.exists(cert_der_path)?
+        assert std.sys.Fs.exists(key_path)?
+        let ca_cert: tls.Cert = tls.Cert.parse_anchor(a.cert_der.view_of())?
+        assert ca_cert.ca
+        let loaded: CaAuthority = load_ca(dir)?
+        assert loaded.cert_der == a.cert_der
+        assert loaded.cert_pem == a.cert_pem
+        let key_bytes: Vec<u8> = std.sys.Fs.read(key_path)?
+        assert key_bytes.len() == 32u64
+        if !(std.os.target() is .Windows) {
+            let st: std.sys.Stat = std.sys.Fs.stat(key_path)?
+            assert (st.mode & 0o777u16) == 0o600u16
+        }
+    }
+}
+
+test "init_ca refuses an existing CA without changing files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-ca-exists")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.path.join(td.path(), "ca")
+        let _first: CaAuthority = init_ca(dir, "bloodprxy test CA", CA_TEST_NOW, 365u64)?
+        let cert_path: str = std.path.join(dir, "ca.pem")
+        let before: Vec<u8> = std.sys.Fs.read(cert_path)?
+        let refused: bool = try {
+            let _ = init_ca(dir, "another CA", CA_TEST_NOW, 365u64)?
+            false
+        } catch {
+            CaError.Exists => true,
+            err => fail err,
+        }
+        assert refused
+        assert std.sys.Fs.read(cert_path)? == before
+    }
+}
+
+test "minted DNS leaf verifies under the CA and builds a TLS server identity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-leaf-dns")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.path.join(td.path(), "ca")
+        let _created: CaAuthority = init_ca(dir, "bloodprxy test CA", CA_TEST_NOW, 365u64)?
+        let a: CaAuthority = load_ca(dir)?
+        let leaf: LeafCert = a.mint_leaf("api.example.test", CA_TEST_NOW, 30u64)?
+        let roots: tls.TrustStore = tls.TrustStore.from_pem(a.cert_pem.view_of())?
+        let _verified = tls.verify_server_chain(
+            roots,
+            leaf.cert_der.view_of(),
+            ca_test_leaf_spans(leaf),
+            tls.ServerName.parse("api.example.test")?,
+            CA_TEST_NOW,
+        )?
+        let parsed: tls.Cert = tls.Cert.parse(leaf.cert_der.view_of())?
+        assert parsed.san is Option.Some { .. }
+        let identity: tls.ServerIdentity = tls.ServerIdentity.from_pem(
+            leaf.cert_pem.view_of(),
+            leaf.key_pem.view_of(),
+            ["api.example.test"],
+        )?
+        identity.wipe()
+    }
+}
+
+test "minted IP leaf verifies only for its literal address" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-leaf-ip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.path.join(td.path(), "ca")
+        let a: CaAuthority = init_ca(dir, "bloodprxy test CA", CA_TEST_NOW, 365u64)?
+        let leaf: LeafCert = a.mint_leaf("192.0.2.20", CA_TEST_NOW, 30u64)?
+        let roots: tls.TrustStore = tls.TrustStore.from_pem(a.cert_pem.view_of())?
+        let _verified = tls.verify_server_chain(
+            roots,
+            leaf.cert_der.view_of(),
+            ca_test_leaf_spans(leaf),
+            tls.ServerName.parse("192.0.2.20")?,
+            CA_TEST_NOW,
+        )?
+        let wrong: bool = try {
+            let _ = tls.verify_server_chain(
+                roots,
+                leaf.cert_der.view_of(),
+                ca_test_leaf_spans(leaf),
+                tls.ServerName.parse("192.0.2.21")?,
+                CA_TEST_NOW,
+            )?
+            false
+        } catch {
+            tls.CertRejected { fault, .. } => fault == tls.CertError.NameMismatch,
+            tls.BadServerName { .. } => false,
+        }
+        assert wrong
+    }
+}
+
+test "mint_leaf refuses bad hosts and zero validity without leaking keys" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-leaf-bad")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.path.join(td.path(), "ca")
+        let a: CaAuthority = init_ca(dir, "bloodprxy test CA", CA_TEST_NOW, 365u64)?
+        let bad_host: bool = try {
+            let _ = a.mint_leaf("*.example.test", CA_TEST_NOW, 30u64)?
+            false
+        } catch {
+            CaError.InvalidHost => true,
+            err => fail err,
+        }
+        let empty_host: bool = try {
+            let _ = a.mint_leaf("", CA_TEST_NOW, 30u64)?
+            false
+        } catch {
+            CaError.InvalidHost => true,
+            err => fail err,
+        }
+        let zero_days: bool = try {
+            let _ = a.mint_leaf("api.example.test", CA_TEST_NOW, 0u64)?
+            false
+        } catch {
+            CaError.InvalidValidity => true,
+            err => fail err,
+        }
+        assert bad_host
+        assert empty_host
+        assert zero_days
+        let leaf: LeafCert = a.mint_leaf("api.example.test", CA_TEST_NOW, 30u64)?
+        let shown_ca: str = std.text.show(a)
+        let shown_leaf: str = std.text.show(leaf)
+        assert shown_ca.contains("REDACTED")
+        assert !shown_ca.contains("BEGIN PRIVATE KEY")
+        assert shown_leaf.contains("REDACTED")
+        assert !shown_leaf.contains("BEGIN PRIVATE KEY")
+    }
+}
