@@ -22,6 +22,7 @@ A request-catching HTTP(S) / `CONNECT` intercepting proxy written in [Blood](htt
 - **ClickHouse export:** async batched exporter using the bloodhouse native protocol client and connection pool; auto-creates the `bloodprxy_flows` table, with export status/rows shown in the UI and `/api/status`.
 - **Own logging & history:** every captured flow is appended as JSON to `<data-dir>/flows.jsonl` and restored into the UI on startup (last 2,000 flows); history can be cleared from the UI/API, and captured traffic can be exported as HAR 1.2 (`/api/export/har`). Operational state and errors are visible through the status API/UI and stderr.
 - **Web UI:** traffic history with filtering/search and a request/response inspector, Intercept queue, Repeater, Rules, Scope, MCP overview, and Settings/CA download. Live updates use SSE (`/events`).
+- **Native desktop addon:** standalone `bloodprxy-desktop` binary built with Blood `pkg/ui` (GPU-rendered native window, no embedded browser). It connects to a running proxy's admin listener over HTTP for live traffic history and flow inspection, replay overrides, interception toggles with forward/drop, rewrite-rule management, and server/scope settings.
 - **MCP server:** stateless MCP `2026-07-28` Streamable HTTP `POST /mcp` (plus `initialize` compatibility for older clients) with tools, resources, resource templates, subscriptions, prompts, and `GET /mcp` SSE resource-update notifications; `bloodprxy mcp-stdio` bridges newline-delimited stdio JSON-RPC to the running proxy, including admin Basic auth via `--admin-auth`/`BLOODPROXY_ADMIN_AUTH`.
 - **Access control:** optional HTTP Basic auth on the proxy listener (`--proxy-auth USER:PASS` / `BLOODPROXY_AUTH`, HTTP/2 requests, CONNECT, and h2c) and on the admin UI/REST/SSE/MCP (`--admin-auth USER:PASS` / `BLOODPROXY_ADMIN_AUTH`).
 - **Upstream proxy chaining:** `--upstream-proxy [http://][USER:PASS@]HOST:PORT` / `BLOODPROXY_UPSTREAM_PROXY` tunnels all upstream traffic (HTTP, HTTPS MITM, HTTP/2, WebSocket, replays, and raw CONNECT targets) through an upstream HTTP proxy using CONNECT, with optional Basic proxy authentication (credentials redacted from logs/status).
@@ -77,9 +78,12 @@ curl --http2 -x http://127.0.0.1:8080 http://example.test/
 # MCP over stdio (bridges to the running proxy's Streamable HTTP endpoint)
 export BLOODPROXY_ADMIN_ADDR=127.0.0.1:8081
 bloodprxy mcp-stdio
+
+# Native desktop addon (built separately from desktop/)
+/tmp/bloodprxy-desktop --admin-addr 127.0.0.1:8081
 ```
 
-Environment variables: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_ADMIN_ADDR`, `BLOODPROXY_CLICKHOUSE_URL`, `BLOODPROXY_UPSTREAM_CA`.
+Environment variables: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_ADMIN_ADDR`, `BLOODPROXY_CLICKHOUSE_URL`, `BLOODPROXY_UPSTREAM_CA`; the desktop addon also reads `BLOODPROXY_ADMIN_ADDR` and `BLOODPROXY_ADMIN_AUTH`.
 
 ### MCP
 
@@ -126,6 +130,28 @@ Bodies are captured up to 256 KiB per direction; `req_truncated`/`resp_truncated
 
 The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints, SSE live updates, `/ca.pem`, and `/mcp`. Set `--admin-auth USER:PASS` (or `BLOODPROXY_ADMIN_AUTH`) to require HTTP Basic auth on admin endpoints; SSE clients can alternatively pass `?token=<base64(user:pass)>`. Keep it on loopback when unauthenticated or put a TLS reverse proxy in front.
 
+## Desktop addon
+
+`desktop/` is a standalone Blood package for a native desktop frontend that attaches to a running proxy in server mode. It keeps the proxy process unchanged and talks only to the admin HTTP API (`/api/status`, `/api/flows`, `/api/rules`, `/api/intercept`, `/api/scope`, `/api/replay`); use it on the same machine or point it at a remote admin listener.
+
+```sh
+cd desktop
+blood pkg lock        # fetch pinned ui / ui.app packages on first build
+blood build bloodprxy.desktop.main -o /tmp/bloodprxy-desktop
+/tmp/bloodprxy-desktop --admin-addr 127.0.0.1:8081 [--admin-auth USER:PASS]
+```
+
+On Linux the Blood UI toolkit needs Clang 19+, a Vulkan driver, `wgpu-native` v29, and development packages for Wayland, XCB, xkbcommon, FreeType, HarfBuzz, and Fontconfig (see `pkg/ui/README.md` in the Blood checkout for the `BLOOD_CC` setup when `wgpu-native` is not in the system search path). macOS uses Xcode Command Line Tools 16.3+; Windows is experimental. A build without the renderer still compiles and runs headless tests, but the window returns exit code `2`.
+
+| | |
+| --- | --- |
+| ![Desktop history](docs/screenshots/desktop-history.png) | ![Desktop intercept](docs/screenshots/desktop-intercept.png) |
+| Traffic history and flow inspector with replay overrides | Intercept queue with toggles and forward/drop actions |
+| ![Desktop rules](docs/screenshots/desktop-rules.png) | ![Desktop server](docs/screenshots/desktop-server.png) |
+| Rewrite rules and creation form | Server status, capture scope, and TLS passthrough |
+
+The desktop process runs the admin poller in a background task and the UI in the main thread, so network stalls do not freeze the window. Admin authentication uses the same Basic credentials as the web UI. The link is plain HTTP; keep it on loopback or wrap it in a TLS tunnel, and enable `--admin-auth` if the admin port is reachable by others.
+
 ## Known limits / roadmap
 
 - **HTTP/2 scope:** HTTP/2 is accepted over TLS (`h2`, ALPN), as cleartext prior knowledge (`h2c`), and via bodyless HTTP/1.1 `Upgrade: h2c` requests on the proxy listener (the upgrade request is injected as stream 1; upgrade requests with a body fall back to an HTTP/1.1 response), and plain HTTP upstreams still use HTTP/1.1. When an upstream proxy is configured, all targets are reached with CONNECT through it (including plain HTTP), so the upstream proxy must permit CONNECT to the target ports. Classic HTTP/2 `CONNECT` is a raw TCP tunnel (`kind=connect`, no inner TLS MITM). RFC 8441 extended `CONNECT` (`:protocol websocket`) works to both HTTP/1.1 WebSocket origins and HTTP/2 extended-CONNECT origins (`kind=ws`, frames captured). Other extended CONNECT protocols tunnel raw bytes to `:authority`. On the concurrent fast path (no rules or interception configured), regular streams are scheduled concurrently. Upstream HTTP/2 connections are multiplexed per active downstream connection and returned to a **global idle pool shared across client connections and HTTP/2 workers**; idle connections are reused across downstream sessions (the pool is capped at 128 idle connections), concurrently busy connections are supplemented with new upstream connections, stale idle connections are detected with a readiness poll (including peer FIN/EOF) and dropped, and all idle connections are closed at shutdown. Upstream HTTP/1.1 connections likewise use a **global pool shared by the HTTP/1.1 proxy workers and the HTTP/2 fast path** (capped at 128 idle connections): idle keep-alive connections are reused across client connections and streams, extra connections are opened for concurrent work, stale pooled connections are detected with the same readiness probe and retried once on the HTTP/1.1 path, and all idle connections are closed at shutdown. Enabling rules or interception switches to the sequential full-featured path, and CONNECT/WebSocket tunnels still run synchronously, holding the downstream connection while open. HTTP/1.1 upstream streams run concurrently and use the global HTTP/1.1 pool on the transparent fast path; rule/interception requests and upgrade/tunnel requests fall back to the sequential one-shot path (closing the client connection). HTTP/1.1 clients to HTTPS origins still use `http/1.1` upstream. `bloodprxy` works around `http.H2Conn` lacking CONNECT/`:protocol` with a frame-level shim (`src/h2wire.blood`); see the upstream candidate notes.
@@ -134,6 +160,7 @@ The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints,
 - **Response interception:** body-rewriting rules (`replace_body`, `find_replace_body`) buffer the response up to 16 MiB so they can rewrite the complete body. Fixed-length, chunked, close-delimited, and SSE replies without body-rewrite rules pause only the headers (`response-headers`) and then stream their body incrementally; typing a replacement body during header intercept sends it as a complete replacement response. Request interception buffers the full request body; rules/interception also switch request forwarding from raw transparent pass-through to normalized rebuilding.
 - **WebSocket interception:** per-frame edit/drop/forward is available for both directions (toggle client/server WS frames in the Intercept tab). Frames are intercepted individually rather than reassembling fragmented messages, and edited payloads are treated as UTF-8 text (binary edits use lossy text).
 - **MCP:** `POST /mcp` answers JSON for clients that accept `application/json` and an SSE `event: message` frame when the client only accepts `text/event-stream`. `GET /mcp` opens a stateless SSE stream that emits `notifications/resources/updated` for URIs registered with `resources/subscribe`/`resources/unsubscribe`; any captured-state change notifies every subscribed URI rather than tracking per-resource changes. `subscriptions/listen` and `server/discover` are minimal.
+- **Desktop addon:** the native frontend covers live history/detail, replay overrides, intercept toggles with forward/drop, rules create/delete, and scope/status editing. Inline header/body editing of paused intercepts and rules-toggle updates are still done from the web UI or MCP; desktop `rules` and `scope` refresh through the admin API. It polls the admin API (status checks every 400 ms, UI sampling every 160 ms) rather than holding an SSE connection, and requires a local Blood UI native toolchain for a visible window. An external Blood package build of `pkg/ui` currently needs the `-fno-gnu-inline-asm` workaround documented in the upstream candidates notes.
 - **Storage:** local flow store is in memory plus `flows.jsonl`; startup restores at most the last 2,000 valid flow lines, and clearing history truncates `flows.jsonl`. Rules, scope, TLS passthrough, and intercept toggles persist in `state.json`; listen addresses, CA settings, auth credentials, ClickHouse, and upstream-proxy settings come from CLI flags/environment on each start.
 - **Transparency:** raw request/response head and body-framing pass-through applies to HTTP/1.1 requests without active rules/interception for the relevant direction; edited/rules-intercepted responses and H2/h2c conversions necessarily serialize headers. HTTP/1.1 clients can keep their proxy connection alive across multiple requests on the transparent fast path, and pooled upstream HTTP/1.1 connections are reused globally across client connections and HTTP/2 fast-path streams (including for connection-reuse smuggling chains). Requests with rules/interception, `Upgrade`, or other fallback paths close the client connection after one response. Lenient request parsing still requires CRLFCRLF head termination, and a TE-chunked request body must be decodable by Blood's chunked decoder to be forwarded.
 
@@ -168,6 +195,13 @@ src/admin.blood             # built-in web UI/API/SSE/MCP HTTP server
 src/mcp.blood               # MCP dispatch, tools/resources/prompts, stdio bridge
 src/export.blood            # bloodhouse ClickHouse exporter
 src/main.blood              # CLI
+desktop/                    # standalone native desktop addon package (Blood pkg/ui)
+desktop/src/client.blood    # admin HTTP client and base64/url helpers
+desktop/src/worker.blood    # background admin poller and action executor
+desktop/src/bridge.blood    # shared worker/UI command and snapshot bridge
+desktop/src/model.blood     # admin API JSON models and request payloads
+desktop/src/state.blood     # desktop reducer/state
+desktop/src/draw.blood      # native GPU UI layout (History, Intercept, Rules, Server)
 docs/                       # ADR, plan, upstream PR candidates, screenshots
 ```
 

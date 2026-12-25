@@ -1,0 +1,186 @@
+/// Shared worker-to-UI bridge for the standalone desktop frontend.
+namespace bloodprxy.desktop
+
+pub struct UiCommand {
+    pub kind: str = ""
+    pub id: u64 = 0u64
+    pub payload: str = ""
+    pub a: str = ""
+    pub b: str = ""
+    pub c: str = ""
+    pub flag1: bool = false
+    pub flag2: bool = false
+    pub flag3: bool = false
+    pub flag4: bool = false
+    pub flag5: bool = false,
+}
+
+pub struct DesktopShared {
+    pub revision: u64 = 0u64,
+    pub meta_rev: u64 = 0u64,
+    pub connected: bool = false,
+    pub error: str = "",
+    pub status_json: str = "",
+    pub flows_json: str = "",
+    pub rules_json: str = "",
+    pub intercept_json: str = "",
+    pub scope_json: str = "",
+    pub detail_id: u64 = 0u64,
+    pub detail_json: str = "",
+    pub detail_loaded: bool = false,
+    pub action_rev: u64 = 0u64,
+    pub action_ok: bool = true,
+    pub action_msg: str = "",
+    pub commands: Vec<UiCommand> = [],
+    pub stop: bool = false,
+}
+
+pub struct BusDelta {
+    pub revision: u64,
+    pub meta_rev: u64,
+    pub connected: bool,
+    pub error: str,
+    pub status_json: str,
+    pub flows_json: str,
+    pub rules_json: str,
+    pub intercept_json: str,
+    pub scope_json: str,
+    pub detail_id: u64,
+    pub detail_json: str,
+    pub detail_loaded: bool,
+    pub action_rev: u64,
+    pub action_ok: bool,
+    pub action_msg: str,
+}
+
+pub fn bus_new() -> std.sync.Shared<std.sync.Mutex<DesktopShared>> {
+    std.sync.Shared.new_mutex<DesktopShared>(DesktopShared {})
+}
+
+pub fn bus_push(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>, move cmd: UiCommand) {
+    std.sync.Shared.with_mutex<DesktopShared, ()>(bus, |mut st: DesktopShared| {
+        st.commands.push(move cmd)
+    })
+}
+
+pub fn bus_request_stop(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>) {
+    std.sync.Shared.with_mutex<DesktopShared, ()>(bus, |mut st: DesktopShared| {
+        st.stop = true
+    })
+}
+
+pub fn bus_stop_requested(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>) -> bool {
+    std.sync.Shared.with_mutex<DesktopShared, bool>(bus, |mut st: DesktopShared| -> bool { st.stop })
+}
+
+pub fn bus_take_cmd(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>) -> Option<UiCommand> {
+    std.sync.Shared.with_mutex<DesktopShared, Option<UiCommand>>(bus, |mut st: DesktopShared| -> Option<UiCommand> {
+        match st.commands.try_remove(0u64) {
+            Option.Some { value: c } => Option.Some { value: move c },
+            Option.None => Option.None,
+        }
+    })
+}
+
+pub fn bus_poll(
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    seen_rev: u64,
+    seen_meta: u64,
+    seen_action: u64,
+) -> Option<BusDelta> {
+    std.sync.Shared.with_mutex<DesktopShared, Option<BusDelta>>(bus, |mut st: DesktopShared| -> Option<BusDelta> {
+        if st.revision == seen_rev && st.meta_rev == seen_meta && st.action_rev == seen_action {
+            return Option.None
+        }
+        Option.Some { value: BusDelta {
+            revision: st.revision,
+            meta_rev: st.meta_rev,
+            connected: st.connected,
+            error: st.error.clone(),
+            status_json: st.status_json.clone(),
+            flows_json: st.flows_json.clone(),
+            rules_json: st.rules_json.clone(),
+            intercept_json: st.intercept_json.clone(),
+            scope_json: st.scope_json.clone(),
+            detail_id: st.detail_id,
+            detail_json: st.detail_json.clone(),
+            detail_loaded: st.detail_loaded,
+            action_rev: st.action_rev,
+            action_ok: st.action_ok,
+            action_msg: st.action_msg.clone(),
+        } }
+    })
+}
+
+pub fn bus_set_connection(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>, connected: bool, error: str) {
+    std.sync.Shared.with_mutex<DesktopShared, ()>(bus, |mut st: DesktopShared| {
+        if st.connected != connected || st.error != error {
+            st.connected = connected
+            st.error = error.clone()
+            st.meta_rev += 1u64
+        }
+    })
+}
+
+pub fn bus_set_status(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>, status_json: str) {
+    std.sync.Shared.with_mutex<DesktopShared, ()>(bus, |mut st: DesktopShared| {
+        if st.status_json != status_json {
+            st.meta_rev += 1u64
+        }
+    })
+}
+
+pub fn bus_set_data(
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    status_json: str,
+    flows_json: str,
+    rules_json: str,
+    intercept_json: str,
+    scope_json: str,
+) {
+    std.sync.Shared.with_mutex<DesktopShared, ()>(bus, |mut st: DesktopShared| {
+        st.connected = true
+        st.error = ""
+        st.status_json = status_json.clone()
+        st.flows_json = flows_json.clone()
+        st.rules_json = rules_json.clone()
+        st.intercept_json = intercept_json.clone()
+        st.scope_json = scope_json.clone()
+        st.revision += 1u64
+    })
+}
+
+pub fn bus_set_status_only(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>, status_json: str) {
+    std.sync.Shared.with_mutex<DesktopShared, ()>(bus, |mut st: DesktopShared| {
+        if st.status_json != status_json {
+            st.status_json = status_json.clone()
+            st.meta_rev += 1u64
+        }
+    })
+}
+
+pub fn bus_set_detail(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>, id: u64, detail_json: str) {
+    std.sync.Shared.with_mutex<DesktopShared, ()>(bus, |mut st: DesktopShared| {
+        st.detail_id = id
+        st.detail_json = detail_json.clone()
+        st.detail_loaded = true
+        st.revision += 1u64
+    })
+}
+
+pub fn bus_clear_detail(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>) {
+    std.sync.Shared.with_mutex<DesktopShared, ()>(bus, |mut st: DesktopShared| {
+        st.detail_id = 0u64
+        st.detail_json = ""
+        st.detail_loaded = false
+        st.revision += 1u64
+    })
+}
+
+pub fn bus_note(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>, ok: bool, msg: str) {
+    std.sync.Shared.with_mutex<DesktopShared, ()>(bus, |mut st: DesktopShared| {
+        st.action_ok = ok
+        st.action_msg = msg.clone()
+        st.action_rev += 1u64
+    })
+}

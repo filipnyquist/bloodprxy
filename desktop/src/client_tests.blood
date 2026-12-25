@@ -1,0 +1,29 @@
+namespace bloodprxy.desktop
+
+test "desktop HTTP response parsing handles status and body" {
+    let raw: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+    let r: HttpReply = parse_http_response(std.bytes.of_str(raw).view_of())
+    assert r.error.len == 0u64 && r.status == 200u16 && r.body == "{\"ok\":true}"
+    let bad: HttpReply = parse_http_response(std.bytes.of_str("not http").view_of())
+    assert bad.error.len > 0u64 && bad.status == 0u16
+    let s500: HttpReply = parse_http_response(std.bytes.of_str("HTTP/1.1 500 Internal\r\n\r\nboom").view_of())
+    assert s500.status == 500u16 && s500.body == "boom"
+}
+
+test "desktop URL encoding and admin address normalization" {
+    assert url_encode("a b/c?d=e&f") == "a%20b%2Fc%3Fd%3De%26f"
+    assert normalize_admin_addr("http://127.0.0.1:8081/") == "127.0.0.1:8081"
+    assert normalize_admin_addr(" 127.0.0.1:8081 ") == "127.0.0.1:8081"
+    assert base64_token("user:pass") == "dXNlcjpwYXNz"
+}
+
+test "desktop models decode admin payloads" {
+    let st: StatusView = std.json.decode<StatusView>("{\"flows\":3,\"version\":9,\"proxy_addr\":\"127.0.0.1:8080\",\"clickhouse\":\"disabled\"}") ?? fail std.NotFound {}
+    assert st.flows == 3u64 && st.version == 9u64 && st.proxy_addr == "127.0.0.1:8080"
+    let fl: FlowList = std.json.decode<FlowList>("{\"total\":1,\"version\":2,\"flows\":[{\"id\":7,\"method\":\"GET\",\"host\":\"example.test\",\"path\":\"/x\",\"status\":200}]}") ?? fail std.NotFound {}
+    assert fl.total == 1u64 && fl.flows.len() == 1u64 && fl.flows[0u64].id == 7u64 && fl.flows[0u64].status == 200u16
+    let ic: InterceptView = std.json.decode<InterceptView>("{\"enabled\":true,\"pause_requests\":true,\"items\":[{\"id\":4,\"phase\":\"request\",\"method\":\"POST\",\"path\":\"/p\"}]}") ?? fail std.NotFound {}
+    assert ic.enabled && ic.pause_requests && ic.items.len() == 1u64 && ic.items[0u64].id == 4u64
+    let parts: Vec<str> = split_csv(" a.test, ,b.test ")
+    assert parts.len() == 2u64 && parts[0u64] == "a.test" && parts[1u64] == "b.test"
+}

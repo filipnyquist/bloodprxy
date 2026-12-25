@@ -1,0 +1,71 @@
+/// Standalone native desktop frontend for a running bloodprxy admin server.
+namespace bloodprxy.desktop
+
+const MAIN_USAGE: str = "bloodprxy-desktop [--admin-addr HOST:PORT] [--admin-auth USER:PASS]\n\nConnects to a running `bloodprxy proxy` admin listener and renders live traffic, interception,\nrules, and scope settings with the native Blood UI toolkit.\n\nEnvironment: BLOODPROXY_ADMIN_ADDR, BLOODPROXY_ADMIN_AUTH\n"
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    let env_addr: str = std.sys.Env.var_non_empty("BLOODPROXY_ADMIN_ADDR") ?? "127.0.0.1:8081"
+    let env_auth: str = std.sys.Env.var_non_empty("BLOODPROXY_ADMIN_AUTH") ?? ""
+    let admin_addr: str = env_addr
+    let admin_auth: str = env_auth
+    let args: Vec<str> = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let flag: str = args[i].clone()
+        if flag == "--help" || flag == "-h" {
+            let _wrote: bool = try { std.sys.Stdio.write_out(MAIN_USAGE)?; true } catch { std.sys.IoError { .. } => false }
+            return 0u8
+        }
+        if flag == "--admin-addr" && i + 1u64 < args.len() {
+            admin_addr = normalize_admin_addr(args[i + 1u64].clone())
+            i += 2u64
+        } else if flag == "--admin-auth" && i + 1u64 < args.len() {
+            admin_auth = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            std.sys.Stdio.eprintln("bloodprxy-desktop: unknown option '${flag}' (see --help)")
+            return 2u8
+        }
+    }
+    let cleaned_addr: str = normalize_admin_addr(admin_addr)
+    let parse_res: Result<std.sys.SocketAddr, str> = try {
+        Result.Ok(std.sys.SocketAddr.parse(cleaned_addr)?)
+    } catch {
+        e => Result.Err("${e}")
+    }
+    match parse_res {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: msg } => {
+            std.sys.Stdio.eprintln("bloodprxy-desktop: bad admin address '${cleaned_addr}': ${msg}")
+            return 2u8
+        }
+    }
+    let token: str = if admin_auth.len > 0u64 { base64_token(admin_auth) } else { "" }
+    let bus: std.sync.Shared<std.sync.Mutex<DesktopShared>> = bus_new()
+    let state: AppState = AppState { admin_addr: cleaned_addr.clone() }
+    let rc: u8 = 2u8
+    provide { ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let worker = fork { desktop_worker(cleaned_addr.clone(), token.clone(), bus.share()) }
+            let r = ui.app.Runner.open<ui.app.Main, Msg>()
+            defer r.close()
+            let opened: bool = false
+            while r.next(
+                mut state,
+                |_s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>| {
+                    sh.window(ui.app.MAIN, "bloodprxy desktop", 1320.0, 840.0)
+                    sh.every("desktop_poll", std.time.millis(160i64), Msg.Tick)
+                },
+                |_w: ui.app.Main, s: AppState, mut v: ui.View<Msg>| { draw(s, mut v) },
+                |mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>| { update(mut s, move msg, mut cmds, bus) },
+            ) {
+                if r.is_open(ui.app.MAIN) { opened = true }
+            }
+            bus_request_stop(bus)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
+            rc = if opened { 0u8 } else { 2u8 }
+        }
+        std.sync.Shared.release_mutex(move bus)
+    }
+    rc
+}

@@ -1,0 +1,20 @@
+/// Native desktop frontend addon (`bloodprxy-desktop`): connects to a running bloodprxy admin
+/// server over HTTP and renders live traffic, interception, rules, and server status with the
+/// GPU-backed Blood UI toolkit.
+Package {
+    name: "bloodprxy.desktop"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodprxy.desktop.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Stdio, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    batches: [
+        Batch { name: "desktop", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+}

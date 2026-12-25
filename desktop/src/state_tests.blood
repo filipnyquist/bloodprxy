@@ -1,0 +1,39 @@
+namespace bloodprxy.desktop
+
+test "desktop update applies polled admin snapshots and queues actions" {
+    let bus = bus_new()
+    bus_set_data(
+        bus,
+        "{\"flows\":2,\"version\":7,\"proxy_addr\":\"127.0.0.1:8080\",\"admin_addr\":\"127.0.0.1:8081\",\"clickhouse\":\"disabled\"}",
+        "{\"total\":2,\"version\":7,\"flows\":[{\"id\":2,\"method\":\"POST\",\"host\":\"api.test\",\"path\":\"/v1\",\"status\":201},{\"id\":1,\"method\":\"GET\",\"host\":\"example.test\",\"path\":\"/\",\"status\":200}]}",
+        "{\"rules\":[{\"id\":1,\"name\":\"Block admin\",\"phase\":\"request\",\"action\":\"block\",\"match_path\":\"/admin\",\"status\":451}]}",
+        "{\"enabled\":true,\"pause_requests\":true,\"items\":[{\"id\":5,\"phase\":\"request\",\"method\":\"GET\",\"host\":\"example.test\",\"path\":\"/secret\",\"headers\":\"Host: example.test\"}]}",
+        "{\"scope\":[\"*.test\"],\"tls_passthrough\":[\"pinned.test\"]}",
+    )
+    bus_note(bus, true, "Refreshed")
+    let state = AppState { admin_addr: "127.0.0.1:8081" }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut state, Msg.Tick, mut cmds, bus)
+    assert state.connected && state.flows.len() == 2u64 && state.flows_total == 2u64
+    assert state.flows[0u64].id == 2u64 && state.flows[0u64].status == 201u16
+    assert state.rules.len() == 1u64 && state.rules[0u64].name == "Block admin"
+    assert state.intercept.enabled && state.intercept.pause_requests && state.intercept.items.len() == 1u64
+    assert state.selected_intercept == 5u64
+    assert state.scope_text == "*.test" && state.passthrough_text == "pinned.test"
+    assert state.status.version == 7u64 && state.toast == "Refreshed" && state.toast_ok
+
+    update(mut state, Msg.Tab(2u64), mut cmds, bus)
+    assert state.tab == 2u64
+    update(mut state, Msg.Query("api"), mut cmds, bus)
+    update(mut state, Msg.ToggleIntercept(0u64), mut cmds, bus)
+    update(mut state, Msg.CreateRule, mut cmds, bus)
+    let c1: UiCommand = match bus_take_cmd(bus) { Option.Some { value: v } => v, Option.None => UiCommand {} }
+    assert c1.kind == "filters" && c1.a == "api"
+    let c2: UiCommand = match bus_take_cmd(bus) { Option.Some { value: v } => v, Option.None => UiCommand {} }
+    assert c2.kind == "toggle" && c2.payload.contains("\"enabled\":false")
+    let c3: UiCommand = match bus_take_cmd(bus) { Option.Some { value: v } => v, Option.None => UiCommand {} }
+    assert c3.kind == "rule_create" && c3.payload.contains("\"action\":\"block\"")
+    let none_left = bus_take_cmd(bus)
+    assert none_left is Option.None
+    std.sync.Shared.release_mutex(move bus)
+}

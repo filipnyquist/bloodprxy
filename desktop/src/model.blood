@@ -1,0 +1,206 @@
+/// JSON shapes mirroring the bloodprxy admin API (kept local so the desktop addon stays standalone).
+namespace bloodprxy.desktop
+
+@derive(std.Json)
+pub struct FlowList {
+    pub total: u64 = 0u64
+    pub version: u64 = 0u64
+    pub flows: Vec<FlowSummary> = []
+}
+
+@derive(std.Json)
+pub struct FlowSummary {
+    pub id: u64 = 0u64
+    pub started_ms: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub method: str = ""
+    pub scheme: str = "http"
+    pub host: str = ""
+    pub port: u16 = 80u16
+    pub path: str = "/"
+    pub protocol: str = "http/1.1"
+    pub status: u16 = 0u16
+    pub kind: str = "http"
+    pub tls: bool = false
+    pub req_body_len: u64 = 0u64
+    pub resp_body_len: u64 = 0u64
+    pub error: str = ""
+    pub mcp: bool = false
+    pub mcp_tool: str = ""
+    pub source: str = "proxy"
+    pub parent_id: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct FlowView {
+    pub id: u64 = 0u64
+    pub started_ms: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub method: str = ""
+    pub scheme: str = "http"
+    pub host: str = ""
+    pub port: u16 = 80u16
+    pub path: str = "/"
+    pub protocol: str = "http/1.1"
+    pub tls: bool = false
+    pub alpn: str = ""
+    pub status: u16 = 0u16
+    pub req_headers: str = ""
+    pub req_body: str = ""
+    pub req_body_len: u64 = 0u64
+    pub req_truncated: bool = false
+    pub resp_headers: str = ""
+    pub resp_body: str = ""
+    pub resp_body_len: u64 = 0u64
+    pub resp_truncated: bool = false
+    pub error: str = ""
+    pub kind: str = "http"
+    pub source: str = "proxy"
+    pub parent_id: u64 = 0u64
+    pub mcp: bool = false
+    pub mcp_method: str = ""
+    pub mcp_tool: str = ""
+    pub req_content_type: str = ""
+    pub resp_content_type: str = ""
+    pub request_line: str = ""
+    pub matched_rule: str = ""
+    pub client: str = ""
+}
+
+@derive(std.Json)
+pub struct RulesList {
+    pub rules: Vec<RuleView> = []
+}
+
+@derive(std.Json)
+pub struct RuleView {
+    pub id: u64 = 0u64
+    pub name: str = ""
+    pub enabled: bool = true
+    pub phase: str = "request"
+    pub match_host: str = ""
+    pub match_method: str = ""
+    pub match_path: str = ""
+    pub action: str = "block"
+    pub header_name: str = ""
+    pub header_value: str = ""
+    pub find: str = ""
+    pub replace: str = ""
+    pub status: u16 = 0u16
+}
+
+@derive(std.Json)
+pub struct InterceptItemView {
+    pub id: u64 = 0u64
+    pub phase: str = "request"
+    pub method: str = ""
+    pub host: str = ""
+    pub path: str = ""
+    pub status: u16 = 0u16
+    pub headers: str = ""
+    pub body: str = ""
+    pub resolved: bool = false
+    pub created_ms: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct InterceptView {
+    pub enabled: bool = false
+    pub pause_requests: bool = false
+    pub pause_responses: bool = false
+    pub pause_ws_client: bool = false
+    pub pause_ws_server: bool = false
+    pub items: Vec<InterceptItemView> = []
+}
+
+@derive(std.Json)
+pub struct ScopeView {
+    pub scope: Vec<str> = []
+    pub tls_passthrough: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct StatusView {
+    pub flows: u64 = 0u64
+    pub version: u64 = 0u64
+    pub proxy_addr: str = ""
+    pub admin_addr: str = ""
+    pub ca_dir: str = ""
+    pub log_path: str = ""
+    pub clickhouse: str = "disabled"
+    pub export_rows: u64 = 0u64
+    pub rules: u64 = 0u64
+    pub intercept_enabled: bool = false
+    pub pending_intercepts: u64 = 0u64
+    pub upstream_proxy: str = ""
+    pub proxy_auth: bool = false
+    pub admin_auth: bool = false
+    pub mcp_flows: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct ReplayPayload {
+    pub id: u64 = 0u64
+    pub method: str = ""
+    pub path: str = ""
+    pub body: str = ""
+}
+
+@derive(std.Json)
+pub struct TogglePayload {
+    pub enabled: bool = false
+    pub pause_requests: bool = false
+    pub pause_responses: bool = false
+    pub pause_ws_client: bool = false
+    pub pause_ws_server: bool = false
+}
+
+@derive(std.Json)
+pub struct ResolvePayload {
+    pub action: str = "forward"
+    pub headers: str = ""
+    pub body: str = ""
+}
+
+@derive(std.Json)
+pub struct RulePayload {
+    pub name: str = ""
+    pub phase: str = "request"
+    pub action: str = "block"
+    pub match_host: str = ""
+    pub match_method: str = ""
+    pub match_path: str = ""
+    pub header_name: str = ""
+    pub header_value: str = ""
+    pub find: str = ""
+    pub replace: str = ""
+    pub status: u16 = 0u16
+    pub enabled: bool = true
+}
+
+@derive(std.Json)
+pub struct ScopePayload {
+    pub scope: Vec<str> = []
+    pub tls_passthrough: Vec<str> = []
+}
+
+/// Splits a comma-separated UI field into trimmed non-empty entries.
+pub fn split_csv(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split(",") {
+        let t: str = part.trim()
+        if t.len > 0u64 { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn join_csv(items: Vec<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let first: bool = true
+    for item in items {
+        if !first { out.push_str(", ") }
+        first = false
+        out.push_str(item)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

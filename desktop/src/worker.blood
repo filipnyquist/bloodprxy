@@ -1,0 +1,197 @@
+/// Background admin-API poller and action executor for the desktop addon.
+namespace bloodprxy.desktop
+
+const POLL_INTERVAL_MS: u64 = 400u64
+
+priv fn worker_now_ms() -> u64 needs { std.sys.Clock } {
+    let w: std.time.Timestamp = std.sys.Clock.wall()
+    let ns: i64 = w.ns
+    if ns <= 0i64 { return 0u64 }
+    (ns / 1_000_000i64).to_u64()
+}
+
+priv fn worker_sleep_idle() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(80i64))
+}
+
+pub fn desktop_poll(
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    admin_addr: str,
+    token: str,
+    query: str,
+    method_f: str,
+    host_f: str,
+    seen_version: u64,
+    force: bool,
+) -> u64 needs { std.sys.Net } {
+    let status_r: HttpReply = api_get(admin_addr, "/api/status", token)
+    if !status_r.ok() {
+        bus_set_connection(bus, false, reply_failure(status_r))
+        return seen_version
+    }
+    let status_json: str = status_r.body.clone()
+    let parsed: Result<StatusView, std.json.Bad> = try {
+        Result.Ok(std.json.decode<StatusView>(status_json.clone())?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let sv: StatusView = match parsed {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => {
+            bus_set_connection(bus, false, "bad status response: ${e}")
+            return seen_version
+        }
+    }
+    if !force && seen_version != 0u64 && sv.version == seen_version {
+        bus_set_connection(bus, true, "")
+        bus_set_status_only(bus, status_json)
+        return seen_version
+    }
+    let flows_path: str = "/api/flows?limit=200&offset=0&q=${url_encode(query)}&method=${url_encode(method_f)}&host=${url_encode(host_f)}"
+    let flows_r: HttpReply = api_get(admin_addr, flows_path, token)
+    if !flows_r.ok() {
+        bus_set_connection(bus, true, "flows refresh failed: ${reply_failure(flows_r)}")
+        return seen_version
+    }
+    let rules_r: HttpReply = api_get(admin_addr, "/api/rules", token)
+    if !rules_r.ok() {
+        bus_set_connection(bus, true, "rules refresh failed: ${reply_failure(rules_r)}")
+        return seen_version
+    }
+    let intercept_r: HttpReply = api_get(admin_addr, "/api/intercept", token)
+    if !intercept_r.ok() {
+        bus_set_connection(bus, true, "intercept refresh failed: ${reply_failure(intercept_r)}")
+        return seen_version
+    }
+    let scope_r: HttpReply = api_get(admin_addr, "/api/scope", token)
+    if !scope_r.ok() {
+        bus_set_connection(bus, true, "scope refresh failed: ${reply_failure(scope_r)}")
+        return seen_version
+    }
+    bus_set_data(bus, status_json, flows_r.body, rules_r.body, intercept_r.body, scope_r.body)
+    sv.version
+}
+
+priv fn exec_note(
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    ok_reply: bool,
+    ok_msg: str,
+    fail_label: str,
+    r: HttpReply,
+) {
+    if ok_reply && r.ok() {
+        bus_note(bus, true, ok_msg)
+    } else {
+        bus_note(bus, false, "${fail_label}: ${reply_failure(r)}")
+    }
+}
+
+priv fn desktop_execute_command(
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    admin_addr: str,
+    token: str,
+    move cmd: UiCommand,
+) needs { std.sys.Net } {
+    let kind: str = cmd.kind.clone()
+    if kind == "refresh" {
+        bus_note(bus, true, "Refreshed")
+        return
+    }
+    if kind == "clear" {
+        let r: HttpReply = api_send(admin_addr, "DELETE", "/api/flows", "", token)
+        if r.ok() {
+            bus_clear_detail(bus)
+            bus_note(bus, true, "History cleared")
+        } else {
+            bus_note(bus, false, "Clear failed: ${reply_failure(r)}")
+        }
+        return
+    }
+    if kind == "select" {
+        let r: HttpReply = api_get(admin_addr, "/api/flows/${cmd.id}", token)
+        if r.ok() {
+            bus_set_detail(bus, cmd.id, r.body)
+        } else {
+            bus_clear_detail(bus)
+            bus_note(bus, false, "Flow ${cmd.id} failed: ${reply_failure(r)}")
+        }
+        return
+    }
+    if kind == "replay" {
+        let r: HttpReply = api_send(admin_addr, "POST", "/api/replay", cmd.payload, token)
+        exec_note(bus, true, "Replay sent", "Replay failed", r)
+        return
+    }
+    if kind == "toggle" {
+        let r: HttpReply = api_send(admin_addr, "POST", "/api/intercept/toggle", cmd.payload, token)
+        exec_note(bus, true, "Interception updated", "Intercept toggle failed", r)
+        return
+    }
+    if kind == "resolve" {
+        let r: HttpReply = api_send(admin_addr, "POST", "/api/intercept/${cmd.id}/resolve", cmd.payload, token)
+        let action: str = if cmd.a.len > 0u64 { cmd.a.clone() } else { "forward" }
+        exec_note(bus, true, "Intercept ${action}", "Intercept resolve failed", r)
+        return
+    }
+    if kind == "rule_create" {
+        let r: HttpReply = api_send(admin_addr, "POST", "/api/rules", cmd.payload, token)
+        exec_note(bus, true, "Rule created", "Rule create failed", r)
+        return
+    }
+    if kind == "rule_delete" {
+        let r: HttpReply = api_send(admin_addr, "DELETE", "/api/rules/${cmd.id}", "", token)
+        exec_note(bus, true, "Rule deleted", "Rule delete failed", r)
+        return
+    }
+    if kind == "scope_set" {
+        let r: HttpReply = api_send(admin_addr, "POST", "/api/scope", cmd.payload, token)
+        exec_note(bus, true, "Scope saved", "Scope save failed", r)
+        return
+    }
+    if kind == "select_intercept" {
+        return
+    }
+    bus_note(bus, false, "Unknown command: ${kind}")
+}
+
+pub fn desktop_worker(
+    admin_addr_raw: str,
+    auth_token_value: str,
+    move bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+) needs { std.sys.Clock, std.sys.Net } {
+    let admin_addr: str = normalize_admin_addr(admin_addr_raw)
+    let token: str = auth_token_value.clone()
+    let query: str = ""
+    let method_f: str = ""
+    let host_f: str = ""
+    let seen_version: u64 = 0u64
+    let force: bool = true
+    let next_poll: u64 = 0u64
+    while !bus_stop_requested(bus) {
+        match bus_take_cmd(bus) {
+            Option.Some { value: cmd } => {
+                if cmd.kind == "filters" {
+                    query = cmd.a.clone()
+                    method_f = cmd.b.clone()
+                    host_f = cmd.c.clone()
+                    force = true
+                    continue
+                }
+                let c: UiCommand = cmd
+                desktop_execute_command(bus, admin_addr, token, move c)
+                force = true
+                continue
+            }
+            Option.None => (),
+        }
+        let now: u64 = worker_now_ms()
+        if force || now >= next_poll {
+            seen_version = desktop_poll(bus, admin_addr, token, query, method_f, host_f, seen_version, force)
+            force = false
+            next_poll = worker_now_ms() + POLL_INTERVAL_MS
+            continue
+        }
+        worker_sleep_idle()
+    }
+    std.sync.Shared.release_mutex(move bus)
+}

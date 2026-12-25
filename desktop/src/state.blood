@@ -1,0 +1,385 @@
+/// UI state and update reducer for the desktop addon.
+namespace bloodprxy.desktop
+
+pub struct AppState {
+    pub tab: u64 = 0u64,
+    pub admin_addr: str = "",
+    pub connected: bool = false,
+    pub connecting: bool = true,
+    pub error: str = "",
+    pub status: StatusView = StatusView {},
+    pub flows: Vec<FlowSummary> = [],
+    pub flows_total: u64 = 0u64,
+    pub selected_flow: u64 = 0u64,
+    pub detail: FlowView = FlowView {},
+    pub has_detail: bool = false,
+    pub query: str = "",
+    pub method_filter: str = "",
+    pub host_filter: str = "",
+    pub rules: Vec<RuleView> = [],
+    pub intercept: InterceptView = InterceptView {},
+    pub selected_intercept: u64 = 0u64,
+    pub scope: ScopeView = ScopeView {},
+    pub scope_text: str = "",
+    pub passthrough_text: str = "",
+    pub scope_dirty: bool = false,
+    pub scope_loaded: bool = false,
+    pub replay_method: str = "",
+    pub replay_path: str = "",
+    pub replay_body: str = "",
+    pub replay_prefilled_id: u64 = 0u64,
+    pub rule_name: str = "",
+    pub rule_phase: str = "request",
+    pub rule_action: str = "block",
+    pub rule_match_host: str = "",
+    pub rule_match_method: str = "",
+    pub rule_match_path: str = "",
+    pub rule_header_name: str = "",
+    pub rule_header_value: str = "",
+    pub rule_find: str = "",
+    pub rule_replace: str = "",
+    pub rule_status: str = "451",
+    pub toast: str = "",
+    pub toast_ok: bool = true,
+    pub toast_rev: u64 = 0u64,
+    pub seen_rev: u64 = 0u64,
+    pub seen_meta: u64 = 0u64,
+    pub seen_action: u64 = 0u64,
+}
+
+pub enum Msg {
+    Tick,
+    Tab(u64),
+    Refresh,
+    ClearFlows,
+    SelectFlow(u64),
+    Query(str),
+    MethodFilter(str),
+    HostFilter(str),
+    ReplayMethod(str),
+    ReplayPath(str),
+    ReplayBody(str),
+    ReplaySelected,
+    SelectIntercept(u64),
+    ToggleIntercept(u64),
+    ResolveInterceptForward(u64),
+    ResolveInterceptDrop(u64),
+    RuleName(str),
+    RuleMatchHost(str),
+    RuleMatchMethod(str),
+    RuleMatchPath(str),
+    RuleHeaderName(str),
+    RuleHeaderValue(str),
+    RuleFind(str),
+    RuleReplace(str),
+    RuleStatus(str),
+    RulePhase(u64),
+    RuleAction(str),
+    CreateRule,
+    DeleteRule(u64),
+    ScopeText(str),
+    PassthroughText(str),
+    SaveScope,
+    ClearToast(u64),
+}
+
+priv fn push_filters(
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    query: str,
+    method_f: str,
+    host_f: str,
+) {
+    bus_push(bus, UiCommand {
+        kind: "filters",
+        a: query.clone(),
+        b: method_f.clone(),
+        c: host_f.clone(),
+        ..UiCommand {}
+    })
+}
+
+priv fn toggle_intercept_flag(
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    s: AppState,
+    flag: u64,
+) {
+    let en: bool = s.intercept.enabled
+    let pr: bool = s.intercept.pause_requests
+    let ps: bool = s.intercept.pause_responses
+    let wc: bool = s.intercept.pause_ws_client
+    let ws: bool = s.intercept.pause_ws_server
+    if flag == 0u64 { en = !en }
+    else if flag == 1u64 { pr = !pr }
+    else if flag == 2u64 { ps = !ps }
+    else if flag == 3u64 { wc = !wc }
+    else if flag == 4u64 { ws = !ws }
+    let payload: TogglePayload = TogglePayload {
+        enabled: en,
+        pause_requests: pr,
+        pause_responses: ps,
+        pause_ws_client: wc,
+        pause_ws_server: ws,
+    }
+    bus_push(bus, UiCommand { kind: "toggle", payload: std.json.encode<TogglePayload>(payload), ..UiCommand {} })
+}
+
+priv fn resolve_intercept(
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    id: u64,
+    drop: bool,
+) {
+    let action: str = if drop { "drop" } else { "forward" }
+    let payload: ResolvePayload = ResolvePayload { action: action.clone(), headers: "", body: "" }
+    bus_push(bus, UiCommand {
+        kind: "resolve",
+        id: id,
+        a: action.clone(),
+        payload: std.json.encode<ResolvePayload>(payload),
+        ..UiCommand {}
+    })
+}
+
+priv fn apply_delta(
+    mut s: AppState,
+    move d: BusDelta,
+    mut cmds: ui.Cmds<Msg>,
+) {
+    let old_rev: u64 = s.seen_rev
+    let old_action: u64 = s.seen_action
+    s.seen_rev = d.revision
+    s.seen_meta = d.meta_rev
+    s.seen_action = d.action_rev
+    s.connecting = false
+    if d.connected != s.connected { s.connected = d.connected }
+    if d.error != s.error { s.error = d.error.clone() }
+    if d.action_rev != old_action {
+        s.toast_rev = d.action_rev
+        s.toast_ok = d.action_ok
+        s.toast = d.action_msg.clone()
+        let rev: u64 = d.action_rev
+        cmds.after(std.time.millis(4200i64), Msg.ClearToast(rev))
+    }
+    if d.status_json.len > 0u64 {
+        let parsed: Result<StatusView, std.json.Bad> = try {
+            Result.Ok(std.json.decode<StatusView>(d.status_json.clone())?)
+        } catch { e => Result.Err(e) }
+        match parsed { Result.Ok { value: st } => s.status = move st, Result.Err { .. } => () }
+    }
+    if d.revision != old_rev {
+        let fl_res: Result<FlowList, std.json.Bad> = try {
+            Result.Ok(std.json.decode<FlowList>(d.flows_json.clone())?)
+        } catch { e => Result.Err(e) }
+        match fl_res {
+            Result.Ok { value: fl } => { s.flows = fl.flows; s.flows_total = fl.total }
+            Result.Err { .. } => ()
+        }
+        let ru_res: Result<RulesList, std.json.Bad> = try {
+            Result.Ok(std.json.decode<RulesList>(d.rules_json.clone())?)
+        } catch { e => Result.Err(e) }
+        match ru_res {
+            Result.Ok { value: ru } => s.rules = ru.rules,
+            Result.Err { .. } => (),
+        }
+        let ic_res: Result<InterceptView, std.json.Bad> = try {
+            Result.Ok(std.json.decode<InterceptView>(d.intercept_json.clone())?)
+        } catch { e => Result.Err(e) }
+        match ic_res {
+            Result.Ok { value: ic } => {
+                s.intercept = ic
+                let still: bool = s.selected_intercept != 0u64
+                if still {
+                    let found: bool = false
+                    for it in s.intercept.items {
+                        if it.id == s.selected_intercept { found = true }
+                    }
+                    if !found { s.selected_intercept = 0u64 }
+                }
+                if s.selected_intercept == 0u64 && s.intercept.items.len() > 0u64 {
+                    s.selected_intercept = s.intercept.items[0u64].id
+                }
+            }
+            Result.Err { .. } => (),
+        }
+        let sc_res: Result<ScopeView, std.json.Bad> = try {
+            Result.Ok(std.json.decode<ScopeView>(d.scope_json.clone())?)
+        } catch { e => Result.Err(e) }
+        match sc_res {
+            Result.Ok { value: sc } => {
+                s.scope = sc
+                if !s.scope_loaded || !s.scope_dirty {
+                    s.scope_text = join_csv(s.scope.scope)
+                    s.passthrough_text = join_csv(s.scope.tls_passthrough)
+                    s.scope_loaded = true
+                }
+            }
+            Result.Err { .. } => (),
+        }
+        if d.detail_loaded && d.detail_id != 0u64 {
+            let dt_res: Result<FlowView, std.json.Bad> = try {
+                Result.Ok(std.json.decode<FlowView>(d.detail_json.clone())?)
+            } catch { e => Result.Err(e) }
+            match dt_res {
+                Result.Ok { value: dt } => {
+                    if dt.id == s.selected_flow {
+                        s.detail = dt
+                        s.has_detail = true
+                        if s.replay_prefilled_id != s.selected_flow {
+                            s.replay_method = s.detail.method.clone()
+                            s.replay_path = s.detail.path.clone()
+                            s.replay_body = ""
+                            s.replay_prefilled_id = s.selected_flow
+                        }
+                    }
+                }
+                Result.Err { .. } => (),
+            }
+        } else if s.selected_flow == 0u64 {
+            s.has_detail = false
+            s.detail = FlowView {}
+        }
+    }
+}
+
+pub fn update(
+    mut s: AppState,
+    move msg: Msg,
+    mut cmds: ui.Cmds<Msg>,
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+) {
+    match move msg {
+        Msg.Tick => {
+            match bus_poll(bus, s.seen_rev, s.seen_meta, s.seen_action) {
+                Option.Some { value: d } => apply_delta(mut s, move d, mut cmds),
+                Option.None => (),
+            }
+        }
+        Msg.Tab(i) => s.tab = i,
+        Msg.Refresh => bus_push(bus, UiCommand { kind: "refresh", ..UiCommand {} }),
+        Msg.ClearFlows => {
+            bus_push(bus, UiCommand { kind: "clear", ..UiCommand {} })
+            s.selected_flow = 0u64
+            s.has_detail = false
+            s.replay_prefilled_id = 0u64
+        }
+        Msg.SelectFlow(id) => {
+            s.selected_flow = id
+            s.has_detail = false
+            s.replay_prefilled_id = 0u64
+            bus_push(bus, UiCommand { kind: "select", id: id, ..UiCommand {} })
+        }
+        Msg.Query(v) => {
+            s.query = move v
+            push_filters(bus, s.query, s.method_filter, s.host_filter)
+        }
+        Msg.MethodFilter(v) => {
+            s.method_filter = move v
+            push_filters(bus, s.query, s.method_filter, s.host_filter)
+        }
+        Msg.HostFilter(v) => {
+            s.host_filter = move v
+            push_filters(bus, s.query, s.method_filter, s.host_filter)
+        }
+        Msg.ReplayMethod(v) => s.replay_method = move v,
+        Msg.ReplayPath(v) => s.replay_path = move v,
+        Msg.ReplayBody(v) => s.replay_body = move v,
+        Msg.ReplaySelected => {
+            if s.selected_flow != 0u64 {
+                let payload: ReplayPayload = ReplayPayload {
+                    id: s.selected_flow,
+                    method: s.replay_method.clone(),
+                    path: s.replay_path.clone(),
+                    body: s.replay_body.clone(),
+                }
+                bus_push(bus, UiCommand {
+                    kind: "replay",
+                    id: s.selected_flow,
+                    payload: std.json.encode<ReplayPayload>(payload),
+                    ..UiCommand {}
+                })
+            }
+        }
+        Msg.SelectIntercept(id) => s.selected_intercept = id,
+        Msg.ToggleIntercept(flag) => {
+            toggle_intercept_flag(bus, s, flag)
+            if flag == 0u64 { s.intercept.enabled = !s.intercept.enabled }
+            else if flag == 1u64 { s.intercept.pause_requests = !s.intercept.pause_requests }
+            else if flag == 2u64 { s.intercept.pause_responses = !s.intercept.pause_responses }
+            else if flag == 3u64 { s.intercept.pause_ws_client = !s.intercept.pause_ws_client }
+            else if flag == 4u64 { s.intercept.pause_ws_server = !s.intercept.pause_ws_server }
+        }
+        Msg.ResolveInterceptForward(id) => {
+            resolve_intercept(bus, id, false)
+            remove_intercept_local(mut s, id)
+            if s.selected_intercept == id { s.selected_intercept = 0u64 }
+        }
+        Msg.ResolveInterceptDrop(id) => {
+            resolve_intercept(bus, id, true)
+            remove_intercept_local(mut s, id)
+            if s.selected_intercept == id { s.selected_intercept = 0u64 }
+        }
+        Msg.RuleName(v) => s.rule_name = move v,
+        Msg.RuleMatchHost(v) => s.rule_match_host = move v,
+        Msg.RuleMatchMethod(v) => s.rule_match_method = move v,
+        Msg.RuleMatchPath(v) => s.rule_match_path = move v,
+        Msg.RuleHeaderName(v) => s.rule_header_name = move v,
+        Msg.RuleHeaderValue(v) => s.rule_header_value = move v,
+        Msg.RuleFind(v) => s.rule_find = move v,
+        Msg.RuleReplace(v) => s.rule_replace = move v,
+        Msg.RuleStatus(v) => s.rule_status = move v,
+        Msg.RulePhase(p) => s.rule_phase = if p == 1u64 { "response" } else { "request" },
+        Msg.RuleAction(a) => s.rule_action = move a,
+        Msg.CreateRule => {
+            let st: u64 = std.num.parse_u64(s.rule_status.trim()) ?? 0u64
+            let status16: u16 = if st > 999u64 { 999u16 } else { st.to_u16() }
+            let payload: RulePayload = RulePayload {
+                name: s.rule_name.clone(),
+                phase: s.rule_phase.clone(),
+                action: s.rule_action.clone(),
+                match_host: s.rule_match_host.clone(),
+                match_method: s.rule_match_method.clone(),
+                match_path: s.rule_match_path.clone(),
+                header_name: s.rule_header_name.clone(),
+                header_value: s.rule_header_value.clone(),
+                find: s.rule_find.clone(),
+                replace: s.rule_replace.clone(),
+                status: status16,
+                enabled: true,
+            }
+            bus_push(bus, UiCommand { kind: "rule_create", payload: std.json.encode<RulePayload>(payload), ..UiCommand {} })
+            s.rule_name = ""
+        }
+        Msg.DeleteRule(id) => {
+            bus_push(bus, UiCommand { kind: "rule_delete", id: id, ..UiCommand {} })
+        }
+        Msg.ScopeText(v) => {
+            s.scope_text = move v
+            s.scope_dirty = true
+        }
+        Msg.PassthroughText(v) => {
+            s.passthrough_text = move v
+            s.scope_dirty = true
+        }
+        Msg.SaveScope => {
+            let payload: ScopePayload = ScopePayload {
+                scope: split_csv(s.scope_text),
+                tls_passthrough: split_csv(s.passthrough_text),
+            }
+            bus_push(bus, UiCommand { kind: "scope_set", payload: std.json.encode<ScopePayload>(payload), ..UiCommand {} })
+            s.scope_dirty = false
+        }
+        Msg.ClearToast(rev) => {
+            if s.toast_rev == rev { s.toast = "" }
+        }
+    }
+}
+
+priv fn remove_intercept_local(mut s: AppState, id: u64) {
+    let i: u64 = 0u64
+    while i < s.intercept.items.len() {
+        if s.intercept.items[i].id == id {
+            let _removed = s.intercept.items.try_remove(i)
+            return
+        }
+        i += 1u64
+    }
+}

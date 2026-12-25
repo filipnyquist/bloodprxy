@@ -116,3 +116,26 @@ primitives), or a documented note plus a reusable helper for zero-timeout readin
 
 **Tests:** loopback socket pair tests covering ready bytes, idle socket, graceful FIN, abrupt RST,
 and already-closed descriptor.
+
+## Candidate 8 — `compiler` + `pkg/ui`: external package build rejects `ui`'s `.deplibs` inline asm
+
+**Where:** `compiler/emit/native` (external package `-fno-gnu-inline-asm`), `pkg/ui/linux/ui_linux.h`
+(`UI_LINUX_DEP_LIB`).
+
+**Problem:** External `.Blood`/`.Git` dependencies are compiled with `-fno-gnu-inline-asm` for FFI
+confinement. `pkg/ui` uses GNU inline asm in `UI_LINUX_DEP_LIB` to emit ELF
+`SHT_LLVM_DEPENDENT_LIBRARIES` records when optional desktop headers are present, so a normal
+external project depending on `ui` fails with `error: GNU-style inline assembly is disabled` as
+soon as the Linux dev headers are installed. Building `ui` as a workspace package (without the
+external flag) works, and a headless build without headers avoids most uses; `bloodprxy`'s
+desktop package had to wrap `BLOOD_CC` to strip the flag for local rendering.
+
+**Suggested fix:** mark `pkg/ui`'s Linux C sources as allowed inline-asm units, or make
+`UI_LINUX_DEP_LIB` conditional on a compiler-supplied macro so external units emit nothing, or
+emit dependent-library records through a manifest/link mechanism that does not need inline asm.
+Add a CI case building a tiny external package that depends on `ui` with the Linux dev headers
+present.
+
+**Tests:** compile a throwaway package with `Dep { name: "ui", source: .Blood, allow_ffi: true,
+allow_callbacks: ["blood_ui_live_relayout_cb"] }` on Linux with Wayland/XCB headers and a wgpu
+header on the include path; assert the link succeeds without stripping compiler flags.

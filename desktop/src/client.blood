@@ -1,0 +1,194 @@
+/// Minimal blocking HTTP/1.1 client for the bloodprxy admin API.
+namespace bloodprxy.desktop
+
+@derive(Eq, Show)
+pub struct HttpReply {
+    pub status: u16 = 0u16
+    pub body: str = ""
+    pub error: str = ""
+}
+
+pub fn HttpReply.ok(r: HttpReply) -> bool {
+    r.error.len == 0u64 && r.status >= 200u16 && r.status < 300u16
+}
+
+pub fn base64_token(creds: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(creds.len + 1u64)
+    b.push_str(creds)
+    std.enc.base64_str(b.view_of(), std.enc.Base64.Standard)
+}
+
+const HEX_DIGITS: [u8; 16] = [48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8]
+
+pub fn url_encode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len + 8u64)
+    for i in 0..s.len {
+        let b: u8 = s.byte(i)
+        let unreserved: bool = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(HEX_DIGITS[(b >> 4u8).to_u64()])
+            out.push_byte(HEX_DIGITS[(b & 15u8).to_u64()])
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn normalize_admin_addr(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    let mut_scheme: str = if std.text.lower(trimmed).starts_with("http://") { trimmed[7u64..trimmed.len].clone() } else { trimmed.clone() }
+    while mut_scheme.len > 0u64 && mut_scheme.byte(mut_scheme.len - 1u64) == 47u8 {
+        mut_scheme = mut_scheme[0..mut_scheme.len - 1u64].clone()
+    }
+    mut_scheme
+}
+
+priv fn find_crlfcrlf(bytes: [u8]) -> Option<u64> {
+    if bytes.len < 4u64 { return Option.None }
+    let i: u64 = 0u64
+    while i + 3u64 < bytes.len {
+        if bytes[i] == 13u8 && bytes[i + 1u64] == 10u8 && bytes[i + 2u64] == 13u8 && bytes[i + 3u64] == 10u8 {
+            return Option.Some { value: i }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn parse_http_response(bytes: [u8]) -> HttpReply {
+    let head_end: u64 = match find_crlfcrlf(bytes) {
+        Option.Some { value: v } => v,
+        Option.None => return HttpReply { status: 0u16, body: "", error: "malformed HTTP response (missing header terminator)" },
+    }
+    let head: str = std.text.from_utf8_lossy(bytes[0..head_end])
+    let line_end: u64 = head.find("\r\n") ?? head.len
+    let status_line: str = head[0..line_end].trim()
+    let parts: Vec<str> = status_line.split(" ")
+    if parts.len() < 2u64 {
+        return HttpReply { status: 0u16, body: "", error: "malformed HTTP status line" }
+    }
+    let status_u64: u64 = std.num.parse_u64(parts[1u64].trim()) ?? 0u64
+    if status_u64 < 100u64 || status_u64 > 999u64 {
+        return HttpReply { status: 0u16, body: "", error: "malformed HTTP status code" }
+    }
+    HttpReply {
+        status: status_u64.to_u16(),
+        body: std.text.from_utf8_lossy(bytes[head_end + 4u64..bytes.len]),
+        error: "",
+    }
+}
+
+pub fn http_request(
+    admin_addr: str,
+    method: str,
+    path: str,
+    body: str,
+    auth_token_value: str,
+    timeout_ms: u64,
+) -> HttpReply needs { std.sys.Net } {
+    let addr_res: Result<std.sys.SocketAddr, str> = try {
+        Result.Ok(std.sys.SocketAddr.parse(admin_addr)?)
+    } catch {
+        e => Result.Err("bad admin address: ${e}")
+    }
+    let addr: std.sys.SocketAddr = match addr_res {
+        Result.Ok { value: a } => a,
+        Result.Err { error: msg } => return HttpReply { status: 0u16, body: "", error: msg },
+    }
+    let safe_ms: u64 = if timeout_ms == 0u64 { 2500u64 } else { timeout_ms }
+    let sec: i64 = (safe_ms / 1000u64).to_i64()
+    let nsec: i64 = ((safe_ms % 1000u64) * 1_000_000u64).to_i64()
+    let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect(addr, Option.Some { value: std.os.Timespec { sec: sec, nsec: nsec } })?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let fd: std.os.Fd = match conn_res {
+        Result.Ok { value: f } => f,
+        Result.Err { error: e } => return HttpReply { status: 0u16, body: "", error: "connect failed: ${e}" },
+    }
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len + body.len + admin_addr.len + auth_token_value.len + 192u64)
+    req.push_str(method)
+    req.push_str(" ")
+    req.push_str(path)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(admin_addr)
+    req.push_str("\r\nAccept: application/json\r\nConnection: close\r\n")
+    if auth_token_value.len > 0u64 {
+        req.push_str("Authorization: Basic ")
+        req.push_str(auth_token_value)
+        req.push_str("\r\n")
+    }
+    if body.len > 0u64 {
+        req.push_str("Content-Type: application/json\r\nContent-Length: ")
+        req.push_u64(body.len)
+        req.push_str("\r\n")
+    }
+    req.push_str("\r\n")
+    if body.len > 0u64 { req.push_str(body) }
+    let send_res: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, req.view_of())?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    match send_res {
+        Result.Ok(_) => (),
+        Result.Err { error: e } => {
+            std.sys.Net.close_quiet(move fd)
+            return HttpReply { status: 0u16, body: "", error: "request write failed: ${e}" }
+        }
+    }
+    let acc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let max_bytes: u64 = 16_777_216u64
+    let mut_ok: bool = true
+    let mut_err: str = ""
+    let done_buf: std.bytes.Bytes = loop (buf: std.bytes.Bytes = acc) {
+        let rec: Result<u64, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.recv_upto(fd, mut buf, 65_536u64)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match rec {
+            Result.Ok { value: n } => {
+                if n == 0u64 { break buf }
+                if buf.len() > max_bytes {
+                    mut_ok = false
+                    mut_err = "response exceeds 16 MiB"
+                    break buf
+                }
+                continue(buf)
+            }
+            Result.Err { error: e } => {
+                mut_ok = false
+                mut_err = "response read failed: ${e}"
+                break buf
+            }
+        }
+    }
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move done_buf)
+    std.sys.Net.close_quiet(move fd)
+    if !mut_ok {
+        return HttpReply { status: 0u16, body: "", error: mut_err }
+    }
+    parse_http_response(bytes.view_of())
+}
+
+pub fn api_get(admin_addr: str, path: str, token: str) -> HttpReply needs { std.sys.Net } {
+    http_request(admin_addr, "GET", path, "", token, 2500u64)
+}
+
+pub fn api_send(admin_addr: str, method: str, path: str, body: str, token: str) -> HttpReply needs { std.sys.Net } {
+    http_request(admin_addr, method, path, body, token, 5000u64)
+}
+
+/// Human-readable failure text for a non-2xx or transport failure reply.
+pub fn reply_failure(r: HttpReply) -> str {
+    if r.error.len > 0u64 { return r.error.clone() }
+    let trimmed: str = r.body.trim()
+    let limit: u64 = if trimmed.len > 220u64 { 220u64 } else { trimmed.len }
+    let detail: str = if limit > 0u64 { trimmed[0..limit].clone() } else { "" }
+    if detail.len > 0u64 { "HTTP ${r.status}: ${detail}" } else { "HTTP ${r.status}" }
+}

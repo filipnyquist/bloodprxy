@@ -1,0 +1,748 @@
+/// Native UI rendering for the desktop addon.
+namespace bloodprxy.desktop
+
+const COL_BG: u32 = 0x0a0708u32
+const COL_PANEL: u32 = 0x120d0fu32
+const COL_PANEL2: u32 = 0x171114u32
+const COL_INPUT: u32 = 0x0e0a0cu32
+const COL_LINE: u32 = 0x2a1d21u32
+const COL_LINE_SOFT: u32 = 0x1d1417u32
+const COL_TEXT: u32 = 0xf4eaedu32
+const COL_MUTED: u32 = 0xa48f95u32
+const COL_FAINT: u32 = 0x6f5b61u32
+const COL_ACCENT: u32 = 0xff3b5cu32
+const COL_ACCENT2: u32 = 0xff8a5cu32
+const COL_OK: u32 = 0x4ade9au32
+const COL_WARN: u32 = 0xffb454u32
+const COL_BAD: u32 = 0xff5d73u32
+const COL_INFO: u32 = 0x7cc4ffu32
+
+priv fn rgb(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+priv fn rgba(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+
+priv fn text_style(mut v: ui.View<Msg>, c: u32, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(c)), font: ui.Font.sized(size, face) })
+}
+
+priv fn card_style(mut v: ui.View<Msg>, bg: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(bg))
+        radius: radius
+        border_w: 1.0
+        border: .Some(rgb(COL_LINE))
+        clip_children: true
+    })
+}
+
+priv fn input_field(
+    mut v: ui.View<Msg>,
+    key: str,
+    value: str,
+    width: ui.Sizing,
+    mono: bool,
+    send: |move str| -> Msg,
+) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(COL_INPUT))
+        color: .Some(rgb(COL_TEXT))
+        border_w: 1.0
+        border: .Some(rgb(COL_LINE))
+        radius: 7.0
+    })
+    let f: ui.Font = if mono { ui.Font.sized(11.5, ui.FACE_MONO) } else { ui.Font.sized(12.5, ui.FACE_REGULAR) }
+    v.field(key, "", value, ui.FieldSpec { w: width, h: .Fixed { pt: 31.0 }, font: .Some(f), style: st }, send)
+}
+
+priv fn labeled_input(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    value: str,
+    width: ui.Sizing,
+    mono: bool,
+    send: |move str| -> Msg,
+) {
+    v.col(key, ui.Box { w: width, h: .Hug, gap: 4.0 }) { mut v =>
+        let lbl = text_style(mut v, COL_MUTED, 10.5, ui.FACE_BOLD)
+        v.text_box("label", label, .Fill, .Hug, lbl)
+        input_field(mut v, "input", value, .Fill, mono, send)
+    }
+}
+
+priv fn chip(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    c: u32,
+    move msg: Msg,
+) {
+    let bg: ui.Color = if active { rgba(c, 0.18) } else { rgb(COL_PANEL2) }
+    let ink: u32 = if active { COL_TEXT } else { COL_MUTED }
+    let bd: ui.Color = if active { rgba(c, 0.55) } else { rgb(COL_LINE) }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        color: .Some(rgb(ink))
+        border_w: 1.0
+        border: .Some(bd)
+        radius: 8.0
+        pad: ui.Insets.xy(10.0, 6.0)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        hover_bg: .Some(ui.Color.over_srgb(bg, rgb(COL_TEXT), 0.08))
+        pressed_bg: .Some(ui.Color.over_srgb(bg, rgb(COL_TEXT), 0.16))
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Hug, style: st, align: .Center, gap: 6.0 }) { mut v =>
+        v.on_click(move msg)
+        if active { v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(rgb(c)), radius: 3.0 }) }) }
+        v.text("label", label, text_style(mut v, ink, 11.5, ui.FACE_MEDIUM))
+    }
+}
+
+priv fn status_rgb(status: u16, error: str) -> u32 {
+    if error.len > 0u64 && status == 0u16 { return COL_BAD }
+    if status == 0u16 { return COL_FAINT }
+    if status >= 200u16 && status < 300u16 { return COL_OK }
+    if status >= 300u16 && status < 400u16 { return COL_INFO }
+    if status >= 400u16 && status < 500u16 { return COL_WARN }
+    COL_BAD
+}
+
+priv fn method_rgb(method: str) -> u32 {
+    if method == "GET" { return COL_INFO }
+    if method == "POST" { return COL_OK }
+    if method == "PUT" || method == "PATCH" { return COL_WARN }
+    if method == "DELETE" { return COL_BAD }
+    COL_TEXT
+}
+
+priv fn status_label(status: u16, error: str) -> str {
+    if error.len > 0u64 && status == 0u16 { return "ERR" }
+    if status == 0u16 { return "-" }
+    "${status}"
+}
+
+priv fn fmt_bytes(n: u64) -> str {
+    if n >= 1_048_576u64 { return "${n / 1_048_576u64}.${(n % 1_048_576u64) / 104_857u64} MiB" }
+    if n >= 1024u64 { return "${n / 1024u64}.${(n % 1024u64) / 102u64} KiB" }
+    "${n} B"
+}
+
+priv fn clip_display(s: str, max: u64) -> str {
+    if s.len <= max { return s.clone() }
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    let head: str = std.text.from_utf8_lossy(bytes[0..max])
+    "${head}\n... (${s.len} bytes total; truncated in desktop view)"
+}
+
+priv fn tab_title(tab: u64) -> str {
+    if tab == 1u64 { return "Intercept Queue" }
+    if tab == 2u64 { return "Rewrite Rules" }
+    if tab == 3u64 { return "Server & Scope" }
+    "Traffic History"
+}
+
+priv fn tab_subtitle(s: AppState) -> str {
+    if s.tab == 1u64 {
+        let st: str = if s.intercept.enabled { "active" } else { "off" }
+        return "${s.intercept.items.len()} pending · interception ${st}"
+    }
+    if s.tab == 2u64 { return "${s.rules.len()} rules" }
+    if s.tab == 3u64 { return "admin ${s.admin_addr}" }
+    "${s.flows_total} flows captured · ${s.flows.len()} shown"
+}
+
+priv fn nav_item(s: AppState, mut v: ui.View<Msg>, key: str, label: str, count: str, tab: u64) {
+    let active: bool = s.tab == tab
+    let bg: ui.Color = if active { rgba(COL_ACCENT, 0.14) } else { ui.Color.clear() }
+    let ink: u32 = if active { COL_TEXT } else { COL_MUTED }
+    let border: ui.Color = if active { rgba(COL_ACCENT, 0.32) } else { ui.Color.clear() }
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        color: .Some(rgb(ink))
+        border_w: if active { 1.0 } else { 0.0 }
+        border: .Some(border)
+        radius: 9.0
+        pad: ui.Insets.xy(10.0, 8.0)
+        hover_bg: .Some(rgb(KEY_NAV_HOVER))
+    })
+    v.row(key, ui.Box { w: .Fill, h: .Hug, style: st, align: .Center, gap: 8.0 }) { mut v =>
+        v.on_click(Msg.Tab(tab))
+        if active {
+            v.rect("bar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fixed { pt: 16.0 }, style: v.style(ui.Style { bg: .Some(rgb(COL_ACCENT)), radius: 2.0 }) })
+        }
+        v.text_box("label", label, .Fill, .Hug, text_style(mut v, ink, 13.0, ui.FACE_MEDIUM))
+        if count.len > 0u64 {
+            v.text_box("count", count, .Hug, .Hug, text_style(mut v, if active { COL_ACCENT2 } else { COL_FAINT }, 10.5, ui.FACE_BOLD))
+        }
+    }
+}
+
+const KEY_NAV_HOVER: u32 = 0x1b1114u32
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let side_st = v.style(ui.Style {
+        bg: .Some(rgb(COL_PANEL))
+        pad: ui.Insets.xy(14.0, 18.0)
+    })
+    v.col("side", ui.Box { w: .Fixed { pt: 204.0 }, h: .Fill, style: side_st, gap: 14.0 }) { mut v =>
+        v.row("brand", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.col("mark", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(rgba(COL_ACCENT, 0.18)), radius: 10.0, border_w: 1.0, border: .Some(rgba(COL_ACCENT, 0.45)) }) }) { mut v =>
+                v.text("glyph", "bp", text_style(mut v, COL_ACCENT2, 14.0, ui.FACE_BOLD))
+            }
+            v.col("brand_text", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text_box("name", "bloodprxy", .Fill, .Hug, text_style(mut v, COL_TEXT, 15.0, ui.FACE_BOLD))
+                v.text_box("sub", "DESKTOP ADDON", .Fill, .Hug, text_style(mut v, COL_FAINT, 9.5, ui.FACE_BOLD))
+            }
+        }
+        v.col("nav", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            nav_item(s, mut v, "nav_history", "History", "${s.flows_total}", 0u64)
+            nav_item(s, mut v, "nav_intercept", "Intercept", "${s.intercept.items.len()}", 1u64)
+            nav_item(s, mut v, "nav_rules", "Rules", "${s.rules.len()}", 2u64)
+            nav_item(s, mut v, "nav_server", "Server", "", 3u64)
+        }
+        v.space()
+        let conn_st = v.style(ui.Style {
+            bg: .Some(rgb(COL_PANEL2))
+            border_w: 1.0
+            border: .Some(rgb(COL_LINE))
+            radius: 10.0
+            pad: ui.Insets.all(10.0)
+        })
+        v.col("conn", ui.Box { w: .Fill, h: .Hug, style: conn_st, gap: 5.0 }) { mut v =>
+            v.row("state", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+                let dc: u32 = if s.connected { COL_OK } else if s.connecting { COL_WARN } else { COL_BAD }
+                v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(rgb(dc)), radius: 4.0 }) })
+                let label: str = if s.connected { "Connected" } else if s.connecting { "Connecting..." } else { "Offline" }
+                v.text_box("label", label, .Fill, .Hug, text_style(mut v, COL_TEXT, 12.0, ui.FACE_MEDIUM))
+            }
+            v.text_box("addr", s.admin_addr.clone(), .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_MONO))
+            v.row("stats", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.text_box("flows", "flows ${s.status.flows}", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.0, ui.FACE_REGULAR))
+                v.text_box("ver", "v${s.status.version}", .Hug, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_MONO))
+            }
+        }
+        v.text_box("foot", "GPU native UI · Blood 0.0.22", .Fill, .Hug, text_style(mut v, COL_FAINT, 9.5, ui.FACE_REGULAR))
+    }
+}
+
+priv fn draw_header(s: AppState, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(COL_PANEL))
+        border_w: 1.0
+        border: .Some(rgb(COL_LINE_SOFT))
+        pad: ui.Insets.xy(22.0, 12.0)
+    })
+    v.row("header", ui.Box { w: .Fill, h: .Hug, style: st, align: .Center, gap: 12.0 }) { mut v =>
+        v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("title", tab_title(s.tab), .Fill, .Hug, text_style(mut v, COL_TEXT, 19.0, ui.FACE_BOLD))
+            v.text_box("subtitle", tab_subtitle(s), .Fill, .Hug, text_style(mut v, COL_MUTED, 11.5, ui.FACE_REGULAR))
+        }
+        let chip_c: u32 = if s.connected { COL_OK } else if s.connecting { COL_WARN } else { COL_BAD }
+        let chip_t: str = if s.connected { "LIVE" } else if s.connecting { "CONNECTING" } else { "OFFLINE" }
+        v.row("chip", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0, style: v.style(ui.Style { bg: .Some(rgba(chip_c, 0.12)), radius: 999.0, pad: ui.Insets.xy(10.0, 5.0), border_w: 1.0, border: .Some(rgba(chip_c, 0.35)) }) }) { mut v =>
+            v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(rgb(chip_c)), radius: 3.0 }) })
+            v.text("t", chip_t, text_style(mut v, chip_c, 10.0, ui.FACE_BOLD))
+        }
+        let refresh_st = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0 }
+        ui.kit.button(mut v, "refresh", "Refresh", refresh_st, .Dark, Msg.Refresh)
+    }
+}
+
+priv fn draw_banners(s: AppState, mut v: ui.View<Msg>) {
+    if s.error.len > 0u64 {
+        let st = v.style(ui.Style {
+            bg: .Some(rgba(COL_BAD, 0.10))
+            border_w: 1.0
+            border: .Some(rgba(COL_BAD, 0.32))
+            pad: ui.Insets.xy(16.0, 8.0)
+        })
+        v.row("error_banner", ui.Box { w: .Fill, h: .Hug, style: st, align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("tag", "ADMIN API", .Hug, .Hug, text_style(mut v, COL_BAD, 10.0, ui.FACE_BOLD))
+            v.text_box("msg", s.error.clone(), .Fill, .Hug, text_style(mut v, COL_TEXT, 11.5, ui.FACE_REGULAR))
+        }
+    }
+    if s.toast.len > 0u64 {
+        let tc: u32 = if s.toast_ok { COL_OK } else { COL_BAD }
+        let st = v.style(ui.Style {
+            bg: .Some(rgba(tc, 0.10))
+            border_w: 1.0
+            border: .Some(rgba(tc, 0.30))
+            pad: ui.Insets.xy(16.0, 8.0)
+        })
+        v.row("toast_banner", ui.Box { w: .Fill, h: .Hug, style: st, align: .Center, gap: 8.0 }) { mut v =>
+            v.text_box("tag", if s.toast_ok { "OK" } else { "ACTION" }, .Hug, .Hug, text_style(mut v, tc, 10.0, ui.FACE_BOLD))
+            v.text_box("msg", s.toast.clone(), .Fill, .Hug, text_style(mut v, COL_TEXT, 11.5, ui.FACE_REGULAR))
+        }
+    }
+}
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let root_st = v.style(ui.Style { bg: .Some(rgb(COL_BG)) })
+    v.row("root", ui.Box { w: .Fill, h: .Fill, style: root_st, gap: 0.0 }) { mut v =>
+        draw_sidebar(s, mut v)
+        v.rect("divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(COL_LINE_SOFT)) }) })
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            draw_header(s, mut v)
+            draw_banners(s, mut v)
+            v.col("body", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+                if s.tab == 1u64 { draw_intercept(s, mut v) }
+                else if s.tab == 2u64 { draw_rules(s, mut v) }
+                else if s.tab == 3u64 { draw_server(s, mut v) }
+                else { draw_history(s, mut v) }
+            }
+        }
+    }
+}
+
+// ── History ──────────────────────────────────────────────────────────────────
+
+priv fn draw_history(s: AppState, mut v: ui.View<Msg>) {
+    let total_w: f32 = content_width(v.width())
+    let left_w: f32 = clamp_left(total_w, 0.54, 460.0, 420.0)
+    v.row("history", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        v.col("list_pane", ui.Box { w: .Fixed { pt: left_w }, h: .Fill, gap: 8.0 }) { mut v =>
+            v.row("filters", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+                labeled_input(mut v, "fquery", "SEARCH", s.query.clone(), .Fill, false, |move x| Msg.Query(x))
+                labeled_input(mut v, "fmethod", "METHOD", s.method_filter.clone(), .Fixed { pt: 78.0 }, false, |move x| Msg.MethodFilter(x))
+                labeled_input(mut v, "fhost", "HOST", s.host_filter.clone(), .Fixed { pt: 132.0 }, false, |move x| Msg.HostFilter(x))
+                let clear_st = ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 8.0, disabled: s.flows.len() == 0u64 }
+                ui.kit.button(mut v, "clear", "Clear", clear_st, .Dark, Msg.ClearFlows)
+            }
+            draw_flow_list(s, mut v)
+        }
+        draw_detail(s, mut v)
+    }
+}
+
+priv fn content_width(full_w: f32) -> f32 {
+    let c: f32 = full_w - 237.0
+    if c > 240.0 { c } else { 240.0 }
+}
+
+priv fn clamp_left(total_w: f32, frac: f32, min_w: f32, other_min: f32) -> f32 {
+    let want: f32 = total_w * frac
+    let max_left: f32 = total_w - other_min - 12.0
+    let mut_w: f32 = if want < min_w { min_w } else { want }
+    if mut_w > max_left { mut_w = max_left }
+    if mut_w < 260.0 { 260.0 } else { mut_w }
+}
+
+priv fn draw_flow_list(s: AppState, mut v: ui.View<Msg>) {
+    let card = card_style(mut v, COL_PANEL, 10.0)
+    v.col("flows_card", ui.Box { w: .Fill, h: .Fill, style: card, gap: 0.0 }) { mut v =>
+        let hdr_st = v.style(ui.Style {
+            bg: .Some(rgb(COL_PANEL2))
+            border_w: 1.0
+            border: .Some(rgb(COL_LINE_SOFT))
+            pad: ui.Insets.xy(8.0, 7.0)
+        })
+        v.row("cols", ui.Box { w: .Fill, h: .Hug, style: hdr_st, align: .Center, gap: 6.0 }) { mut v =>
+            let hs = text_style(mut v, COL_FAINT, 9.5, ui.FACE_BOLD)
+            v.text_box("h_id", "#", .Fixed { pt: 34.0 }, .Hug, hs)
+            v.text_box("h_m", "METHOD", .Fixed { pt: 48.0 }, .Hug, hs)
+            v.text_box("h_s", "STATUS", .Fixed { pt: 42.0 }, .Hug, hs)
+            v.text_box("h_h", "HOST", .Fixed { pt: 118.0 }, .Hug, hs)
+            v.text_box("h_p", "PATH", .Fill, .Hug, hs)
+            v.text_box("h_t", "MS", .Fixed { pt: 38.0 }, .Hug, hs)
+        }
+        if s.flows.len() == 0u64 {
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                v.text("empty_title", "No traffic yet", text_style(mut v, COL_MUTED, 13.0, ui.FACE_MEDIUM))
+                v.text("empty_hint", "Point a client at the proxy; captured flows appear here live.", text_style(mut v, COL_FAINT, 11.0, ui.FACE_REGULAR))
+            }
+        } else {
+            v.scroll("flow_scroll", ui.Box { w: .Fill, h: .Fill, gap: 1.0, pad: ui.Insets.xy(2.0, 2.0) }) { mut v =>
+                for i in 0..s.flows.len() {
+                    let f: FlowSummary = s.flows[i]
+                    let selected: bool = f.id == s.selected_flow
+                    let row_bg: ui.Color = if selected { rgba(COL_ACCENT, 0.14) } else { ui.Color.clear() }
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(row_bg)
+                        radius: 5.0
+                        pad: ui.Insets.xy(8.0, 5.0)
+                        hover_bg: .Some(rgb(COL_PANEL2))
+                    })
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: row_st, align: .Center, gap: 6.0 }) { mut v =>
+                        v.on_click(Msg.SelectFlow(f.id))
+                        let sc: u32 = status_rgb(f.status, f.error.clone())
+                        v.text_box("id", "${f.id}", .Fixed { pt: 34.0 }, .Hug, text_style(mut v, COL_FAINT, 10.5, ui.FACE_MONO))
+                        v.text_box("method", f.method.clone(), .Fixed { pt: 48.0 }, .Hug, text_style(mut v, method_rgb(f.method.clone()), 10.5, ui.FACE_BOLD))
+                        v.text_box("status", status_label(f.status, f.error.clone()), .Fixed { pt: 42.0 }, .Hug, text_style(mut v, sc, 11.0, ui.FACE_BOLD))
+                        v.text_box("host", f.host.clone(), .Fixed { pt: 118.0 }, .Hug, text_style(mut v, COL_MUTED, 11.0, ui.FACE_REGULAR))
+                        v.text_box("path", f.path.clone(), .Fill, .Hug, text_style(mut v, COL_TEXT, 11.0, ui.FACE_REGULAR))
+                        v.text_box("ms", "${f.duration_ms}", .Fixed { pt: 38.0 }, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_MONO))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_detail(s: AppState, mut v: ui.View<Msg>) {
+    let card = card_style(mut v, COL_PANEL, 10.0)
+    v.col("detail_pane", ui.Box { w: .Fill, h: .Fill, style: card }) { mut v =>
+        if s.selected_flow == 0u64 {
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                v.text("title", "Select a flow", text_style(mut v, COL_MUTED, 13.0, ui.FACE_MEDIUM))
+                v.text("hint", "Request and response details load here without blocking the UI.", text_style(mut v, COL_FAINT, 11.0, ui.FACE_REGULAR))
+            }
+        } else if !s.has_detail {
+            v.col("loading", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("title", "Loading flow #${s.selected_flow}...", text_style(mut v, COL_MUTED, 12.5, ui.FACE_MEDIUM))
+            }
+        } else {
+            draw_detail_loaded(s, mut v)
+        }
+    }
+}
+
+priv fn draw_detail_loaded(s: AppState, mut v: ui.View<Msg>) {
+    let f: FlowView = s.detail
+    let top_st = v.style(ui.Style { pad: ui.Insets.all(14.0), border_w: 1.0, border: .Some(rgb(COL_LINE_SOFT)) })
+    v.col("detail_top", ui.Box { w: .Fill, h: .Hug, style: top_st, gap: 8.0 }) { mut v =>
+        v.row("summary", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            let sc: u32 = status_rgb(f.status, f.error.clone())
+            v.text_box("status", status_label(f.status, f.error.clone()), .Hug, .Hug, text_style(mut v, sc, 14.0, ui.FACE_BOLD))
+            v.text_box("method", f.method.clone(), .Hug, .Hug, text_style(mut v, method_rgb(f.method.clone()), 12.0, ui.FACE_BOLD))
+            v.text_box("url", "${f.scheme}://${f.host}:${f.port}${f.path}", .Fill, .Hug, text_style(mut v, COL_TEXT, 12.0, ui.FACE_MEDIUM))
+            v.text_box("proto", f.protocol.clone(), .Hug, .Hug, text_style(mut v, COL_INFO, 10.0, ui.FACE_BOLD))
+        }
+        v.row("meta", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+            let ms: str = "duration ${f.duration_ms} ms"
+            let sizes: str = "req ${fmt_bytes(f.req_body_len)} · resp ${fmt_bytes(f.resp_body_len)}"
+            v.text_box("m1", ms, .Hug, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
+            v.text_box("m2", sizes, .Hug, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
+            v.text_box("m3", "kind ${f.kind} · source ${f.source}", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.5, ui.FACE_REGULAR))
+            if f.mcp { v.text_box("m4", "MCP", .Hug, .Hug, text_style(mut v, COL_ACCENT2, 10.0, ui.FACE_BOLD)) }
+        }
+        if f.error.len > 0u64 {
+            v.text_box("err", clip_display(f.error.clone(), 800u64), .Fill, .Hug, text_style(mut v, COL_BAD, 11.0, ui.FACE_MONO))
+        }
+        let rp_st = v.style(ui.Style { bg: .Some(rgb(COL_PANEL2)), radius: 8.0, pad: ui.Insets.all(9.0), border_w: 1.0, border: .Some(rgb(COL_LINE_SOFT)) })
+        v.col("replay", ui.Box { w: .Fill, h: .Hug, style: rp_st, gap: 6.0 }) { mut v =>
+            v.text_box("rh", "REPLAY OVERRIDE", .Fill, .Hug, text_style(mut v, COL_FAINT, 9.5, ui.FACE_BOLD))
+            v.row("rrow", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                input_field(mut v, "rm", s.replay_method.clone(), .Fixed { pt: 64.0 }, false, |move x| Msg.ReplayMethod(x))
+                input_field(mut v, "rp", s.replay_path.clone(), .Fill, true, |move x| Msg.ReplayPath(x))
+                let rs = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0 }
+                ui.kit.button(mut v, "replay_btn", "Replay", rs, .Dark, Msg.ReplaySelected)
+            }
+            input_field(mut v, "rb", s.replay_body.clone(), .Fill, true, |move x| Msg.ReplayBody(x))
+        }
+    }
+    v.scroll("detail_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 12.0 }) { mut v =>
+        draw_text_section(mut v, "req_headers", "REQUEST HEADERS", f.req_headers.clone())
+        if f.req_body.len > 0u64 { draw_text_section(mut v, "req_body", "REQUEST BODY (${f.req_body_len} bytes)", f.req_body.clone()) }
+        draw_text_section(mut v, "resp_headers", "RESPONSE HEADERS", f.resp_headers.clone())
+        if f.resp_body.len > 0u64 { draw_text_section(mut v, "resp_body", "RESPONSE BODY (${f.resp_body_len} bytes)", f.resp_body.clone()) }
+        if f.resp_body.len == 0u64 && f.req_body.len == 0u64 {
+            v.text("no_body", "No captured body.", text_style(mut v, COL_FAINT, 11.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+priv fn draw_text_section(mut v: ui.View<Msg>, key: str, title: str, content: str) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(COL_PANEL2))
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+        border_w: 1.0
+        border: .Some(rgb(COL_LINE_SOFT))
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st, gap: 5.0 }) { mut v =>
+        v.text_box("title", title, .Fill, .Hug, text_style(mut v, COL_FAINT, 9.5, ui.FACE_BOLD))
+        let body: str = if content.len > 0u64 { clip_display(content, 16_000u64) } else { "(empty)" }
+        v.text_box("text", body, .Fill, .Hug, text_style(mut v, COL_TEXT, 11.0, ui.FACE_MONO))
+    }
+}
+
+// ── Intercept ────────────────────────────────────────────────────────────────
+
+priv fn draw_intercept(s: AppState, mut v: ui.View<Msg>) {
+    let toggles_st = v.style(ui.Style {
+        bg: .Some(rgb(COL_PANEL))
+        border_w: 1.0
+        border: .Some(rgb(COL_LINE_SOFT))
+        radius: 10.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    v.row("ic_toggles", ui.Box { w: .Fill, h: .Hug, style: toggles_st, align: .Center, gap: 8.0 }) { mut v =>
+        chip(mut v, "ic_enabled", if s.intercept.enabled { "Intercept ON" } else { "Intercept OFF" }, s.intercept.enabled, COL_ACCENT, Msg.ToggleIntercept(0u64))
+        chip(mut v, "ic_req", "Requests", s.intercept.pause_requests, COL_INFO, Msg.ToggleIntercept(1u64))
+        chip(mut v, "ic_resp", "Responses", s.intercept.pause_responses, COL_ACCENT2, Msg.ToggleIntercept(2u64))
+        chip(mut v, "ic_wsc", "WS client", s.intercept.pause_ws_client, COL_OK, Msg.ToggleIntercept(3u64))
+        chip(mut v, "ic_wss", "WS server", s.intercept.pause_ws_server, COL_WARN, Msg.ToggleIntercept(4u64))
+        v.space()
+        v.text_box("count", "${s.intercept.items.len()} pending", .Hug, .Hug, text_style(mut v, COL_MUTED, 11.0, ui.FACE_MEDIUM))
+    }
+    v.row("ic_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        let left_w: f32 = clamp_left(content_width(v.width()), 0.36, 320.0, 420.0)
+        let list_card = card_style(mut v, COL_PANEL, 10.0)
+        v.col("ic_list", ui.Box { w: .Fixed { pt: left_w }, h: .Fill, style: list_card }) { mut v =>
+            if s.intercept.items.len() == 0u64 {
+                v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                    v.text("title", "Nothing paused", text_style(mut v, COL_MUTED, 13.0, ui.FACE_MEDIUM))
+                    v.text("hint", "Enable interception and matching traffic will wait here.", text_style(mut v, COL_FAINT, 11.0, ui.FACE_REGULAR))
+                }
+            } else {
+                v.scroll("ic_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(5.0), gap: 3.0 }) { mut v =>
+                    for i in 0..s.intercept.items.len() {
+                        let it: InterceptItemView = s.intercept.items[i]
+                        let selected: bool = it.id == s.selected_intercept
+                        let st = v.style(ui.Style {
+                            bg: .Some(if selected { rgba(COL_ACCENT, 0.14) } else { ui.Color.clear() })
+                            hover_bg: .Some(rgb(COL_PANEL2))
+                            radius: 7.0
+                            pad: ui.Insets.xy(8.0, 7.0)
+                        })
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: st, align: .Center, gap: 6.0 }) { mut v =>
+                            v.on_click(Msg.SelectIntercept(it.id))
+                            v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                v.row("line1", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                    v.text_box("phase", it.phase.clone(), .Hug, .Hug, text_style(mut v, COL_ACCENT2, 9.5, ui.FACE_BOLD))
+                                    v.text_box("m", it.method.clone(), .Hug, .Hug, text_style(mut v, method_rgb(it.method.clone()), 10.5, ui.FACE_BOLD))
+                                    v.text_box("id", "#${it.id}", .Fill, .Hug, text_style(mut v, COL_FAINT, 9.5, ui.FACE_MONO))
+                                }
+                                v.text_box("host", it.host.clone(), .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
+                                v.text_box("path", it.path.clone(), .Fill, .Hug, text_style(mut v, COL_TEXT, 11.0, ui.FACE_REGULAR))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let detail_card = card_style(mut v, COL_PANEL, 10.0)
+        v.col("ic_detail", ui.Box { w: .Fill, h: .Fill, style: detail_card }) { mut v =>
+            draw_intercept_detail(s, mut v)
+        }
+    }
+}
+
+priv fn draw_intercept_detail(s: AppState, mut v: ui.View<Msg>) {
+    let sel_idx: Option<u64> = Option.None
+    if s.selected_intercept != 0u64 {
+        for i in 0..s.intercept.items.len() {
+            if s.intercept.items[i].id == s.selected_intercept { sel_idx = Option.Some { value: i } }
+        }
+    }
+    match sel_idx {
+        Option.None => {
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                v.text("title", "Select a paused item", text_style(mut v, COL_MUTED, 13.0, ui.FACE_MEDIUM))
+            }
+        }
+        Option.Some { value: idx } => {
+            let it: InterceptItemView = s.intercept.items[idx]
+            let top_st = v.style(ui.Style { pad: ui.Insets.all(14.0), border_w: 1.0, border: .Some(rgb(COL_LINE_SOFT)) })
+            v.col("ic_top", ui.Box { w: .Fill, h: .Hug, style: top_st, gap: 8.0 }) { mut v =>
+                v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text_box("phase", it.phase.clone(), .Hug, .Hug, text_style(mut v, COL_ACCENT2, 10.0, ui.FACE_BOLD))
+                    v.text_box("method", it.method.clone(), .Hug, .Hug, text_style(mut v, method_rgb(it.method.clone()), 12.0, ui.FACE_BOLD))
+                    v.text_box("url", "${it.host}${it.path}", .Fill, .Hug, text_style(mut v, COL_TEXT, 12.0, ui.FACE_MEDIUM))
+                    v.text_box("id", "#${it.id}", .Hug, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_MONO))
+                }
+                v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    let fwd = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0 }
+                    let drp = ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 8.0 }
+                    ui.kit.button(mut v, "fwd", "Forward", fwd, .Dark, Msg.ResolveInterceptForward(it.id))
+                    ui.kit.button(mut v, "drop", "Drop", drp, .Dark, Msg.ResolveInterceptDrop(it.id))
+                    v.text_box("hint", "Use the web UI or MCP to edit headers/body before forwarding.", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_REGULAR))
+                }
+            }
+            v.scroll("ic_scroll_detail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
+                draw_text_section(mut v, "ic_headers", "HEADERS", it.headers.clone())
+                if it.body.len > 0u64 { draw_text_section(mut v, "ic_body", "BODY (${it.body.len} bytes)", it.body.clone()) }
+                else { v.text("no_body", "No captured body.", text_style(mut v, COL_FAINT, 11.0, ui.FACE_REGULAR)) }
+            }
+        }
+    }
+}
+
+// ── Rules ────────────────────────────────────────────────────────────────────
+
+priv fn draw_rules(s: AppState, mut v: ui.View<Msg>) {
+    v.row("rules", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        let card = card_style(mut v, COL_PANEL, 10.0)
+        let form_w: f32 = clamp_left(content_width(v.width()), 0.42, 400.0, 360.0)
+        v.col("rules_list", ui.Box { w: .Fill, h: .Fill, style: card }) { mut v =>
+            if s.rules.len() == 0u64 {
+                v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                    v.text("title", "No rewrite rules", text_style(mut v, COL_MUTED, 13.0, ui.FACE_MEDIUM))
+                    v.text("hint", "Create one from the form on the right.", text_style(mut v, COL_FAINT, 11.0, ui.FACE_REGULAR))
+                }
+            } else {
+                v.scroll("rules_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(8.0), gap: 6.0 }) { mut v =>
+                    for i in 0..s.rules.len() {
+                        let r: RuleView = s.rules[i]
+                        let st = v.style(ui.Style {
+                            bg: .Some(rgb(COL_PANEL2))
+                            radius: 8.0
+                            pad: ui.Insets.all(10.0)
+                            border_w: 1.0
+                            border: .Some(rgb(COL_LINE_SOFT))
+                        })
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Hug, style: st, align: .Center, gap: 10.0 }) { mut v =>
+                            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                                v.row("l1", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                                    v.text_box("name", if r.name.len > 0u64 { r.name.clone() } else { "(unnamed)" }, .Fill, .Hug, text_style(mut v, COL_TEXT, 12.5, ui.FACE_MEDIUM))
+                                    v.text_box("phase", r.phase.clone(), .Hug, .Hug, text_style(mut v, COL_INFO, 9.5, ui.FACE_BOLD))
+                                    v.text_box("action", r.action.clone(), .Hug, .Hug, text_style(mut v, COL_ACCENT2, 9.5, ui.FACE_BOLD))
+                                }
+                                v.text_box("match", rule_match_text(r), .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_MONO))
+                                v.text_box("detail", rule_detail_text(r), .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_REGULAR))
+                            }
+                            let del = ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 7.0 }
+                            ui.kit.button(mut v, "del", "Delete", del, .Dark, Msg.DeleteRule(r.id))
+                        }
+                    }
+                }
+            }
+        }
+        v.col("rule_form", ui.Box { w: .Fixed { pt: form_w }, h: .Fill, style: card }) { mut v =>
+            draw_rule_form(s, mut v)
+        }
+    }
+}
+
+priv fn rule_match_text(r: RuleView) -> str {
+    let out: str = "all requests"
+    let parts: Vec<str> = []
+    if r.match_host.len > 0u64 { parts.push("host~${r.match_host}") }
+    if r.match_method.len > 0u64 { parts.push("method=${r.match_method}") }
+    if r.match_path.len > 0u64 { parts.push("path~${r.match_path}") }
+    if parts.len() == 0u64 { return out }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i > 0u64 { b.push_str(" · ") }
+        b.push_str(parts[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn rule_detail_text(r: RuleView) -> str {
+    if r.action == "block" || r.action == "set_status" { return "status ${r.status}" }
+    if r.action == "set_header" { return "${r.header_name}: ${r.header_value}" }
+    if r.action == "remove_header" { return "remove ${r.header_name}" }
+    if r.action == "replace_body" { return "replace body (${r.replace.len} bytes)" }
+    if r.action == "find_replace_body" { return "\"${r.find}\" -> \"${r.replace}\"" }
+    r.action.clone()
+}
+
+const RULE_ACTIONS: [str; 6] = ["block", "set_status", "set_header", "remove_header", "replace_body", "find_replace_body"]
+
+priv fn draw_rule_form(s: AppState, mut v: ui.View<Msg>) {
+    v.scroll("rule_form_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
+        v.text_box("title", "NEW RULE", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_BOLD))
+        labeled_input(mut v, "r_name", "Name", s.rule_name.clone(), .Fill, false, |move x| Msg.RuleName(x))
+        v.col("phase", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text_box("lbl", "PHASE", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_BOLD))
+            v.row("chips", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                chip(mut v, "p_req", "Request", s.rule_phase == "request", COL_INFO, Msg.RulePhase(0u64))
+                chip(mut v, "p_resp", "Response", s.rule_phase == "response", COL_ACCENT2, Msg.RulePhase(1u64))
+            }
+        }
+        v.col("action", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text_box("lbl", "ACTION", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_BOLD))
+            v.row("a_row1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                chip(mut v, "a0", RULE_ACTIONS[0u64], s.rule_action == RULE_ACTIONS[0u64], COL_ACCENT, Msg.RuleAction(RULE_ACTIONS[0u64].clone()))
+                chip(mut v, "a1", RULE_ACTIONS[1u64], s.rule_action == RULE_ACTIONS[1u64], COL_ACCENT2, Msg.RuleAction(RULE_ACTIONS[1u64].clone()))
+                chip(mut v, "a2", RULE_ACTIONS[2u64], s.rule_action == RULE_ACTIONS[2u64], COL_INFO, Msg.RuleAction(RULE_ACTIONS[2u64].clone()))
+            }
+            v.row("a_row2", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                chip(mut v, "a3", RULE_ACTIONS[3u64], s.rule_action == RULE_ACTIONS[3u64], COL_WARN, Msg.RuleAction(RULE_ACTIONS[3u64].clone()))
+                chip(mut v, "a4", RULE_ACTIONS[4u64], s.rule_action == RULE_ACTIONS[4u64], COL_OK, Msg.RuleAction(RULE_ACTIONS[4u64].clone()))
+                chip(mut v, "a5", RULE_ACTIONS[5u64], s.rule_action == RULE_ACTIONS[5u64], COL_BAD, Msg.RuleAction(RULE_ACTIONS[5u64].clone()))
+            }
+        }
+        v.text_box("match_lbl", "MATCH (EMPTY MATCHES ANY)", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_BOLD))
+        v.row("match1", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            labeled_input(mut v, "r_mhost", "Host contains", s.rule_match_host.clone(), .Fill, false, |move x| Msg.RuleMatchHost(x))
+            labeled_input(mut v, "r_mm", "Method", s.rule_match_method.clone(), .Fixed { pt: 88.0 }, false, |move x| Msg.RuleMatchMethod(x))
+        }
+        labeled_input(mut v, "r_mp", "Path contains", s.rule_match_path.clone(), .Fill, false, |move x| Msg.RuleMatchPath(x))
+        if s.rule_action == "set_header" || s.rule_action == "remove_header" {
+            labeled_input(mut v, "r_hn", "Header name", s.rule_header_name.clone(), .Fill, false, |move x| Msg.RuleHeaderName(x))
+            if s.rule_action == "set_header" {
+                labeled_input(mut v, "r_hv", "Header value", s.rule_header_value.clone(), .Fill, false, |move x| Msg.RuleHeaderValue(x))
+            }
+        }
+        if s.rule_action == "replace_body" {
+            labeled_input(mut v, "r_rep", "Replacement body", s.rule_replace.clone(), .Fill, true, |move x| Msg.RuleReplace(x))
+        }
+        if s.rule_action == "find_replace_body" {
+            labeled_input(mut v, "r_find", "Find", s.rule_find.clone(), .Fill, true, |move x| Msg.RuleFind(x))
+            labeled_input(mut v, "r_rep2", "Replace", s.rule_replace.clone(), .Fill, true, |move x| Msg.RuleReplace(x))
+        }
+        if s.rule_action == "block" || s.rule_action == "set_status" {
+            labeled_input(mut v, "r_status", "Status code", s.rule_status.clone(), .Fixed { pt: 110.0 }, true, |move x| Msg.RuleStatus(x))
+        }
+        let create_st = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0, fill: true }
+        ui.kit.button(mut v, "create_rule", "Create rule", create_st, .Dark, Msg.CreateRule)
+    }
+}
+
+// ── Server & Scope ───────────────────────────────────────────────────────────
+
+priv fn stat_card(mut v: ui.View<Msg>, key: str, label: str, value: str, c: u32) {
+    let st = v.style(ui.Style {
+        bg: .Some(rgb(COL_PANEL))
+        border_w: 1.0
+        border: .Some(rgb(COL_LINE))
+        radius: 10.0
+        pad: ui.Insets.all(12.0)
+    })
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st, gap: 3.0 }) { mut v =>
+        v.text_box("label", label, .Fill, .Hug, text_style(mut v, COL_MUTED, 10.0, ui.FACE_BOLD))
+        v.text_box("value", value, .Fill, .Hug, text_style(mut v, c, 20.0, ui.FACE_BOLD))
+    }
+}
+
+priv fn kv_row(mut v: ui.View<Msg>, key: str, label: str, value: str, c: u32) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }) { mut v =>
+        v.text_box("k", label, .Fixed { pt: 140.0 }, .Hug, text_style(mut v, COL_MUTED, 11.0, ui.FACE_MEDIUM))
+        v.text_box("v", if value.len > 0u64 { value } else { "(none)" }, .Fill, .Hug, text_style(mut v, c, 11.0, ui.FACE_MONO))
+    }
+}
+
+priv fn draw_server(s: AppState, mut v: ui.View<Msg>) {
+    let st: StatusView = s.status
+    v.row("stats", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        stat_card(mut v, "s_flows", "CAPTURED FLOWS", "${st.flows}", COL_TEXT)
+        stat_card(mut v, "s_rules", "RULES", "${st.rules}", COL_INFO)
+        stat_card(mut v, "s_pending", "PENDING INTERCEPTS", "${st.pending_intercepts}", COL_ACCENT2)
+        stat_card(mut v, "s_export", "EXPORTED ROWS", "${st.export_rows}", COL_OK)
+        stat_card(mut v, "s_mcp", "MCP CALLS", "${st.mcp_flows}", COL_ACCENT)
+    }
+    v.row("server_body", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }) { mut v =>
+        let info_card = card_style(mut v, COL_PANEL, 10.0)
+        v.col("info", ui.Box { w: .Fill, h: .Fill, style: info_card, gap: 8.0 }) { mut v =>
+            v.col("info_inner", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 8.0 }) { mut v =>
+                v.text_box("title", "SERVER STATUS", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_BOLD))
+                v.scroll("info_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
+                    kv_row(mut v, "k_proxy", "Proxy listener", st.proxy_addr.clone(), COL_TEXT)
+                    kv_row(mut v, "k_admin", "Admin listener", st.admin_addr.clone(), COL_TEXT)
+                    kv_row(mut v, "k_ca", "CA directory", st.ca_dir.clone(), COL_MUTED)
+                    kv_row(mut v, "k_log", "Flow log", st.log_path.clone(), COL_MUTED)
+                    kv_row(mut v, "k_ch", "ClickHouse", st.clickhouse.clone(), if st.clickhouse == "disabled" { COL_FAINT } else { COL_OK })
+                    kv_row(mut v, "k_up", "Upstream proxy", st.upstream_proxy.clone(), COL_MUTED)
+                    kv_row(mut v, "k_auth", "Auth", "proxy=${st.proxy_auth} · admin=${st.admin_auth}", COL_MUTED)
+                    kv_row(mut v, "k_ver", "Store version", "${st.version}", COL_FAINT)
+                }
+            }
+        }
+        let scope_card = card_style(mut v, COL_PANEL, 10.0)
+        v.col("scope", ui.Box { w: .Fixed { pt: 380.0 }, h: .Fill, style: scope_card }) { mut v =>
+            v.scroll("scope_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
+                v.text_box("title", "CAPTURE SCOPE", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_BOLD))
+                v.text_box("hint", "Comma-separated host patterns. Empty captures all traffic.", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
+                labeled_input(mut v, "scope_in", "Scope", s.scope_text.clone(), .Fill, true, |move x| Msg.ScopeText(x))
+                v.text_box("tls_lbl", "TLS PASSTHROUGH", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_BOLD))
+                v.text_box("tls_hint", "Hosts left as opaque CONNECT tunnels (no MITM).", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
+                labeled_input(mut v, "pass_in", "Passthrough hosts", s.passthrough_text.clone(), .Fill, true, |move x| Msg.PassthroughText(x))
+                let save_st = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0, fill: true }
+                ui.kit.button(mut v, "save_scope", "Save scope", save_st, .Dark, Msg.SaveScope)
+                v.text_box("saved", "Scope changes are persisted in state.json by the server.", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_REGULAR))
+            }
+        }
+    }
+}
