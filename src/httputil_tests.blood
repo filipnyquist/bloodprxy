@@ -64,3 +64,17 @@ test "parse_response_head detects framing and status" {
     let p4: RespHead = parse_response_head(head, true) ?? fail std.NotFound {}
     assert p4.framing is Framing.Empty
 }
+
+
+test "lenient head parser accepts ambiguous framing and raw builder preserves headers" {
+    let raw: str = "POST http://example.test/p?q=1 HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nX-Dup: a\r\nX-Dup: b\r\nContent-Length: 9\r\n\r\n"
+    let info: LenientHeadInfo = parse_head_lenient(raw) ?? fail std.NotFound {}
+    assert info.method == "POST" && info.target == "http://example.test/p?q=1"
+    assert info.chunked && info.content_length == 5u64
+    let propx: LenientHeadInfo = parse_head_lenient("PROPFIND /x HTTP/1.1\r\nHost: h.test\r\n\r\n") ?? fail std.NotFound {}
+    assert propx.method == "PROPFIND" && propx.target == "/x" && !propx.chunked && propx.content_length == 0u64
+    let bytes: Vec<u8> = build_raw_upstream_request(raw, "POST", "/p?q=1", "example.test", true, std.bytes.of_str("5\r\nhello\r\n0\r\n\r\n").view_of())
+    let out: str = std.text.from_utf8_lossy(bytes)
+    assert out.starts_with("POST /p?q=1 HTTP/1.1\r\n")
+    assert out.contains("Content-Length: 5\r\nTransfer-Encoding: chunked\r\nX-Dup: a\r\nX-Dup: b\r\nContent-Length: 9\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+}

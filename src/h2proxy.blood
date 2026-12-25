@@ -1113,6 +1113,11 @@ priv fn h2_process_stream(
                             let is_sse: bool = headers_contain_type(resp_head.headers, "text/event-stream")
                             let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
                             let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
+                            let body_rules: bool = rules_need_body(resp_rules.clone())
+                            let streaming_framing: bool = resp_head.framing is Framing.Chunked || resp_head.framing is Framing.UntilClose
+                            if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules && streaming_framing {
+                                return h2_streaming_intercept_h1(s, mut pending, mut ready, cap, stream, ctx, upstream, resp_head, is_head, method, host, target, resp_rules, intercept_resp, is_sse, mut flow)
+                            }
                             if resp_rules.len() > 0u64 || intercept_resp {
                                 let (up2, rb) = read_full_body(upstream, resp_head.framing, BUFFER_BODY_CAP)
                                 up2.close()
@@ -1247,6 +1252,31 @@ pub fn H2Session.open_client(move client: BufRead, cfg: http.H2Config) -> H2Sess
     H2Session { client: client, conn: conn, input: std.bytes.Bytes.new(), at: 0u64, out: out, broken: "", eof: false, shim: H2Shim.new(false) }
 }
 
+pub fn H2Session.open_client_shim(move client: BufRead, cfg: http.H2Config) -> H2Session {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let conn: http.H2Conn = http.H2Conn.open(http.H2Role.Client, cfg, mut out)
+    H2Session { client: client, conn: conn, input: std.bytes.Bytes.new(), at: 0u64, out: out, broken: "", eof: false, shim: H2Shim.new_client() }
+}
+
+pub fn H2Session.await_settings(move s: H2Session) -> H2Session needs { std.sys.Net } {
+    let s0: H2Session = s.flush()
+    let result: H2Session = loop (cur: H2Session = s0) {
+        if cur.shim.peer_settings_received || cur.broken().len > 0u64 || cur.is_eof() { break cur }
+        let (s2, out) = cur.read_event()
+        match out {
+            H2EventOut.Event { event: _ } => continue(s2),
+            H2EventOut.Progress => continue(s2),
+            H2EventOut.Eof => break s2,
+            H2EventOut.Error { message: _ } => break s2,
+        }
+    }
+    result
+}
+
+pub fn H2Session.peer_connect_protocol(s: H2Session) -> bool { s.shim.peer_connect_protocol }
+
+pub fn H2Session.is_eof(s: H2Session) -> bool { s.eof }
+
 pub fn H2Session.open_stream(move s: H2Session, move headers: Vec<http.H2Field>, end_stream: bool) -> (H2Session, u32, bool) needs { std.sys.Net } {
     let H2Session { client, conn, input, at, out, broken, eof, shim } = move s
     if broken.len > 0u64 {
@@ -1258,7 +1288,7 @@ pub fn H2Session.open_stream(move s: H2Session, move headers: Vec<http.H2Field>,
     } catch {
         e => Result.Err(e)
     }
-    let (c2, ferr) = h2_flush_block(client, mut out)
+    let (c2, ferr) = h2_flush_session(client, mut shim, mut out)
     let (bl, id, ok): (str, u32, bool) = match rec {
         Result.Ok { value: sid } => {
             if ferr.len > 0u64 { (ferr, sid, false) } else { ("", sid, true) }
@@ -1847,6 +1877,11 @@ priv fn h2_process_upstream(
     }
     let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
     let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
+    let body_rules: bool = rules_need_body(resp_rules.clone())
+    if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules {
+        let is_head: bool = method == "HEAD"
+        return h2_up_stream_headers(s, mut pending, mut ready, dcap, did, ctx, up1, uid, is_head, move st1, method, host, target, resp_rules, intercept_resp, mut flow)
+    }
     if resp_rules.len() > 0u64 || intercept_resp {
         let (up2, st2) = h2_up_collect(up1, uid, move st1, BUFFER_BODY_CAP)
         up2.close()
@@ -2180,7 +2215,7 @@ priv fn h2_process_connect(
             }
         }
     } else {
-        let opened: UpstreamResult = open_upstream(host, port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy)
+        let opened: UpstreamResult = open_upstream_h2_capable(host, port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy)
         match opened {
             UpstreamResult.Failed { message } => {
                 let msg: str = "WebSocket upstream error: ${message}"
@@ -2192,6 +2227,13 @@ priv fn h2_process_connect(
                 (s1, pump.stop)
             }
             UpstreamResult.Open { br: upstream } => {
+                let up_h2: bool = match upstream.alpn() {
+                    Option.Some { value } => value == "h2",
+                    Option.None => false,
+                }
+                if up_h2 {
+                    return h2_process_ws_upstream_h2(s, mut pending, mut ready, cap, sid, ctx, upstream, scheme.clone(), host.clone(), port, authority.clone(), path.clone(), hdrs.clone(), mut flow)
+                }
                 let seed_res: Result<[u8; 32], ConnError> = try { Result.Ok(random32()?) } catch { e => Result.Err(e) }
                 let seed: [u8; 32] = match seed_res {
                     Result.Ok(v) => v,
@@ -2274,6 +2316,609 @@ priv fn h2_process_connect(
                     }
                 }
             }
+        }
+    }
+}
+
+priv fn h2_streaming_intercept_h1(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    stream: u32,
+    ctx: ProxyCtx,
+    move upstream: BufRead,
+    resp_head: RespHead,
+    is_head: bool,
+    method: str,
+    host: str,
+    target: str,
+    resp_rules: Vec<Rule>,
+    intercept_resp: bool,
+    is_sse: bool,
+    mut flow: Flow,
+) -> (H2Session, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let rout: RuleOutcome = apply_rules(resp_rules, resp_head.headers, "", resp_head.status)
+    let final_status: u16 = rout.status
+    let mut_headers: str = rout.headers.clone()
+    let rule_body: str = rout.body.clone()
+    flow.status = final_status
+    flow.resp_headers = mut_headers.clone()
+    flow.resp_content_type = header_lookup(mut_headers, "content-type") ?? ""
+    flow.kind = if is_sse { "sse" } else { "http" }
+    if rout.matched.len > 0u64 { flow.matched_rule = rout.matched.clone() }
+    if rout.blocked {
+        upstream.close()
+        let body: Vec<u8> = std.bytes.of_str(rule_body)
+        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, final_status, mut_headers, body)
+        flow.resp_body = rule_body.clone()
+        flow.resp_body_len = rule_body.len
+        flow.error = "blocked by rule ${rout.matched}"
+        let _ = finish_flow(ctx, flow)
+        return (s1, pump.stop)
+    }
+    if intercept_resp {
+        let item_i: InterceptItem = InterceptItem {
+            phase: "response-headers",
+            method: method.clone(),
+            host: host.clone(),
+            path: target.clone(),
+            status: final_status,
+            headers: mut_headers.clone(),
+            body: "",
+            created_ms: now_ms(),
+        }
+        let iid: u64 = store_intercept_create(ctx.store, item_i)
+        let res: InterceptResolution = wait_intercept(ctx.store, iid)
+        match res.action {
+            "drop" => {
+                upstream.close()
+                let msg: str = "response dropped in intercept"
+                let body: Vec<u8> = std.bytes.of_str("${msg}\n")
+                let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 403u16, "Content-Type: text/plain\r\n", body)
+                flow.status = 403u16
+                flow.resp_headers = "Content-Type: text/plain"
+                flow.resp_body = "${msg}\n"
+                flow.resp_body_len = flow.resp_body.len
+                flow.matched_rule = "intercept"
+                flow.error = msg
+                let _ = finish_flow(ctx, flow)
+                return (s1, pump.stop)
+            }
+            "edit" => {
+                mut_headers = res.headers.clone()
+                if res.body.len > 0u64 {
+                    upstream.close()
+                    let body: Vec<u8> = std.bytes.of_str(res.body)
+                    let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, final_status, mut_headers, body)
+                    flow.resp_headers = flow.resp_headers.clone()
+                    flow.resp_body = res.body.clone()
+                    flow.resp_body_len = res.body.len
+                    flow.resp_truncated = false
+                    flow.matched_rule = "intercept"
+                    let _ = finish_flow(ctx, flow)
+                    return (s1, pump.stop)
+                }
+                flow.resp_headers = mut_headers.clone()
+                flow.resp_content_type = header_lookup(mut_headers, "content-type") ?? ""
+                flow.matched_rule = "intercept"
+            }
+            _ => (),
+        }
+    }
+    let final_headers: str = mut_headers.clone()
+    let (s1, pump, _ok, _err) = h2_relay_h1_body(s, mut pending, mut ready, cap, stream, upstream, resp_head.framing, is_head, final_status, final_headers, mut flow)
+    flow.kind = if is_sse { "sse" } else { "http" }
+    if pump.reset { flow.error = "client reset stream" }
+    let _ = finish_flow(ctx, flow)
+    (s1, pump.stop)
+}
+
+priv fn h2_up_stream_headers(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    dcap: u64,
+    did: u32,
+    ctx: ProxyCtx,
+    move up1: H2Session,
+    uid: u32,
+    is_head: bool,
+    move st1: H2UpState,
+    method: str,
+    host: str,
+    target: str,
+    resp_rules: Vec<Rule>,
+    intercept_resp: bool,
+    mut flow: Flow,
+) -> (H2Session, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let stv: H2UpState = st1
+    let got_head: (H2Session, bool) = loop (u: H2Session = up1) {
+        if stv.headers_received || stv.complete || stv.error.len > 0u64 || stv.goaway { break (u, true) }
+        let (u2, stop) = h2_up_pump(u, uid, mut stv, BUFFER_BODY_CAP)
+        if stop { break (u2, true) }
+        continue(u2)
+    }
+    let (up_h, _done) = got_head
+    if stv.error.len > 0u64 || !stv.headers_received {
+        let err: str = if stv.error.len > 0u64 { stv.error.clone() } else { "upstream HTTP/2 response missing headers" }
+        up_h.close()
+        let msg: str = "upstream error: ${err}"
+        let body: Vec<u8> = std.bytes.of_str("${msg}\n")
+        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, dcap, did, 502u16, "Content-Type: text/plain\r\n", body)
+        flow.status = 502u16
+        flow.resp_headers = "Content-Type: text/plain"
+        flow.resp_body = "${msg}\n"
+        flow.resp_body_len = flow.resp_body.len
+        flow.error = msg
+        let _ = finish_flow(ctx, flow)
+        return (s1, pump.stop)
+    }
+    let rout: RuleOutcome = apply_rules(resp_rules, stv.headers, "", stv.status)
+    let final_status: u16 = rout.status
+    let mut_headers: str = rout.headers.clone()
+    let rule_body: str = rout.body.clone()
+    flow.status = final_status
+    flow.resp_headers = mut_headers.clone()
+    flow.resp_content_type = header_lookup(mut_headers, "content-type") ?? ""
+    if rout.matched.len > 0u64 { flow.matched_rule = rout.matched.clone() }
+    if rout.blocked {
+        up_h.close()
+        let body: Vec<u8> = std.bytes.of_str(rule_body)
+        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, dcap, did, final_status, mut_headers, body)
+        flow.resp_body = rule_body.clone()
+        flow.resp_body_len = rule_body.len
+        flow.error = "blocked by rule ${rout.matched}"
+        let _ = finish_flow(ctx, flow)
+        return (s1, pump.stop)
+    }
+    if intercept_resp {
+        let item_i: InterceptItem = InterceptItem {
+            phase: "response-headers",
+            method: method.clone(),
+            host: host.clone(),
+            path: target.clone(),
+            status: final_status,
+            headers: mut_headers.clone(),
+            body: "",
+            created_ms: now_ms(),
+        }
+        let iid: u64 = store_intercept_create(ctx.store, item_i)
+        let res: InterceptResolution = wait_intercept(ctx.store, iid)
+        match res.action {
+            "drop" => {
+                up_h.close()
+                let msg: str = "response dropped in intercept"
+                let body: Vec<u8> = std.bytes.of_str("${msg}\n")
+                let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, dcap, did, 403u16, "Content-Type: text/plain\r\n", body)
+                flow.status = 403u16
+                flow.resp_headers = "Content-Type: text/plain"
+                flow.resp_body = "${msg}\n"
+                flow.resp_body_len = flow.resp_body.len
+                flow.matched_rule = "intercept"
+                flow.error = msg
+                let _ = finish_flow(ctx, flow)
+                return (s1, pump.stop)
+            }
+            "edit" => {
+                mut_headers = res.headers.clone()
+                if res.body.len > 0u64 {
+                    up_h.close()
+                    let body: Vec<u8> = std.bytes.of_str(res.body)
+                    let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, dcap, did, final_status, mut_headers, body)
+                    flow.resp_headers = res.headers.clone()
+                    flow.resp_body = res.body.clone()
+                    flow.resp_body_len = res.body.len
+                    flow.resp_truncated = false
+                    flow.matched_rule = "intercept"
+                    let _ = finish_flow(ctx, flow)
+                    return (s1, pump.stop)
+                }
+                flow.resp_headers = mut_headers.clone()
+                flow.resp_content_type = header_lookup(mut_headers, "content-type") ?? ""
+                flow.matched_rule = "intercept"
+            }
+            _ => (),
+        }
+    }
+    stv.status = final_status
+    stv.headers = mut_headers
+    h2_up_stream(s, mut pending, mut ready, dcap, did, ctx, up_h, uid, is_head, move stv, mut flow)
+}
+
+priv fn h2_ws_response_fields_status(status: u16, headers: str) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = []
+    fields.push(h2_field(":status", "${status}"))
+    for line in headers.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name: str = std.text.lower(trimmed[0..colon].trim())
+        if name == "connection" || name == "keep-alive" || name == "upgrade" || name == "sec-websocket-accept" || name == "transfer-encoding" || name == "content-length" || name == "proxy-connection" { continue }
+        let value: str = trimmed[colon + 1u64..trimmed.len()].trim()
+        fields.push(h2_field(name, value))
+    }
+    fields
+}
+
+priv fn h2_h2_tunnel_client_event(
+    move d: H2Session,
+    mut dpending: Vec<H2Pending>,
+    mut dready: Vec<u32>,
+    dcap: u64,
+    dsid: u32,
+    move ev: http.H2StreamEvent,
+    move up: H2Session,
+    usid: u32,
+    ctx: ProxyCtx,
+    mut flow: Flow,
+    mut cb: std.bytes.Bytes,
+    mut ub: std.bytes.Bytes,
+    mut wframes: u64,
+) -> (H2Session, H2Session, bool) needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
+    match ev {
+        http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+            if stream == dsid {
+                let n: u64 = bytes.len()
+                let d2: H2Session = d.release_capacity(dsid, n)
+                flow.req_body_len += n
+                let wr: WsFeedOut = ws_intercept_feed(true, bytes.view_of(), mut cb, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut wframes)
+                let fwd: Vec<u8> = wr.forward
+                if fwd.len() == 0u64 && !end_stream {
+                    return (d2, up, true)
+                }
+                let (up2, ok) = if fwd.len() > 0u64 {
+                    let (u, k) = up.send_data(usid, fwd.view_of(), end_stream)
+                    (u, k)
+                } else {
+                    let empty: [u8] = []
+                    up.send_data(usid, empty, true)
+                }
+                if !ok { flow.error = "upstream extended CONNECT write failed" }
+                return (d2, up2, ok)
+            }
+            let ev2: http.H2StreamEvent = http.H2StreamEvent.Data { stream: stream, bytes: bytes, end_stream: end_stream }
+            let (d2, _flags) = h2_handle_event(d, mut dpending, mut dready, ev2, dcap)
+            (d2, up, true)
+        }
+        http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+            if stream == dsid { return (d, up, true) }
+            let ev2: http.H2StreamEvent = http.H2StreamEvent.Headers { stream: stream, headers: headers, end_stream: end_stream }
+            let (d2, _flags) = h2_handle_event(d, mut dpending, mut dready, ev2, dcap)
+            (d2, up, true)
+        }
+        http.H2StreamEvent.Trailers { stream, trailers } => {
+            if stream == dsid { return (d, up, true) }
+            let ev2: http.H2StreamEvent = http.H2StreamEvent.Trailers { stream: stream, trailers: trailers }
+            let (d2, _flags) = h2_handle_event(d, mut dpending, mut dready, ev2, dcap)
+            (d2, up, true)
+        }
+        http.H2StreamEvent.Informational { stream: _, headers: _ } => (d, up, true),
+        http.H2StreamEvent.Reset { stream, code: _ } => {
+            if stream == dsid { return (d, up, false) }
+            let ev2: http.H2StreamEvent = http.H2StreamEvent.Reset { stream: stream, code: 0u32 }
+            let (d2, _flags) = h2_handle_event(d, mut dpending, mut dready, ev2, dcap)
+            (d2, up, true)
+        }
+        http.H2StreamEvent.GoAway { last: _, code: _ } => (d, up, false),
+    }
+}
+
+priv fn h2_process_ws_upstream_h2(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    sid: u32,
+    ctx: ProxyCtx,
+    move upstream: BufRead,
+    scheme: str,
+    host: str,
+    port: u16,
+    authority: str,
+    path: str,
+    hdrs: str,
+    mut flow: Flow,
+) -> (H2Session, bool) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} {
+    let ucfg: http.H2Config = http.H2Config.streaming()
+    ucfg.max_body = BUFFER_BODY_CAP
+    let up0: H2Session = H2Session.open_client_shim(upstream, ucfg)
+    let up1: H2Session = up0.await_settings()
+    if up1.broken().len > 0u64 || up1.is_eof() || !up1.peer_connect_protocol() {
+        up1.close()
+        let msg: str = "WebSocket origin did not advertise RFC 8441 extended CONNECT"
+        let body: Vec<u8> = std.bytes.of_str("${msg}\n")
+        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
+        flow.status = 502u16
+        flow.error = msg
+        let _ = finish_flow(ctx, flow)
+        return (s1, pump.stop)
+    }
+    let auth_hdr: str = if authority.len > 0u64 { authority.clone() } else { host_for_header(host, port) }
+    let fields: Vec<http.H2Field> = []
+    fields.push(h2_field(":method", "GET"))
+    fields.push(h2_field(":scheme", scheme))
+    fields.push(h2_field(":authority", auth_hdr))
+    fields.push(h2_field(":path", path))
+    fields.push(h2_field(H2_UP_CONNECT_MARKER, "websocket"))
+    for line in hdrs.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name: str = std.text.lower(trimmed[0..colon].trim())
+        if name == "connection" || name == "keep-alive" || name == "upgrade" || name == "host" || name == "transfer-encoding" || name == "content-length" || name == "proxy-connection" || name == "proxy-authorization" || name == "te" || name == "trailer" { continue }
+        let value: str = trimmed[colon + 1u64..trimmed.len()].trim()
+        fields.push(h2_field(name, value))
+    }
+    let (up2, uid, opened) = up1.open_stream(move fields, false)
+    if !opened {
+        up2.close()
+        let msg: str = "WebSocket extended CONNECT open failed"
+        let body: Vec<u8> = std.bytes.of_str("${msg}\n")
+        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
+        flow.status = 502u16
+        flow.error = msg
+        let _ = finish_flow(ctx, flow)
+        return (s1, pump.stop)
+    }
+    let head_res: (H2Session, bool, u16, str, bool) = loop (u: H2Session = up2) {
+        let (u2, out) = u.read_event()
+        match out {
+            H2EventOut.Event { event } => {
+                match event {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        if stream != uid { continue(u2) }
+                        match h2_response_status_text(headers) {
+                            Option.Some { value: (status, htxt) } => break (u2, true, status, htxt, end_stream),
+                            Option.None => break (u2, false, 0u16, "", end_stream),
+                        }
+                    }
+                    http.H2StreamEvent.Reset { stream, code: _ } => {
+                        if stream == uid { break (u2, false, 0u16, "", true) }
+                        continue(u2)
+                    }
+                    http.H2StreamEvent.GoAway { last: _, code: _ } => break (u2, false, 0u16, "", true),
+                    http.H2StreamEvent.Data { stream: _, bytes: _, end_stream: _ } => continue(u2),
+                    http.H2StreamEvent.Trailers { stream: _, trailers: _ } => continue(u2),
+                    http.H2StreamEvent.Informational { stream: _, headers: _ } => continue(u2),
+                }
+            }
+            H2EventOut.Progress => continue(u2),
+            H2EventOut.Eof => break (u2, false, 0u16, "", true),
+            H2EventOut.Error { message: _ } => break (u2, false, 0u16, "", true),
+        }
+    }
+    let (up_end, head_ok, up_status, up_headers, head_end) = head_res
+    if !head_ok || up_status < 200u16 || up_status >= 300u16 {
+        up_end.close()
+        let msg: str = if head_ok { "WebSocket extended CONNECT rejected with status ${up_status}" } else { "WebSocket extended CONNECT response missing headers" }
+        let body: Vec<u8> = std.bytes.of_str("${msg}\n")
+        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
+        flow.status = 502u16
+        flow.error = msg
+        let _ = finish_flow(ctx, flow)
+        return (s1, pump.stop)
+    }
+    flow.status = up_status
+    flow.resp_headers = up_headers.clone()
+    flow.kind = "ws"
+    let resp_fields: Vec<http.H2Field> = h2_ws_response_fields_status(up_status, up_headers)
+    let (d1, sent) = s.send_headers(sid, move resp_fields, head_end)
+    if !sent || head_end {
+        up_end.close()
+        if !sent { flow.error = "client write failed" }
+        let _ = finish_flow(ctx, flow)
+        return (d1, false)
+    }
+    h2_tunnel_relay_h2_up(d1, mut pending, mut ready, cap, sid, up_end, uid, ctx, mut flow)
+}
+
+priv fn h2_tunnel_relay_h2_up(
+    move d: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    dsid: u32,
+    move up: H2Session,
+    usid: u32,
+    ctx: ProxyCtx,
+    mut flow: Flow,
+) -> (H2Session, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let cfd: i32 = d.fd()
+    let ufd: i32 = up.fd()
+    let poller_opt: Option<std.sys.Poller> = try {
+        let pol: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut pol, cfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut pol, ufd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+        Option.Some { value: pol }
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    match poller_opt {
+        Option.None => {
+            let d1: H2Session = d.reset_stream(dsid, http.H2Code.Internal)
+            up.close()
+            flow.error = "poll failed"
+            let _ = finish_flow(ctx, flow)
+            (d1, false)
+        }
+        Option.Some { value: poller } => {
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+            let result: (H2Session, H2Session, bool, std.bytes.Bytes, std.bytes.Bytes, u64) = loop (
+                dd: H2Session = d,
+                uu: H2Session = up,
+                cont: bool = true,
+                clean: bool = false,
+                cb: std.bytes.Bytes = std.bytes.Bytes.new(),
+                ub: std.bytes.Bytes = std.bytes.Bytes.new(),
+                wframes: u64 = 0u64,
+            ) {
+                if !cont { break (dd, uu, clean, cb, ub, wframes) }
+                if dd.has_buffered() {
+                    let (d2, out) = dd.read_event()
+                    match out {
+                        H2EventOut.Event { event: ev } => {
+                            let (d3, u2, keep) = h2_h2_tunnel_client_event(d2, mut pending, mut ready, cap, dsid, ev, uu, usid, ctx, mut flow, mut cb, mut ub, mut wframes)
+                            continue(d3, u2, keep, false, cb, ub, wframes)
+                        }
+                        H2EventOut.Progress => continue(d2, uu, true, false, cb, ub, wframes),
+                        H2EventOut.Eof => continue(d2, uu, false, false, cb, ub, wframes),
+                        H2EventOut.Error { message: _ } => continue(d2, uu, false, false, cb, ub, wframes),
+                    }
+                }
+                if uu.has_buffered() {
+                    let (u2, out) = uu.read_event()
+                    match out {
+                        H2EventOut.Event { event } => {
+                            match event {
+                                http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                                    if stream == usid {
+                                        let n: u64 = bytes.len()
+                                        let u3: H2Session = u2.release_capacity(usid, n)
+                                        flow.resp_body_len += n
+                                        let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut wframes)
+                                        let fwd: Vec<u8> = wr.forward
+                                        if fwd.len() == 0u64 && !end_stream {
+                                            continue(dd, u3, true, false, cb, ub, wframes)
+                                        }
+                                        let (d2, ok) = if fwd.len() > 0u64 {
+                                            dd.send_data(dsid, fwd.view_of(), end_stream)
+                                        } else {
+                                            let empty: [u8] = []
+                                            dd.send_data(dsid, empty, true)
+                                        }
+                                        if !ok { flow.error = "client write failed"; continue(d2, u3, false, false, cb, ub, wframes) }
+                                        continue(d2, u3, !end_stream, end_stream, cb, ub, wframes)
+                                    }
+                                    continue(dd, u2, true, false, cb, ub, wframes)
+                                }
+                                http.H2StreamEvent.Reset { stream, code: _ } => {
+                                    if stream == usid {
+                                        let empty: [u8] = []
+                                        let (d2, _ok) = dd.send_data(dsid, empty, true)
+                                        continue(d2, u2, false, true, cb, ub, wframes)
+                                    }
+                                    continue(dd, u2, true, false, cb, ub, wframes)
+                                }
+                                http.H2StreamEvent.GoAway { last: _, code: _ } => {
+                                    let empty: [u8] = []
+                                    let (d2, _ok) = dd.send_data(dsid, empty, true)
+                                    continue(d2, u2, false, true, cb, ub, wframes)
+                                }
+                                http.H2StreamEvent.Headers { stream: _, headers: _, end_stream: _ } => continue(dd, u2, true, false, cb, ub, wframes),
+                                http.H2StreamEvent.Trailers { stream: _, trailers: _ } => continue(dd, u2, true, false, cb, ub, wframes),
+                                http.H2StreamEvent.Informational { stream: _, headers: _ } => continue(dd, u2, true, false, cb, ub, wframes),
+                            }
+                        }
+                        H2EventOut.Progress => continue(dd, u2, true, false, cb, ub, wframes),
+                        H2EventOut.Eof => {
+                            let empty: [u8] = []
+                            let (d2, _ok) = dd.send_data(dsid, empty, true)
+                            continue(d2, u2, false, true, cb, ub, wframes)
+                        }
+                        H2EventOut.Error { message: _ } => {
+                            let empty: [u8] = []
+                            let (d2, _ok) = dd.send_data(dsid, empty, true)
+                            continue(d2, u2, false, true, cb, ub, wframes)
+                        }
+                    }
+                }
+                let n: u64 = try {
+                    std.sys.Poll.wait(mut poller, mut events, Option.Some { value: 250_000_000u64 })?
+                } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+                if n == 0u64 { continue(dd, uu, true, false, cb, ub, wframes) }
+                let t1: bool = false
+                let t2: bool = false
+                let hang: bool = false
+                for ev in events {
+                    if ev.readable && ev.token.raw == 1u64 { t1 = true }
+                    if ev.readable && ev.token.raw == 2u64 { t2 = true }
+                    if ev.hangup || ev.error { hang = true }
+                }
+                if t1 {
+                    let (d2, out) = dd.read_event()
+                    match out {
+                        H2EventOut.Event { event: ev } => {
+                            let (d3, u2, keep) = h2_h2_tunnel_client_event(d2, mut pending, mut ready, cap, dsid, ev, uu, usid, ctx, mut flow, mut cb, mut ub, mut wframes)
+                            continue(d3, u2, keep, false, cb, ub, wframes)
+                        }
+                        H2EventOut.Progress => continue(d2, uu, true, false, cb, ub, wframes),
+                        H2EventOut.Eof => continue(d2, uu, false, false, cb, ub, wframes),
+                        H2EventOut.Error { message: _ } => continue(d2, uu, false, false, cb, ub, wframes),
+                    }
+                }
+                if t2 {
+                    let (u2, out) = uu.read_event()
+                    match out {
+                        H2EventOut.Event { event } => {
+                            match event {
+                                http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                                    if stream == usid {
+                                        let n: u64 = bytes.len()
+                                        let u3: H2Session = u2.release_capacity(usid, n)
+                                        flow.resp_body_len += n
+                                        let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut wframes)
+                                        let fwd: Vec<u8> = wr.forward
+                                        if fwd.len() == 0u64 && !end_stream {
+                                            continue(dd, u3, true, false, cb, ub, wframes)
+                                        }
+                                        let (d2, ok) = if fwd.len() > 0u64 {
+                                            dd.send_data(dsid, fwd.view_of(), end_stream)
+                                        } else {
+                                            let empty: [u8] = []
+                                            dd.send_data(dsid, empty, true)
+                                        }
+                                        if !ok { flow.error = "client write failed"; continue(d2, u3, false, false, cb, ub, wframes) }
+                                        continue(d2, u3, !end_stream, end_stream, cb, ub, wframes)
+                                    }
+                                    continue(dd, u2, true, false, cb, ub, wframes)
+                                }
+                                http.H2StreamEvent.Reset { stream, code: _ } => {
+                                    if stream == usid {
+                                        let empty: [u8] = []
+                                        let (d2, _ok) = dd.send_data(dsid, empty, true)
+                                        continue(d2, u2, false, true, cb, ub, wframes)
+                                    }
+                                    continue(dd, u2, true, false, cb, ub, wframes)
+                                }
+                                http.H2StreamEvent.GoAway { last: _, code: _ } => {
+                                    let empty: [u8] = []
+                                    let (d2, _ok) = dd.send_data(dsid, empty, true)
+                                    continue(d2, u2, false, true, cb, ub, wframes)
+                                }
+                                http.H2StreamEvent.Headers { stream: _, headers: _, end_stream: _ } => continue(dd, u2, true, false, cb, ub, wframes),
+                                http.H2StreamEvent.Trailers { stream: _, trailers: _ } => continue(dd, u2, true, false, cb, ub, wframes),
+                                http.H2StreamEvent.Informational { stream: _, headers: _ } => continue(dd, u2, true, false, cb, ub, wframes),
+                            }
+                        }
+                        H2EventOut.Progress => continue(dd, u2, true, false, cb, ub, wframes),
+                        H2EventOut.Eof => {
+                            let empty: [u8] = []
+                            let (d2, _ok) = dd.send_data(dsid, empty, true)
+                            continue(d2, u2, false, true, cb, ub, wframes)
+                        }
+                        H2EventOut.Error { message: _ } => {
+                            let empty: [u8] = []
+                            let (d2, _ok) = dd.send_data(dsid, empty, true)
+                            continue(d2, u2, false, true, cb, ub, wframes)
+                        }
+                    }
+                }
+                if hang { continue(dd, uu, false, false, cb, ub, wframes) }
+                continue(dd, uu, true, false, cb, ub, wframes)
+            }
+            let (d_end, u_end, clean_end, _cb_end, _ub_end, _wf_end) = result
+            let _closed: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            let d_final: H2Session = if clean_end { d_end } else { d_end.reset_stream(dsid, http.H2Code.Internal) }
+            u_end.close()
+            let _ = finish_flow(ctx, flow)
+            (d_final, false)
         }
     }
 }

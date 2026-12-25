@@ -10,6 +10,7 @@ namespace bloodprxy
 
 pub const H2_CONNECT_MARKER: str = "x-bloodprxy-h2-connect"
 pub const H2_EXTENDED_CONNECT_SETTING: u16 = 8u16
+pub const H2_UP_CONNECT_MARKER: str = "x-bloodprxy-up-h2-connect"
 
 pub struct H2Shim {
     pub active: bool
@@ -23,6 +24,16 @@ pub struct H2Shim {
     pub pending_end_stream: bool
     pub pending_active: bool
     pub sent_settings: bool
+    pub client_mode: bool
+    pub out_preface_done: bool
+    pub out_hp: http.Hpack
+    pub out_pending_active: bool
+    pub out_pending_raw: std.bytes.Bytes
+    pub out_pending_block: std.bytes.Bytes
+    pub out_pending_stream: u32
+    pub out_pending_end_stream: bool
+    pub peer_settings_received: bool
+    pub peer_connect_protocol: bool
 }
 
 pub fn H2Shim.new(active: bool) -> H2Shim {
@@ -38,7 +49,26 @@ pub fn H2Shim.new(active: bool) -> H2Shim {
         pending_end_stream: false,
         pending_active: false,
         sent_settings: false,
+        client_mode: false,
+        out_preface_done: false,
+        out_hp: http.Hpack.new(),
+        out_pending_active: false,
+        out_pending_raw: std.bytes.Bytes.new(),
+        out_pending_block: std.bytes.Bytes.new(),
+        out_pending_stream: 0u32,
+        out_pending_end_stream: false,
+        peer_settings_received: false,
+        peer_connect_protocol: false,
     }
+}
+
+/// Client-side shim: passes origin frames through while scanning SETTINGS, and rewrites
+/// outbound marked extended-CONNECT requests into real CONNECT/:protocol headers.
+pub fn H2Shim.new_client() -> H2Shim {
+    let sh: H2Shim = H2Shim.new(true)
+    sh.client_mode = true
+    sh.preface_done = true
+    sh
 }
 
 priv fn h2_frame_len(f: [u8]) -> u64 {
@@ -178,9 +208,110 @@ priv fn h2_extract_block(fr: [u8], total: u64, flags: u8, is_headers: bool) -> O
 
 /// Transforms raw client bytes into frames suitable for `H2Conn` (passing non-HEADERS frames
 /// unchanged, rewriting HEADERS blocks statelessly, and recognizing CONNECT requests).
+priv fn h2_rewrite_up_connect_fields(move fields: Vec<http.H2Field>) -> (Vec<http.H2Field>, bool) {
+    let scheme: str = ""
+    let authority: str = ""
+    let path: str = ""
+    let proto: str = ""
+    let saw_marker: bool = false
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let name: str = std.text.from_utf8_lossy(fields[i].name.view_of())
+        let value: str = std.text.from_utf8_lossy(fields[i].value.view_of())
+        if name == ":method" { }
+        else if name == ":scheme" { scheme = value.clone() }
+        else if name == ":authority" { authority = value.clone() }
+        else if name == ":path" { path = value.clone() }
+        else if name == ":protocol" { proto = value.clone() }
+        else if name == H2_UP_CONNECT_MARKER { proto = value.clone(); saw_marker = true }
+        i += 1u64
+    }
+    if !saw_marker { return (shift_placeholder(fields), false) }
+    let out: Vec<http.H2Field> = []
+    out.push(h2_field(":method", "CONNECT"))
+    out.push(h2_field(":protocol", if proto.len > 0u64 { proto.clone() } else { "websocket" }))
+    out.push(h2_field(":scheme", if scheme.len > 0u64 { scheme.clone() } else { "https" }))
+    out.push(h2_field(":authority", authority))
+    out.push(h2_field(":path", if path.len > 0u64 { path.clone() } else { "/" }))
+    let j: u64 = 0u64
+    while j < fields.len() {
+        let name: str = std.text.from_utf8_lossy(fields[j].name.view_of())
+        if name.len > 0u64 && name.byte(0u64) != 58u8 && name != H2_UP_CONNECT_MARKER {
+            out.push(http.H2Field.new(fields[j].name.view_of(), fields[j].value.view_of()))
+        }
+        j += 1u64
+    }
+    (out, true)
+}
+
+priv fn shift_placeholder(move fields: Vec<http.H2Field>) -> Vec<http.H2Field> { fields }
+
+priv fn h2_shim_finalize_out(mut shim: H2Shim, mut wire: std.bytes.Bytes) {
+    let stream: u32 = shim.out_pending_stream
+    let end_stream: bool = shim.out_pending_end_stream
+    let block: std.bytes.Bytes = std.bytes.Bytes.with_capacity(shim.out_pending_block.len() + 1u64)
+    block.push_bytes(shim.out_pending_block.view_of())
+    let fallback: std.bytes.Bytes = std.bytes.Bytes.with_capacity(shim.out_pending_raw.len() + 1u64)
+    fallback.push_bytes(shim.out_pending_raw.view_of())
+    shim.out_pending_raw.clear()
+    shim.out_pending_block.clear()
+    shim.out_pending_active = false
+    let dec_res: Result<Vec<http.H2Field>, http.HpackError> = try {
+        let fs: Vec<http.H2Field> = shim.out_hp.decode_limits(block.view_of(), 256u64, 1_048_576u64)?
+        Result.Ok(fs)
+    } catch {
+        e => Result.Err(e)
+    }
+    match dec_res {
+        Result.Err(_) => wire.push_bytes(fallback.view_of()),
+        Result.Ok { value: fields } => {
+            let rw: (Vec<http.H2Field>, bool) = h2_rewrite_up_connect_fields(move fields)
+            let new_fields: Vec<http.H2Field> = rw.0
+            let changed: bool = rw.1
+            if changed {
+                let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(block.len() + 96u64)
+                http.hpack_encode_stateless(new_fields, mut enc)
+                h2_emit_header_block(mut wire, stream, end_stream, enc)
+            } else {
+                wire.push_bytes(fallback.view_of())
+            }
+        }
+    }
+}
+
 pub fn h2_shim_inbound(mut shim: H2Shim, raw: [u8], mut clean: std.bytes.Bytes) {
     if !shim.active {
         clean.push_bytes(raw)
+        return
+    }
+    if shim.client_mode {
+        shim.raw_in.push_bytes(raw)
+        let cont: bool = true
+        while cont {
+            if shim.raw_in.len() < 9u64 { break }
+            let len: u64 = h2_frame_len(shim.raw_in.view_range(0u64, 9u64))
+            let total: u64 = 9u64 + len
+            if shim.raw_in.len() < total { break }
+            let fr: Vec<u8> = std.slice.to_vec(shim.raw_in.view_range(0u64, total))
+            shim.raw_in.consume(total)
+            let kind: u8 = fr[3]
+            let flags: u8 = fr[4]
+            let stream: u32 = h2_frame_stream(fr.view_of())
+            if kind == 4u8 && stream == 0u32 && (flags & 0x1u8) == 0u8 {
+                shim.peer_settings_received = true
+                let pbytes: u64 = len
+                let k: u64 = 0u64
+                while k + 6u64 <= pbytes {
+                    let off: u64 = 9u64 + k
+                    let id: u16 = (fr[off].to_u16() << 8u16) | fr[off + 1u64].to_u16()
+                    if id == H2_EXTENDED_CONNECT_SETTING {
+                        shim.peer_connect_protocol = fr[off + 5u64] != 0u8 || fr[off + 4u64] != 0u8 || fr[off + 3u64] != 0u8 || fr[off + 2u64] != 0u8
+                    }
+                    k += 6u64
+                }
+            }
+            clean.push_bytes(fr.view_of())
+        }
         return
     }
     shim.raw_in.push_bytes(raw)
@@ -278,6 +409,63 @@ pub fn h2_shim_inbound(mut shim: H2Shim, raw: [u8], mut clean: std.bytes.Bytes) 
 pub fn h2_shim_outbound(mut shim: H2Shim, raw: [u8], mut wire: std.bytes.Bytes) {
     if !shim.active {
         wire.push_bytes(raw)
+        return
+    }
+    if shim.client_mode {
+        shim.raw_out.push_bytes(raw)
+        let pref: Vec<u8> = std.bytes.of_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        if !shim.out_preface_done {
+            if shim.raw_out.len() < pref.len() { return }
+            wire.push_bytes(shim.raw_out.view_range(0u64, pref.len()))
+            shim.raw_out.consume(pref.len())
+            shim.out_preface_done = true
+        }
+        let cont: bool = true
+        while cont {
+            if shim.raw_out.len() < 9u64 { break }
+            let len: u64 = h2_frame_len(shim.raw_out.view_range(0u64, 9u64))
+            let total: u64 = 9u64 + len
+            if shim.raw_out.len() < total { break }
+            let fr: Vec<u8> = std.slice.to_vec(shim.raw_out.view_range(0u64, total))
+            shim.raw_out.consume(total)
+            let kind: u8 = fr[3]
+            let flags: u8 = fr[4]
+            let stream: u32 = h2_frame_stream(fr.view_of())
+            if kind == 1u8 {
+                match h2_extract_block(fr.view_of(), total, flags, true) {
+                    Option.None => wire.push_bytes(fr.view_of()),
+                    Option.Some { value: block } => {
+                        shim.out_pending_stream = stream
+                        shim.out_pending_end_stream = (flags & 0x1u8) != 0u8
+                        shim.out_pending_raw = std.bytes.Bytes.new()
+                        shim.out_pending_raw.push_bytes(fr.view_of())
+                        shim.out_pending_block = std.bytes.Bytes.new()
+                        shim.out_pending_block.push_bytes(block)
+                        shim.out_pending_active = true
+                        if (flags & 0x4u8) != 0u8 {
+                            h2_shim_finalize_out(mut shim, mut wire)
+                        }
+                    }
+                }
+            } else if kind == 9u8 {
+                if !shim.out_pending_active {
+                    wire.push_bytes(fr.view_of())
+                } else {
+                    match h2_extract_block(fr.view_of(), total, flags, false) {
+                        Option.None => wire.push_bytes(fr.view_of()),
+                        Option.Some { value: block } => {
+                            shim.out_pending_raw.push_bytes(fr.view_of())
+                            shim.out_pending_block.push_bytes(block)
+                            if (flags & 0x4u8) != 0u8 {
+                                h2_shim_finalize_out(mut shim, mut wire)
+                            }
+                        }
+                    }
+                }
+            } else {
+                wire.push_bytes(fr.view_of())
+            }
+        }
         return
     }
     shim.raw_out.push_bytes(raw)

@@ -363,7 +363,7 @@ priv fn h2c_test_server(listener: std.os.Fd) -> str needs { std.sys.Net } fails 
     let (br, rr) = read_request_head(br)
     br.close()
     match rr {
-        ReqRead.Ok { head: _, raw: _, target } => target,
+        ReqRead.Ok { method: _, raw: _, target, chunked: _, content_length: _ } => target,
         ReqRead.Eof => fail H2TestError.Msg { text: "eof before H1 head" },
         ReqRead.Error { message } => fail H2TestError.Msg { text: message },
     }
@@ -407,4 +407,64 @@ test "h2c preface sniffing classifies split H1 and h2c connections without losin
             assert srv == "http://example.test/"
         }
     }
+}
+
+test "H2 client shim scans extended CONNECT setting and rewrites marked upstream requests" {
+    let shim: H2Shim = H2Shim.new_client()
+    let settings: std.bytes.Bytes = std.bytes.Bytes.new()
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(6u8)
+    settings.push_byte(4u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(8u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(1u8)
+    let clean: std.bytes.Bytes = std.bytes.Bytes.new()
+    h2_shim_inbound(mut shim, settings.view_of(), mut clean)
+    assert clean.len() == 15u64
+    assert shim.peer_settings_received && shim.peer_connect_protocol
+
+    let fields: Vec<http.H2Field> = [
+        h2_field(":method", "GET"),
+        h2_field(":scheme", "https"),
+        h2_field(":authority", "example.test"),
+        h2_field(":path", "/ws"),
+        h2_field(H2_UP_CONNECT_MARKER, "websocket"),
+        h2_field("sec-websocket-version", "13"),
+    ]
+    let block: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.hpack_encode_stateless(fields, mut block)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_bytes(std.bytes.of_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+    h2_test_build_headers_frame(mut raw, block.view_of(), false, 1u32)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    h2_shim_outbound(mut shim, raw.view_of(), mut wire)
+    assert wire.len() > 24u64 + 9u64
+    let flen: u64 = wire.byte(24u64 + 2u64).to_u64()
+    assert wire.byte(24u64 + 3u64) == 1u8
+    let hp: http.Hpack = http.Hpack.new()
+    let dec: Vec<http.H2Field> = hp.decode(wire.view_range(24u64 + 9u64, 24u64 + 9u64 + flen)) ?? fail H2TestError.Msg { text: "decode upstream connect" }
+    let method: str = ""
+    let proto: str = ""
+    let path: str = ""
+    let marker: str = ""
+    let wsver: str = ""
+    for i in 0..dec.len() {
+        let n: str = std.text.from_utf8_lossy(dec[i].name.view_of())
+        let v: str = std.text.from_utf8_lossy(dec[i].value.view_of())
+        if n == ":method" { method = v.clone() }
+        if n == ":protocol" { proto = v.clone() }
+        if n == ":path" { path = v.clone() }
+        if n == H2_UP_CONNECT_MARKER { marker = v.clone() }
+        if n == "sec-websocket-version" { wsver = v.clone() }
+    }
+    assert method == "CONNECT" && proto == "websocket" && path == "/ws" && marker == "" && wsver == "13"
 }

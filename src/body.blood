@@ -529,3 +529,119 @@ pub fn relay_tunnel(move client: BufRead, move upstream: BufRead, is_ws: bool, c
         }
     }
 }
+
+@derive(Eq, Show)
+pub enum RawBodyOutcome {
+    Ok { raw: Vec<u8>, decoded: Vec<u8>, total: u64, truncated: bool },
+    Error { message: str },
+}
+
+/// Reads a request body while preserving its exact wire bytes (including chunked framing) for
+/// transparent forwarding, alongside a bounded decoded capture.
+pub fn read_raw_request_body(move c: BufRead, chunked: bool, content_length: u64, cap: u64) -> (BufRead, RawBodyOutcome) needs { std.sys.Net } {
+    if chunked {
+        let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+        let raw_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let dec_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let result: (BufRead, RawBodyOutcome) = loop (cur: BufRead = c, rb: std.bytes.Bytes = raw_b, db: std.bytes.Bytes = dec_b, total: u64 = 0u64, tr: bool = false) {
+            if dec.is_done() {
+                let fin: Result<(), str> = try { dec.finish()?; Result.Ok(()) } catch { _ => Result.Err("truncated chunked body") }
+                match fin {
+                    Result.Ok(_) => break (cur, RawBodyOutcome.Ok { raw: std.bytes.Bytes.into_vec(move rb), decoded: std.bytes.Bytes.into_vec(move db), total: total, truncated: tr }),
+                    Result.Err(msg) => break (cur, RawBodyOutcome.Error { message: msg }),
+                }
+            }
+            let (next, flow) = cur.read_some(16_384u64)
+            match flow {
+                IoFlow.Data { bytes } => {
+                    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let feed: Result<u64, str> = try {
+                        let n: u64 = dec.feed(bytes, mut tmp)?
+                        Result.Ok(n)
+                    } catch {
+                        _ => Result.Err("malformed chunked body")
+                    }
+                    match feed {
+                        Result.Err(msg) => break (next, RawBodyOutcome.Error { message: msg }),
+                        Result.Ok { value: consumed } => {
+                            rb.push_bytes(bytes[0..consumed])
+                            body_cap_append(mut db, tmp.view_of(), cap)
+                            let new_tot: u64 = total + tmp.len()
+                            let new_tr: bool = tr || new_tot > cap
+                            let next2: BufRead = if consumed < bytes.len() { next.prepend(bytes[consumed..bytes.len()]) } else { next }
+                            continue(next2, rb, db, new_tot, new_tr)
+                        }
+                    }
+                }
+                IoFlow.Eof => {
+                    let fin: Result<(), str> = try { dec.finish()?; Result.Ok(()) } catch { _ => Result.Err("truncated chunked body") }
+                    match fin {
+                        Result.Ok(_) => break (next, RawBodyOutcome.Ok { raw: std.bytes.Bytes.into_vec(move rb), decoded: std.bytes.Bytes.into_vec(move db), total: total, truncated: tr }),
+                        Result.Err(msg) => break (next, RawBodyOutcome.Error { message: msg }),
+                    }
+                }
+                IoFlow.WouldBlock => continue(next, rb, db, total, tr),
+                IoFlow.Error { message } => break (next, RawBodyOutcome.Error { message: message }),
+            }
+        }
+        return result
+    }
+    if content_length == 0u64 {
+        return (c, RawBodyOutcome.Ok { raw: Vec.new(), decoded: Vec.new(), total: 0u64, truncated: false })
+    }
+    let raw_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dec_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let result: (BufRead, RawBodyOutcome) = loop (cur: BufRead = c, rb: std.bytes.Bytes = raw_b, db: std.bytes.Bytes = dec_b, rem: u64 = content_length, tot: u64 = 0u64, tr: bool = false) {
+        if rem == 0u64 {
+            break (cur, RawBodyOutcome.Ok { raw: std.bytes.Bytes.into_vec(move rb), decoded: std.bytes.Bytes.into_vec(move db), total: tot, truncated: tr })
+        }
+        let ask: u64 = if rem > 16_384u64 { 16_384u64 } else { rem }
+        let (next, flow) = cur.read_some(ask)
+        match flow {
+            IoFlow.Data { bytes } => {
+                let n: u64 = bytes.len()
+                let take: u64 = if n > rem { rem } else { n }
+                let slice: [u8] = bytes[0..take]
+                rb.push_bytes(slice)
+                body_cap_append(mut db, slice, cap)
+                let next2: BufRead = if take < n { next.prepend(bytes[take..n]) } else { next }
+                continue(next2, rb, db, rem - take, tot + take, tr || tot + take > cap)
+            }
+            IoFlow.Eof => break (next, RawBodyOutcome.Error { message: "request body truncated" }),
+            IoFlow.WouldBlock => continue(next, rb, db, rem, tot, tr),
+            IoFlow.Error { message } => break (next, RawBodyOutcome.Error { message: message }),
+        }
+    }
+    result
+}
+
+/// Rebuilds a raw upstream HTTP/1.1 request, replacing only the request line and preserving the
+/// original header block byte layout (duplicates, casing, whitespace, TE/CL ambiguity).
+pub fn build_raw_upstream_request(raw_head: str, method: str, target: str, host_header: str, host_present: bool, body: [u8]) -> Vec<u8> {
+    let le: u64 = raw_head.find("\r\n") ?? raw_head.find("\n") ?? raw_head.len
+    let line: str = if le <= raw_head.len { raw_head[0..le].clone() } else { "" }
+    let sp1: u64 = line.find(" ") ?? 0u64
+    let sp2: u64 = if sp1 > 0u64 { line.find_from(" ", sp1 + 1u64) ?? line.len } else { line.len }
+    let version: str = if sp2 < line.len { line[sp2 + 1u64..line.len].trim().clone() } else { "HTTP/1.1" }
+    let ver: str = if version.len > 0u64 { version } else { "HTTP/1.1" }
+    let rest_start: u64 = if le + 1u64 < raw_head.len && raw_head.byte(le) == 13u8 && raw_head.byte(le + 1u64) == 10u8 { le + 2u64 } else if le < raw_head.len && raw_head.byte(le) == 10u8 { le + 1u64 } else { le }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(target)
+    out.push_str(" ")
+    out.push_str(ver)
+    out.push_str("\r\n")
+    if !host_present {
+        out.push_str("Host: ")
+        out.push_str(host_header)
+        out.push_str("\r\n")
+    }
+    if rest_start < raw_head.len {
+        out.push_str(raw_head[rest_start..raw_head.len])
+    } else {
+        out.push_str("\r\n")
+    }
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}

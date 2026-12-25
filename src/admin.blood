@@ -169,10 +169,9 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
         ReqRead.Error { message } => {
             admin_reply(c, 400u16, "text/plain", "bad request: ${message}\n", "")
         }
-        ReqRead.Ok { head, raw, target } => {
-            let method: str = http.method_name(head.method).clone()
+        ReqRead.Ok { method: method, raw, target, chunked, content_length } => {
             let path: str = path_of(target)
-            let (c2, body_out) = read_request_body(c, head.chunked, head.content_length, 2_097_152u64)
+            let (c2, body_out) = read_request_body(c, chunked, content_length, 2_097_152u64)
             let body_text: str = match body_out {
                 BodyOutcome.Error { message } => {
                     admin_reply(c2, 400u16, "text/plain", "bad body: ${message}\n", "")
@@ -342,12 +341,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                 ctype = "application/json"
                 out_body = "{\"error\":\"not found\"}"
             }
-            let _ = raw_unused(head)
             admin_reply(c2, status, ctype, out_body, extra)
         }
     }
-}
-
-priv fn raw_unused(h: http.RequestHead) -> u8 {
-    h.minor
 }

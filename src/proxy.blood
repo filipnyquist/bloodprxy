@@ -11,9 +11,75 @@ pub struct ProxyCtx {
 
 @derive(Eq, Show)
 pub enum ReqRead {
-    Ok { head: http.RequestHead, raw: str, target: str },
+    Ok { method: str, raw: str, target: str, chunked: bool, content_length: u64 },
     Eof,
     Error { message: str },
+}
+
+@derive(Eq, Show)
+pub struct LenientHeadInfo {
+    pub method: str,
+    pub target: str,
+    pub chunked: bool,
+    pub content_length: u64,
+}
+
+priv fn lenient_u64(value: str) -> Option<u64> {
+    let t: str = value.trim()
+    if t.len == 0u64 { return Option.None }
+    let i: u64 = 0u64
+    while i < t.len {
+        let b: u8 = t.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+        i += 1u64
+    }
+    try {
+        Option.Some { value: std.num.parse_u64(t)? }
+    } catch {
+        std.Overflow {} => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+/// Lenient HTTP/1 request-head parser for transparent proxying: accepts non-strict framing
+/// (for example duplicate/conflicting Content-Length and Transfer-Encoding) that the strict
+/// package parser rejects, and only extracts routing and body-boundary hints.
+pub fn parse_head_lenient(raw: str) -> Option<LenientHeadInfo> {
+    let le: u64 = raw.find("\r\n") ?? raw.find("\n") ?? return Option.None
+    let line: str = raw[0..le].trim()
+    let sp1: u64 = line.find(" ") ?? return Option.None
+    if sp1 == 0u64 { return Option.None }
+    let method: str = line[0..sp1].clone()
+    let after: u64 = sp1 + 1u64
+    let sp2: u64 = line.find_from(" ", after) ?? line.len
+    if sp2 <= after { return Option.None }
+    let target: str = line[after..sp2].clone()
+    let head_end: u64 = if raw.len >= 4u64 { raw.len - 4u64 } else { raw.len }
+    let start: u64 = if le + 2u64 > head_end { head_end } else { le + 2u64 }
+    let chunked: bool = false
+    let cl: u64 = 0u64
+    let saw_cl: bool = false
+    let i: u64 = start
+    while i < head_end {
+        let rel: u64 = raw[i..head_end].find("\r\n") ?? (head_end - i)
+        let hline: str = raw[i..i + rel].clone()
+        i += rel + 2u64
+        let colon: u64 = hline.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name: str = std.text.lower(hline[0..colon].trim())
+        let value: str = hline[colon + 1u64..hline.len].trim()
+        if name == "transfer-encoding" {
+            if std.text.lower(value).contains("chunked") { chunked = true }
+        } else if name == "content-length" {
+            if !saw_cl {
+                match lenient_u64(value) {
+                    Option.Some { value: v } => { cl = v; saw_cl = true }
+                    Option.None => (),
+                }
+            }
+        }
+    }
+    Option.Some { value: LenientHeadInfo { method: method, target: target, chunked: chunked, content_length: cl } }
 }
 
 pub linear enum UpstreamResult {
@@ -38,12 +104,20 @@ pub fn read_request_head(move c: BufRead) -> (BufRead, ReqRead) needs { std.sys.
                 _ => Result.Err("malformed request head")
             }
             match parsed {
-                Result.Err(msg) => (next, ReqRead.Error { message: msg }),
                 Result.Ok(head) => {
                     let off: u64 = head.target.off.to_u64()
                     let len: u64 = head.target.len.to_u64()
                     let target: str = std.text.from_utf8_lossy(bytes[off..off + len])
-                    (next, ReqRead.Ok { head: head, raw: raw, target: target })
+                    let method: str = http.method_name(head.method).clone()
+                    (next, ReqRead.Ok { method: method, raw: raw, target: target, chunked: head.chunked, content_length: head.content_length })
+                }
+                Result.Err(_) => {
+                    match parse_head_lenient(raw.clone()) {
+                        Option.Some { value: info } => {
+                            (next, ReqRead.Ok { method: info.method, raw: raw, target: info.target, chunked: info.chunked, content_length: info.content_length })
+                        }
+                        Option.None => (next, ReqRead.Error { message: "malformed request head" }),
+                    }
                 }
             }
         }
@@ -366,6 +440,121 @@ priv fn respond_buffered(
     }
 }
 
+priv fn respond_streaming_intercept(
+    move client: BufRead,
+    move upstream: BufRead,
+    ctx: ProxyCtx,
+    flow: Flow,
+    resp_head: RespHead,
+    method: str,
+    host: str,
+    target: str,
+    resp_rules: Vec<Rule>,
+    intercept_resp: bool,
+    is_sse: bool,
+) -> Flow needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let f: Flow = flow_clone(flow)
+    let rout: RuleOutcome = apply_rules(resp_rules, resp_head.headers, "", resp_head.status)
+    let final_status: u16 = rout.status
+    let mut_headers: str = rout.headers.clone()
+    let rule_body: str = rout.body.clone()
+    f.status = final_status
+    f.resp_headers = mut_headers.clone()
+    f.resp_content_type = header_lookup(mut_headers, "content-type") ?? ""
+    if rout.matched.len > 0u64 { f.matched_rule = rout.matched.clone() }
+    if rout.blocked {
+        let head_str: str = build_client_response_head(final_status, mut_headers.clone(), rule_body.len)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str(head_str)
+        out.push_str(rule_body)
+        let (c2, wf) = client.write(out.view_of())
+        let _ = wf
+        c2.close_graceful()
+        upstream.close()
+        f.resp_body = rule_body.clone()
+        f.resp_body_len = rule_body.len
+        f.error = "blocked by rule ${rout.matched}"
+        return finish_flow(ctx, f)
+    }
+    if intercept_resp {
+        let item: InterceptItem = InterceptItem {
+            phase: "response-headers",
+            method: method.clone(),
+            host: host.clone(),
+            path: target.clone(),
+            status: final_status,
+            headers: mut_headers.clone(),
+            body: "",
+            created_ms: now_ms(),
+        }
+        let iid: u64 = store_intercept_create(ctx.store, item)
+        let res: InterceptResolution = wait_intercept(ctx.store, iid)
+        match res.action {
+            "drop" => {
+                let body_text: str = "response dropped in intercept"
+                let head_str: str = build_client_response_head(403u16, "Content-Type: text/plain\r\n", body_text.len)
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_str(head_str)
+                out.push_str(body_text)
+                let (c2, wf) = client.write(out.view_of())
+                let _ = wf
+                c2.close_graceful()
+                upstream.close()
+                f.status = 403u16
+                f.resp_headers = "Content-Type: text/plain"
+                f.resp_body = body_text.clone()
+                f.resp_body_len = body_text.len
+                f.matched_rule = "intercept"
+                f.error = "response dropped in intercept"
+                return finish_flow(ctx, f)
+            }
+            "edit" => {
+                mut_headers = res.headers.clone()
+                if res.body.len > 0u64 {
+                    let head_str: str = build_client_response_head(final_status, mut_headers.clone(), res.body.len)
+                    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                    out.push_str(head_str)
+                    out.push_str(res.body)
+                    let (c2, wf) = client.write(out.view_of())
+                    let _ = wf
+                    c2.close_graceful()
+                    upstream.close()
+                    f.resp_headers = mut_headers.clone()
+                    f.resp_body = res.body.clone()
+                    f.resp_body_len = res.body.len
+                    f.resp_truncated = false
+                    f.matched_rule = "intercept"
+                    return finish_flow(ctx, f)
+                }
+                f.resp_headers = mut_headers.clone()
+                f.resp_content_type = header_lookup(mut_headers, "content-type") ?? ""
+                f.matched_rule = "intercept"
+            }
+            _ => (),
+        }
+    }
+    if resp_head.framing is Framing.Chunked { mut_headers = ensure_chunked_header(mut_headers) }
+    let head_str: str = build_client_response_head(final_status, mut_headers.clone(), 0u64)
+    let (c2, wf) = client.write(std.bytes.of_str(head_str).view_of())
+    match wf {
+        IoFlow.Error { message } => {
+            close_pair(c2, upstream)
+            f.error = message
+            return finish_flow(ctx, f)
+        }
+        _ => {
+            let relay: RelayResult = relay_body_and_close(c2, upstream, resp_head.framing, CAPTURE_CAP)
+            f.resp_headers = mut_headers.clone()
+            f.resp_body = std.text.from_utf8_lossy(relay.body)
+            f.resp_body_len = relay.total
+            f.resp_truncated = relay.truncated
+            f.error = relay.error.clone()
+            f.kind = if is_sse { "sse" } else { "http" }
+            finish_flow(ctx, f)
+        }
+    }
+}
+
 priv fn respond_streaming(
     move client: BufRead,
     move upstream: BufRead,
@@ -404,13 +593,14 @@ pub fn exchange_http(
     host: str,
     port: u16,
     target: str,
-    head: http.RequestHead,
     raw_head: str,
     method: str,
     alpn: str,
     secured: bool,
     parent_id: u64,
     source: str,
+    chunked: bool,
+    content_length: u64,
 ) -> Flow needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let started: u64 = now_ms()
     let req_line_end: u64 = find_request_line_end(raw_head)
@@ -433,21 +623,24 @@ pub fn exchange_http(
         source: source.clone(),
         parent_id: parent_id,
     }
-    let (client, body_out) = read_request_body(client, head.chunked, head.content_length, CAPTURE_CAP)
+    let (client, body_out) = read_raw_request_body(client, chunked, content_length, CAPTURE_CAP)
+    let mut_raw_body: Vec<u8> = Vec.new()
     let body_bytes: Vec<u8> = match body_out {
-        BodyOutcome.Error { message } => {
+        RawBodyOutcome.Error { message } => {
             return fail_with_response(client, ctx, flow, 400u16, "bad request body: ${message}")
         }
-        BodyOutcome.Ok { body, total, truncated } => {
-            flow.req_body = std.text.from_utf8_lossy(body)
+        RawBodyOutcome.Ok { raw, decoded, total, truncated } => {
+            flow.req_body = std.text.from_utf8_lossy(decoded.clone())
             flow.req_body_len = total
             flow.req_truncated = truncated
-            body
+            mut_raw_body = raw.clone()
+            decoded
         }
     }
     let hdrs0: str = headers.clone()
     let body_text0: str = std.text.from_utf8_lossy(body_bytes.view_of())
     let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host, method, target)
+    let intercept_req: bool = store_intercept_enabled(ctx.store, "request")
     let hdrs: str = hdrs0
     let body: Vec<u8> = body_bytes
     let body_text: str = body_text0
@@ -472,7 +665,7 @@ pub fn exchange_http(
         flow.req_body_len = body.len()
         flow.matched_rule = out.matched.clone()
     }
-    if store_intercept_enabled(ctx.store, "request") {
+    if intercept_req {
         let item: InterceptItem = InterceptItem {
             phase: "request",
             method: method.clone(),
@@ -504,7 +697,12 @@ pub fn exchange_http(
     }
     let host_header: str = header_lookup(hdrs, "host") ?? host_for_header(host, port)
     let upgrade_req: bool = header_lookup(hdrs, "upgrade") is Option.Some { .. }
-    let upstream_bytes: Vec<u8> = build_upstream_request(method, target, host_header, hdrs, body.view_of())
+    let transparent: bool = req_rules.len() == 0u64 && !intercept_req
+    let upstream_bytes: Vec<u8> = if transparent {
+        build_raw_upstream_request(raw_head.clone(), method, target, host_header, header_lookup(hdrs, "host") is Option.Some { .. }, mut_raw_body.view_of())
+    } else {
+        build_upstream_request(method, target, host_header, hdrs, body.view_of())
+    }
     let opened: UpstreamResult = open_upstream(host, port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy)
     match opened {
         UpstreamResult.Failed { message } => {
@@ -561,7 +759,11 @@ pub fn exchange_http(
                             } else {
                                 let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
                                 let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
-                                if resp_rules.len() > 0u64 || intercept_resp {
+                                let body_rules: bool = rules_need_body(resp_rules.clone())
+                                let streaming_framing: bool = resp_head.framing is Framing.Chunked || resp_head.framing is Framing.UntilClose
+                                if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules && streaming_framing {
+                                    respond_streaming_intercept(client, upstream, ctx, flow, resp_head, method, host, target, resp_rules, intercept_resp, is_sse)
+                                } else if resp_rules.len() > 0u64 || intercept_resp {
                                     respond_buffered(client, upstream, ctx, flow, resp_head, method, host, target)
                                 } else {
                                     respond_streaming(client, upstream, ctx, flow, resp_head, is_sse, is_ws)
@@ -686,9 +888,8 @@ priv fn handle_connect(
                             flow.error = message
                             finish_flow(ctx, flow)
                         }
-                        ReqRead.Ok { head, raw, target } => {
-                            let method: str = http.method_name(head.method).clone()
-                            exchange_http(tls_client, ctx, "https", auth.host, auth.port, target, head, raw, method, alpn, true, 0u64, "proxy")
+                        ReqRead.Ok { method: method, raw, target, chunked, content_length } => {
+                            exchange_http(tls_client, ctx, "https", auth.host, auth.port, target, raw, method, alpn, true, 0u64, "proxy", chunked, content_length)
                         }
                     }
                 }
@@ -757,13 +958,12 @@ pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Cl
             let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad request: ${message}\n")
             reply_then_close(c, resp)
         }
-        ReqRead.Ok { head, raw, target } => {
+        ReqRead.Ok { method: method, raw, target, chunked, content_length } => {
             let h1_hdrs: str = header_block_of_head(raw)
             if !auth_proxy_ok(ctx.store, h1_hdrs) {
                 reply_then_close(c, proxy_auth_challenge())
                 return
             }
-            let method: str = http.method_name(head.method).clone()
             if method == "CONNECT" {
                 let auth_opt: Option<Authority> = parse_authority(target, 443u16)
                 match auth_opt {
@@ -811,7 +1011,7 @@ pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Cl
                 }
             }
             let secured: bool = scheme == "https"
-            let _ = exchange_http(c, ctx, scheme, host, port, up_target, head, raw, method, "", secured, 0u64, "proxy")
+            let _ = exchange_http(c, ctx, scheme, host, port, up_target, raw, method, "", secured, 0u64, "proxy", chunked, content_length)
         }
     }
 }

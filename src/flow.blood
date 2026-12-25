@@ -1181,3 +1181,18 @@ pub fn store_load_state(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, path: str
     })
     true
 }
+
+/// True when any rule must rewrite the complete response body (forces buffering for streaming replies).
+pub fn rules_need_body(rules: Vec<Rule>) -> bool {
+    for r in rules {
+        if r.action == "replace_body" || r.action == "find_replace_body" { return true }
+    }
+    false
+}
+
+pub fn ensure_chunked_header(headers: str) -> str {
+    match header_lookup(headers, "transfer-encoding") {
+        Option.Some { value: _ } => headers.clone(),
+        Option.None => "${headers}Transfer-Encoding: chunked\r\n",
+    }
+}
