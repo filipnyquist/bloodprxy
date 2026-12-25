@@ -1,6 +1,6 @@
 namespace bloodprxy
 
-const USAGE: str = "bloodprxy ${VERSION}\n\nUsage:\n  bloodprxy version\n  bloodprxy ca init [DATA_DIR]\n  bloodprxy ca show [DATA_DIR]\n  bloodprxy ca mint <host> [DATA_DIR]\n  bloodprxy tls-probe [--data-dir DIR] [--host HOST] [--port PORT]\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR\n"
+const USAGE: str = "bloodprxy ${VERSION}\n\nUsage:\n  bloodprxy proxy [--data-dir DIR] [--proxy-addr IP:PORT] [--admin-addr IP:PORT]\n                  [--upstream-ca PEM] [--clickhouse URL] [--workers N]\n  bloodprxy mcp-stdio [--admin-addr IP:PORT]\n  bloodprxy version\n  bloodprxy ca init [DATA_DIR]\n  bloodprxy ca show [DATA_DIR]\n  bloodprxy ca mint <host> [DATA_DIR]\n  bloodprxy tls-probe [--data-dir DIR] [--host HOST] [--port PORT]\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR,\n             BLOODPROXY_CLICKHOUSE_URL, BLOODPROXY_UPSTREAM_CA\n"
 
 @derive(Eq)
 pub enum CliError {
@@ -128,7 +128,152 @@ priv fn cli_run_probe(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     0u8
 }
 
-priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } fails { CliError } {
+priv fn cli_ensure_ca(cfg: Config, dir: str) -> () needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { CliError } {
+    let has_res: Result<bool, CaError> = try {
+        let a: CaAuthority = load_ca(dir)?
+        let _ = a
+        Result.Ok(true)
+    } catch {
+        e => Result.Err(e)
+    }
+    match has_res {
+        Result.Ok(_) => (),
+        Result.Err(e) => {
+            let missing: bool = e is CaError.Missing
+            if !missing { fail cli_msg(std.text.show(e)) }
+            let created_res: Result<(), CaError> = try {
+                let a: CaAuthority = init_ca(dir, cfg.ca_common_name, std.sys.Clock.wall(), cfg.ca_validity_days)?
+                let _ = a
+                Result.Ok(())
+            } catch {
+                e2 => Result.Err(e2)
+            }
+            match created_res {
+                Result.Ok(_) => (),
+                Result.Err(e2) => fail cli_msg("cannot create CA: ${e2}"),
+            }
+        }
+    }
+}
+
+priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, admin_workers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if ch_url.len() > 0u64 && wi == 0u64 {
+        run_clickhouse_exporter(ctx.store, ch_url)
+    } else if wi < admin_workers {
+        admin_accept_loop(admin_raw, ctx)
+    } else {
+        proxy_accept_loop(proxy_raw, ctx)
+    }
+}
+
+priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { CliError } {
+    let data_dir: str = cfg.data_dir.clone()
+    let proxy_addr: str = cfg.proxy_addr.clone()
+    let admin_addr: str = cfg.admin_addr.clone()
+    let upstream_ca: str = std.sys.Env.var_non_empty("BLOODPROXY_UPSTREAM_CA") ?? ""
+    let ch_url: str = std.sys.Env.var_non_empty("BLOODPROXY_CLICKHOUSE_URL") ?? ""
+    let workers: u64 = 20u64
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag: str = args[i].clone()
+        if flag == "--data-dir" && i + 1u64 < args.len() {
+            data_dir = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--proxy-addr" && i + 1u64 < args.len() {
+            proxy_addr = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--admin-addr" && i + 1u64 < args.len() {
+            admin_addr = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--upstream-ca" && i + 1u64 < args.len() {
+            upstream_ca = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--clickhouse" && i + 1u64 < args.len() {
+            ch_url = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--workers" && i + 1u64 < args.len() {
+            let n: u64 = try {
+                std.num.parse_u64(args[i + 1u64])?
+            } catch {
+                _ => fail cli_msg("--workers must be a decimal number")
+            }
+            if n < 4u64 || n > 64u64 { fail cli_msg("--workers must be between 4 and 64") }
+            workers = n
+            i += 2u64
+        } else {
+            fail cli_msg("unknown proxy option '${flag}'")
+        }
+    }
+    cli_ensure_ca(cfg, data_dir)?
+    let proxy_sock: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(proxy_addr)?
+    } catch {
+        _ => fail cli_msg("bad --proxy-addr '${proxy_addr}' (expected IP:PORT)")
+    }
+    let admin_sock: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(admin_addr)?
+    } catch {
+        _ => fail cli_msg("bad --admin-addr '${admin_addr}' (expected IP:PORT)")
+    }
+    let proxy_listener: std.os.Fd = try {
+        std.sys.Net.listen(proxy_sock, std.sys.ListenOptions { backlog: 128i32 })?
+    } catch {
+        e => fail cli_msg("cannot listen on ${proxy_addr}: ${e}")
+    }
+    defer std.sys.Net.close_quiet(move proxy_listener)
+    let admin_listener: std.os.Fd = try {
+        std.sys.Net.listen(admin_sock, std.sys.ListenOptions { backlog: 64i32 })?
+    } catch {
+        e => fail cli_msg("cannot listen on ${admin_addr}: ${e}")
+    }
+    defer std.sys.Net.close_quiet(move admin_listener)
+    let proxy_raw: i32 = proxy_listener.borrow().raw_fd()
+    let admin_raw: i32 = admin_listener.borrow().raw_fd()
+    let log_path: str = std.path.join(data_dir, "flows.jsonl")
+    let admin_workers: u64 = if ch_url.len() > 0u64 { 4u64 } else { 5u64 }
+    cli_write("bloodprxy proxy listening on ${proxy_addr}\nweb ui / mcp: http://${admin_addr}/\nCA certificate: ${data_dir}/ca.pem\n")?
+    if ch_url.len() > 0u64 {
+        cli_write("ClickHouse export: ${ch_url}\n")?
+    } else {
+        cli_write("ClickHouse export: disabled (set BLOODPROXY_CLICKHOUSE_URL or --clickhouse)\n")?
+    }
+    let ch_note: str = if ch_url.len() > 0u64 { " (1 exporter)" } else { "" }
+    cli_write("workers: admin=${admin_workers} proxy=${workers - admin_workers}${ch_note}\n")?
+    let started: u64 = now_ms()
+    let store: std.sync.Shared<std.sync.Mutex<FlowStore>> = store_new(proxy_addr.clone(), admin_addr.clone(), data_dir.clone(), log_path.clone(), started)
+    if ch_url.len() > 0u64 {
+        store_clickhouse_status(store, "connecting")
+    }
+    let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: data_dir.clone(), log_path: log_path, upstream_ca_path: upstream_ca.clone() }
+    std.tasks.parallel_for(workers, |wi: u64| -> () {
+        cli_worker(wi, admin_raw, proxy_raw, ctx, ch_url, admin_workers)
+    })
+    let ProxyCtx { store: st, .. } = ctx
+    std.sync.Shared.release_mutex<FlowStore>(st)
+    0u8
+}
+
+priv fn cli_run_mcp(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } fails { CliError } {
+    let admin_addr: str = cfg.admin_addr.clone()
+    let i: u64 = 1u64
+    while i < args.len() {
+        let flag: str = args[i].clone()
+        if flag == "--admin-addr" && i + 1u64 < args.len() {
+            admin_addr = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--data-dir" && i + 1u64 < args.len() {
+            i += 2u64
+        } else if flag == "--upstream-ca" && i + 1u64 < args.len() {
+            i += 2u64
+        } else {
+            fail cli_msg("unknown mcp-stdio option '${flag}'")
+        }
+    }
+    run_mcp_stdio_bridge(admin_addr)
+    0u8
+}
+
+priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { CliError } {
     let cfg: Config = cli_load_config()?
     if args.len() == 0u64 {
         cli_write(USAGE)?
@@ -145,10 +290,12 @@ priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sy
     }
     if cmd == "ca" { return cli_run_ca(args, cfg)? }
     if cmd == "tls-probe" { return cli_run_probe(args, cfg)? }
+    if cmd == "proxy" { return cli_run_proxy(args, cfg)? }
+    if cmd == "mcp-stdio" { return cli_run_mcp(args, cfg)? }
     fail cli_msg("unknown command '${cmd}'; run 'bloodprxy help'")
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
     match try { cli_run(args)? } {
         Result.Ok(code) => code,
         Result.Err(e) => {
@@ -166,6 +313,10 @@ pub fn main() -> u8 {
         std.sys.SystemStdio,
         std.sys.Net.Live,
         std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
     } {
         run_cli(std.os.args())
     }

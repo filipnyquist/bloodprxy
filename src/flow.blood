@@ -1,0 +1,789 @@
+/// Captured traffic model, shared capture store, rules, and interactive interception state.
+namespace bloodprxy
+
+@derive(std.Json, Eq, Show)
+pub struct Flow {
+    pub id: u64 = 0u64
+    pub started_ms: u64 = 0u64
+    pub duration_ms: u64 = 0u64
+    pub method: str = ""
+    pub scheme: str = "http"
+    pub host: str = ""
+    pub port: u16 = 80u16
+    pub path: str = "/"
+    pub protocol: str = "http/1.1"
+    pub tls: bool = false
+    pub alpn: str = ""
+    pub status: u16 = 0u16
+    pub req_headers: str = ""
+    pub req_body: str = ""
+    pub req_body_len: u64 = 0u64
+    pub req_truncated: bool = false
+    pub resp_headers: str = ""
+    pub resp_body: str = ""
+    pub resp_body_len: u64 = 0u64
+    pub resp_truncated: bool = false
+    pub error: str = ""
+    pub kind: str = "http"
+    pub source: str = "proxy"
+    pub parent_id: u64 = 0u64
+    pub mcp: bool = false
+    pub mcp_method: str = ""
+    pub mcp_tool: str = ""
+    pub req_content_type: str = ""
+    pub resp_content_type: str = ""
+    pub request_line: str = ""
+    pub matched_rule: str = ""
+    pub client: str = ""
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FlowSummary {
+    pub id: u64
+    pub started_ms: u64
+    pub duration_ms: u64
+    pub method: str
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub path: str
+    pub status: u16
+    pub kind: str
+    pub tls: bool
+    pub req_body_len: u64
+    pub resp_body_len: u64
+    pub error: str
+    pub mcp: bool
+    pub mcp_tool: str
+    pub source: str
+    pub parent_id: u64
+}
+
+pub fn flow_clone(f: Flow) -> Flow {
+    Flow {
+        id: f.id,
+        started_ms: f.started_ms,
+        duration_ms: f.duration_ms,
+        method: f.method.clone(),
+        scheme: f.scheme.clone(),
+        host: f.host.clone(),
+        port: f.port,
+        path: f.path.clone(),
+        protocol: f.protocol.clone(),
+        tls: f.tls,
+        alpn: f.alpn.clone(),
+        status: f.status,
+        req_headers: f.req_headers.clone(),
+        req_body: f.req_body.clone(),
+        req_body_len: f.req_body_len,
+        req_truncated: f.req_truncated,
+        resp_headers: f.resp_headers.clone(),
+        resp_body: f.resp_body.clone(),
+        resp_body_len: f.resp_body_len,
+        resp_truncated: f.resp_truncated,
+        error: f.error.clone(),
+        kind: f.kind.clone(),
+        source: f.source.clone(),
+        parent_id: f.parent_id,
+        mcp: f.mcp,
+        mcp_method: f.mcp_method.clone(),
+        mcp_tool: f.mcp_tool.clone(),
+        req_content_type: f.req_content_type.clone(),
+        resp_content_type: f.resp_content_type.clone(),
+        request_line: f.request_line.clone(),
+        matched_rule: f.matched_rule.clone(),
+        client: f.client.clone(),
+    }
+}
+
+pub fn flow_summary(f: Flow) -> FlowSummary {
+    FlowSummary {
+        id: f.id,
+        started_ms: f.started_ms,
+        duration_ms: f.duration_ms,
+        method: f.method.clone(),
+        scheme: f.scheme.clone(),
+        host: f.host.clone(),
+        port: f.port,
+        path: f.path.clone(),
+        status: f.status,
+        kind: f.kind.clone(),
+        tls: f.tls,
+        req_body_len: f.req_body_len,
+        resp_body_len: f.resp_body_len,
+        error: f.error.clone(),
+        mcp: f.mcp,
+        mcp_tool: f.mcp_tool.clone(),
+        source: f.source.clone(),
+        parent_id: f.parent_id,
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Rule {
+    pub id: u64 = 0u64
+    pub name: str = ""
+    pub enabled: bool = true
+    /// `request` or `response`
+    pub phase: str = "request"
+    /// Empty matches anything; otherwise case-insensitive substring match.
+    pub match_host: str = ""
+    pub match_method: str = ""
+    pub match_path: str = ""
+    /// block, set_header, replace_body, find_replace_body
+    pub action: str = "block"
+    pub header_name: str = ""
+    pub header_value: str = ""
+    pub find: str = ""
+    pub replace: str = ""
+    pub status: u16 = 0u16
+}
+
+pub fn rule_clone(r: Rule) -> Rule {
+    Rule {
+        id: r.id,
+        name: r.name.clone(),
+        enabled: r.enabled,
+        phase: r.phase.clone(),
+        match_host: r.match_host.clone(),
+        match_method: r.match_method.clone(),
+        match_path: r.match_path.clone(),
+        action: r.action.clone(),
+        header_name: r.header_name.clone(),
+        header_value: r.header_value.clone(),
+        find: r.find.clone(),
+        replace: r.replace.clone(),
+        status: r.status,
+    }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InterceptItem {
+    pub id: u64 = 0u64
+    pub phase: str = "request"
+    pub method: str = ""
+    pub host: str = ""
+    pub path: str = ""
+    pub status: u16 = 0u16
+    pub headers: str = ""
+    pub body: str = ""
+    pub resolved: bool = false
+    pub action: str = ""
+    pub edit_headers: str = ""
+    pub edit_body: str = ""
+    pub created_ms: u64 = 0u64
+}
+
+pub fn intercept_item_clone(i: InterceptItem) -> InterceptItem {
+    InterceptItem {
+        id: i.id,
+        phase: i.phase.clone(),
+        method: i.method.clone(),
+        host: i.host.clone(),
+        path: i.path.clone(),
+        status: i.status,
+        headers: i.headers.clone(),
+        body: i.body.clone(),
+        resolved: i.resolved,
+        action: i.action.clone(),
+        edit_headers: i.edit_headers.clone(),
+        edit_body: i.edit_body.clone(),
+        created_ms: i.created_ms,
+    }
+}
+
+@derive(Eq, Show)
+pub struct InterceptResolution {
+    pub action: str,
+    pub headers: str,
+    pub body: str,
+}
+
+@derive(Eq, Show)
+pub struct InterceptState {
+    pub enabled: bool = false,
+    pub pause_requests: bool = false,
+    pub pause_responses: bool = false,
+    pub next_id: u64 = 1u64,
+    pub items: Vec<InterceptItem> = [],
+}
+
+pub struct FlowStore {
+    pub flows: Vec<Flow> = []
+    pub next_flow_id: u64 = 1u64
+    pub version: u64 = 0u64
+    pub last_exported_id: u64 = 0u64
+    pub export_rows: u64 = 0u64,
+    pub rules: Vec<Rule> = []
+    pub next_rule_id: u64 = 1u64
+    pub scope: Vec<str> = []
+    pub tls_passthrough: Vec<str> = []
+    pub intercept: InterceptState = InterceptState {}
+    pub clickhouse_status: str = "disabled"
+    pub started_ms: u64 = 0u64
+    pub proxy_addr: str = ""
+    pub admin_addr: str = ""
+    pub ca_dir: str = ""
+    pub log_path: str = ""
+    pub upstream_proxy: str = ""
+}
+
+pub fn store_new(proxy_addr: str, admin_addr: str, ca_dir: str, log_path: str, started_ms: u64) -> std.sync.Shared<std.sync.Mutex<FlowStore>> {
+    let st: FlowStore = FlowStore {
+        proxy_addr: proxy_addr.clone(),
+        admin_addr: admin_addr.clone(),
+        ca_dir: ca_dir.clone(),
+        log_path: log_path.clone(),
+        started_ms: started_ms,
+    }
+    std.sync.Shared.new_mutex<FlowStore>(move st)
+}
+
+pub fn store_add_flow(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, flow: Flow) -> u64 {
+    std.sync.Shared.with_mutex<FlowStore, u64>(s, |mut st: FlowStore| -> u64 {
+        let id: u64 = st.next_flow_id
+        st.next_flow_id = id + 1u64
+        let f: Flow = flow_clone(flow)
+        f.id = id
+        st.flows.push(move f)
+        st.version += 1u64
+        id
+    })
+}
+
+pub fn store_version(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> u64 {
+    std.sync.Shared.with_mutex<FlowStore, u64>(s, |mut st: FlowStore| -> u64 { st.version })
+}
+
+pub fn store_flow_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, id: u64) -> Option<str> {
+    std.sync.Shared.with_mutex<FlowStore, Option<str>>(s, |mut st: FlowStore| -> Option<str> {
+        for f in st.flows {
+            if f.id == id {
+                return Option.Some { value: std.json.encode<Flow>(flow_clone(f)) }
+            }
+        }
+        Option.None
+    })
+}
+
+pub fn store_flow_clone(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, id: u64) -> Option<Flow> {
+    std.sync.Shared.with_mutex<FlowStore, Option<Flow>>(s, |mut st: FlowStore| -> Option<Flow> {
+        for f in st.flows {
+            if f.id == id { return Option.Some { value: flow_clone(f) } }
+        }
+        Option.None
+    })
+}
+
+priv fn lower_contains(hay: str, needle: str) -> bool {
+    if needle.len == 0u64 { return true }
+    let h: str = std.text.lower(hay)
+    let n: str = std.text.lower(needle)
+    h.contains(n)
+}
+
+pub fn store_flows_json(
+    s: std.sync.Shared<std.sync.Mutex<FlowStore>>,
+    query: str,
+    method_filter: str,
+    host_filter: str,
+    limit: u64,
+    offset: u64,
+) -> str {
+    std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
+        let lim: u64 = if limit == 0u64 || limit > 500u64 { 200u64 } else { limit }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"total\":")
+        let total: u64 = st.flows.len()
+        out.push_u64(total)
+        out.push_str(",\"version\":")
+        out.push_u64(st.version)
+        out.push_str(",\"flows\":[")
+        let emitted: u64 = 0u64
+        let seen: u64 = 0u64
+        let idx: u64 = st.flows.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let f: Flow = st.flows[idx]
+            let ok_m: bool = method_filter.len == 0u64 || lower_contains(f.method, method_filter)
+            let ok_h: bool = host_filter.len == 0u64 || lower_contains(f.host, host_filter)
+            let ok_q: bool = query.len == 0u64 || lower_contains(f.host, query) || lower_contains(f.path, query) || lower_contains(f.method, query) || lower_contains(f.mcp_tool, query) || lower_contains(f.resp_content_type, query)
+            if ok_m && ok_h && ok_q {
+                if seen >= offset && emitted < lim {
+                    if emitted > 0u64 { out.push_str(",") }
+                    out.push_str(std.json.encode<FlowSummary>(flow_summary(f)))
+                    emitted += 1u64
+                }
+                seen += 1u64
+            }
+        }
+        out.push_str("]}")
+        std.bytes.Bytes.into_str_lossy(move out)
+    })
+}
+
+pub fn store_stats_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
+    std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"flows\":")
+        out.push_u64(st.flows.len())
+        out.push_str(",\"version\":")
+        out.push_u64(st.version)
+        out.push_str(",\"proxy_addr\":")
+        out.push_str(std.json.encode<str>(st.proxy_addr.clone()))
+        out.push_str(",\"admin_addr\":")
+        out.push_str(std.json.encode<str>(st.admin_addr.clone()))
+        out.push_str(",\"ca_dir\":")
+        out.push_str(std.json.encode<str>(st.ca_dir.clone()))
+        out.push_str(",\"log_path\":")
+        out.push_str(std.json.encode<str>(st.log_path.clone()))
+        out.push_str(",\"clickhouse\":")
+        out.push_str(std.json.encode<str>(st.clickhouse_status.clone()))
+        out.push_str(",\"export_rows\":")
+        out.push_u64(st.export_rows)
+        out.push_str(",\"rules\":")
+        out.push_u64(st.rules.len())
+        out.push_str(",\"intercept_enabled\":")
+        out.push_str(if st.intercept.enabled { "true" } else { "false" })
+        out.push_str(",\"pending_intercepts\":")
+        out.push_u64(st.intercept.items.len())
+        out.push_str(",\"mcp_flows\":")
+        let mc: u64 = 0u64
+        for f in st.flows { if f.mcp { mc += 1u64 } }
+        out.push_u64(mc)
+        out.push_str("}")
+        std.bytes.Bytes.into_str_lossy(move out)
+    })
+}
+
+pub fn store_intercept_enabled(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, phase: str) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        if !st.intercept.enabled { return false }
+        if phase == "request" { return st.intercept.pause_requests }
+        if phase == "response" { return st.intercept.pause_responses }
+        false
+    })
+}
+
+pub fn store_flags_set(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, enabled: bool, req: bool, resp: bool) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        st.intercept.enabled = enabled
+        st.intercept.pause_requests = req
+        st.intercept.pause_responses = resp
+        st.version += 1u64
+    })
+}
+
+pub fn store_intercept_create(
+    s: std.sync.Shared<std.sync.Mutex<FlowStore>>,
+    item: InterceptItem,
+) -> u64 {
+    std.sync.Shared.with_mutex<FlowStore, u64>(s, |mut st: FlowStore| -> u64 {
+        let id: u64 = st.intercept.next_id
+        st.intercept.next_id = id + 1u64
+        let it: InterceptItem = intercept_item_clone(item)
+        it.id = id
+        st.intercept.items.push(move it)
+        st.version += 1u64
+        id
+    })
+}
+
+pub fn store_intercept_list_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
+    std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"enabled\":")
+        out.push_str(if st.intercept.enabled { "true" } else { "false" })
+        out.push_str(",\"pause_requests\":")
+        out.push_str(if st.intercept.pause_requests { "true" } else { "false" })
+        out.push_str(",\"pause_responses\":")
+        out.push_str(if st.intercept.pause_responses { "true" } else { "false" })
+        out.push_str(",\"items\":[")
+        let first: bool = true
+        for i in st.intercept.items {
+            if i.resolved { continue }
+            if !first { out.push_str(",") }
+            first = false
+            let item: InterceptItem = intercept_item_clone(i)
+            let enc: str = std.json.encode<InterceptItem>(item)
+            out.push_str(enc)
+        }
+        out.push_str("]}")
+        std.bytes.Bytes.into_str_lossy(move out)
+    })
+}
+
+pub fn store_intercept_resolve(
+    s: std.sync.Shared<std.sync.Mutex<FlowStore>>,
+    id: u64,
+    action: str,
+    headers: str,
+    body: str,
+) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        for i in 0..st.intercept.items.len() {
+            if st.intercept.items[i].id == id && !st.intercept.items[i].resolved {
+                st.intercept.items[i].resolved = true
+                st.intercept.items[i].action = action.clone()
+                st.intercept.items[i].edit_headers = headers.clone()
+                st.intercept.items[i].edit_body = body.clone()
+                st.version += 1u64
+                return true
+            }
+        }
+        false
+    })
+}
+
+pub fn store_intercept_poll(
+    s: std.sync.Shared<std.sync.Mutex<FlowStore>>,
+    id: u64,
+) -> Option<InterceptResolution> {
+    std.sync.Shared.with_mutex<FlowStore, Option<InterceptResolution>>(s, |mut st: FlowStore| -> Option<InterceptResolution> {
+        let found: Option<u64> = Option.None
+        for i in 0..st.intercept.items.len() {
+            if st.intercept.items[i].id == id && st.intercept.items[i].resolved {
+                found = Option.Some { value: i }
+                break
+            }
+        }
+        match found {
+            Option.None => Option.None,
+            Option.Some { value: i } => {
+                let item_opt: Option<InterceptItem> = st.intercept.items.get_cloned(i)
+                match item_opt {
+                    Option.None => Option.None,
+                    Option.Some { value: item } => {
+                        let kept: Vec<InterceptItem> = []
+                        for j in 0..st.intercept.items.len() {
+                            if j != i { kept.push(intercept_item_clone(st.intercept.items[j])) }
+                        }
+                        st.intercept.items = kept
+                        st.version += 1u64
+                        Option.Some { value: InterceptResolution {
+                            action: item.action.clone(),
+                            headers: item.edit_headers.clone(),
+                            body: item.edit_body.clone(),
+                        } }
+                    }
+                }
+            }
+        }
+    })
+}
+
+pub fn store_rules_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
+    std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"rules\":[")
+        let first: bool = true
+        for r in st.rules {
+            if !first { out.push_str(",") }
+            first = false
+            let enc: str = std.json.encode<Rule>(rule_clone(r))
+            out.push_str(enc)
+        }
+        out.push_str("]}")
+        std.bytes.Bytes.into_str_lossy(move out)
+    })
+}
+
+pub fn store_add_rule(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, rule: Rule) -> u64 {
+    std.sync.Shared.with_mutex<FlowStore, u64>(s, |mut st: FlowStore| -> u64 {
+        let id: u64 = st.next_rule_id
+        st.next_rule_id = id + 1u64
+        let r: Rule = rule_clone(rule)
+        r.id = id
+        st.rules.push(move r)
+        st.version += 1u64
+        id
+    })
+}
+
+pub fn store_delete_rule(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, id: u64) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        for i in 0..st.rules.len() {
+            if st.rules[i].id == id {
+                let kept: Vec<Rule> = []
+                for j in 0..st.rules.len() {
+                    if j != i { kept.push(rule_clone(st.rules[j])) }
+                }
+                st.rules = kept
+                st.version += 1u64
+                return true
+            }
+        }
+        false
+    })
+}
+
+pub fn store_rules_clone(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, phase: str, host: str, method: str, path: str) -> Vec<Rule> {
+    std.sync.Shared.with_mutex<FlowStore, Vec<Rule>>(s, |mut st: FlowStore| -> Vec<Rule> {
+        let out: Vec<Rule> = []
+        for r in st.rules {
+            if !r.enabled || r.phase != phase { continue }
+            if r.match_host.len > 0u64 && !lower_contains(host, r.match_host) { continue }
+            if r.match_method.len > 0u64 && !lower_contains(method, r.match_method) { continue }
+            if r.match_path.len > 0u64 && !lower_contains(path, r.match_path) { continue }
+            out.push(rule_clone(r))
+        }
+        out
+    })
+}
+
+pub fn store_mcp_flows_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, limit: u64) -> str {
+    std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"mcp_flows\":[")
+        let emitted: u64 = 0u64
+        let lim: u64 = if limit == 0u64 || limit > 200u64 { 50u64 } else { limit }
+        let idx: u64 = st.flows.len()
+        while idx > 0u64 {
+            idx -= 1u64
+            let f: Flow = flow_clone(st.flows[idx])
+            if f.mcp {
+                if emitted < lim {
+                    if emitted > 0u64 { out.push_str(",") }
+                    let enc: str = std.json.encode<FlowSummary>(flow_summary(f))
+                    out.push_str(enc)
+                    emitted += 1u64
+                }
+            }
+        }
+        out.push_str("],\"total\":")
+        let total_mcp: u64 = 0u64
+        for f in st.flows { if f.mcp { total_mcp += 1u64 } }
+        out.push_u64(total_mcp)
+        out.push_str("}")
+        std.bytes.Bytes.into_str_lossy(move out)
+    })
+}
+
+pub fn store_set_scope(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, scope: Vec<str>, passthrough: Vec<str>) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        let ns: Vec<str> = []
+        for x in scope { ns.push(x.clone()) }
+        let np: Vec<str> = []
+        for x in passthrough { np.push(x.clone()) }
+        st.scope = ns
+        st.tls_passthrough = np
+        st.version += 1u64
+    })
+}
+
+pub fn store_scope_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
+    std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"scope\":")
+        out.push_str(std.json.encode<Vec<str>>(st.scope.clone()))
+        out.push_str(",\"tls_passthrough\":")
+        out.push_str(std.json.encode<Vec<str>>(st.tls_passthrough.clone()))
+        out.push_str("}")
+        std.bytes.Bytes.into_str_lossy(move out)
+    })
+}
+
+pub fn store_scope_allowed(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: str) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        if st.scope.len() == 0u64 { return true }
+        for pat in st.scope {
+            if lower_contains(host, pat) { return true }
+        }
+        false
+    })
+}
+
+pub fn store_tls_passthrough(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: str) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        for pat in st.tls_passthrough {
+            if lower_contains(host, pat) { return true }
+        }
+        false
+    })
+}
+
+pub fn store_set_clickhouse_status(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, status: str, last_id: u64, rows: u64) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        st.clickhouse_status = status.clone()
+        if last_id > st.last_exported_id { st.last_exported_id = last_id }
+        st.export_rows += rows
+    })
+}
+
+pub fn store_clickhouse_status(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, status: str) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        st.clickhouse_status = status.clone()
+    })
+}
+
+pub fn store_export_batch(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, limit: u64) -> Vec<Flow> {
+    std.sync.Shared.with_mutex<FlowStore, Vec<Flow>>(s, |mut st: FlowStore| -> Vec<Flow> {
+        let out: Vec<Flow> = []
+        let lim: u64 = if limit == 0u64 { 200u64 } else { limit }
+        for f in st.flows {
+            if f.id > st.last_exported_id && out.len() < lim {
+                out.push(flow_clone(f))
+            }
+        }
+        out
+    })
+}
+
+pub fn append_flow_log(path: str, flow: Flow) -> bool needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, bool> = try {
+        Result.Ok(std.sys.Fs.open(path, std.sys.OpenHow.Append)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err(true)
+    }
+    let fd: std.os.Fd = match fd_res {
+        Result.Ok(f) => f,
+        Result.Err(_) => return false,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let line: str = std.json.encode<Flow>(flow)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    bytes.push_str(line)
+    bytes.push_byte('\n')
+    let wrote: bool = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    wrote
+}
+
+// ── MCP-aware flow annotation ────────────────────────────────────────────────
+
+@derive(Eq, Show)
+pub struct McpMeta {
+    pub method: str,
+    pub tool: str,
+}
+
+pub fn mcp_meta(req_headers: str, req_body: str, resp_headers: str) -> Option<McpMeta> {
+    let h: str = std.text.lower(req_headers)
+    let rh: str = std.text.lower(resp_headers)
+    let has_header: bool = h.contains("mcp-method") || h.contains("mcp-protocol-version") || h.contains("mcp-name") || h.contains("mcp-session-id") || rh.contains("mcp-session-id") || rh.contains("mcp-protocol-version")
+    let body_is_rpc: bool = req_body.contains("\"jsonrpc\"") && req_body.contains("\"method\"")
+    if !(has_header || body_is_rpc) { return Option.None }
+    let method: str = header_value(req_headers, "Mcp-Method") ?? body_string_field(req_body, "method") ?? ""
+    let tool: str = header_value(req_headers, "Mcp-Name") ?? body_nested_name(req_body) ?? ""
+    if method.len == 0u64 && tool.len == 0u64 && !body_is_rpc { return Option.None }
+    Option.Some { value: McpMeta { method: method, tool: tool } }
+}
+
+pub fn header_value(headers: str, name: str) -> Option<str> {
+    let want: str = std.text.lower(name)
+    for line in headers.lines() {
+        let colon: u64 = line.find(":") ?? continue
+        let key: str = std.text.lower(line[0..colon].trim())
+        if key == want {
+            return Option.Some { value: line[colon + 1u64..line.len].trim().clone() }
+        }
+    }
+    Option.None
+}
+
+/// Minimal JSON string field reader: finds `"field"` then the next JSON string value.
+pub fn body_string_field(body: str, field_name: str) -> Option<str> {
+    let needle: str = "\"${field_name}\""
+    let at: u64 = body.find(needle) ?? return Option.None
+    let start: u64 = at + needle.len
+    let colon: u64 = body.find_from(":", start) ?? return Option.None
+    let q0: u64 = body.find_from("\"", colon + 1u64) ?? return Option.None
+    let i: u64 = q0 + 1u64
+    while i < body.len {
+        if body.byte(i) == 34u8 {
+            if i > 0u64 && body.byte(i - 1u64) == 92u8 { i += 1u64; continue }
+            return Option.Some { value: body[q0 + 1u64..i].clone() }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn body_nested_name(body: str) -> Option<str> {
+    let at: u64 = body.find("\"params\"") ?? return Option.None
+    let name_at: u64 = body.find_from("\"name\"", at) ?? return Option.None
+    let tail: str = body[name_at..body.len]
+    body_string_field(tail, "name")
+}
+
+@derive(Eq, Show)
+pub struct RuleOutcome {
+    pub blocked: bool,
+    pub matched: str,
+    pub headers: str,
+    pub body: str,
+    pub status: u16,
+}
+
+/// Applies simple header-set / body-replace rules.
+pub fn apply_rules(rules: Vec<Rule>, headers: str, body: str, status: u16) -> RuleOutcome {
+    let mut_hdr: str = headers.clone()
+    let mut_body: str = body.clone()
+    let mut_status: u16 = status
+    let matched: str = ""
+    let blocked: bool = false
+    for r in rules {
+        match r.action {
+            "block" => {
+                blocked = true
+                matched = r.name.clone()
+                mut_status = if r.status == 0u16 { 403u16 } else { r.status }
+                mut_body = "blocked by bloodprxy rule\n"
+                mut_hdr = "Content-Type: text/plain\r\n"
+            }
+            "set_header" => {
+                matched = r.name.clone()
+                let mut_hdr2: str = ""
+                let lname: str = std.text.lower(r.header_name)
+                for line in mut_hdr.lines() {
+                    let colon: u64 = line.find(":") ?? 0u64
+                    if colon > 0u64 && std.text.lower(line[0..colon].trim()) == lname { continue }
+                    if line.len > 0u64 {
+                        mut_hdr2.push(line)
+                        mut_hdr2.push("\r\n")
+                    }
+                }
+                mut_hdr2.push(r.header_name)
+                mut_hdr2.push(": ")
+                mut_hdr2.push(r.header_value)
+                mut_hdr2.push("\r\n")
+                let combined: str = mut_hdr2
+                let _ = combined
+                mut_hdr = mut_hdr2
+            }
+            "replace_body" => {
+                matched = r.name.clone()
+                mut_body = r.replace.clone()
+            }
+            "find_replace_body" => {
+                matched = r.name.clone()
+                mut_body = mut_body.replace(r.find, r.replace)
+            }
+            _ => (),
+        }
+    }
+    RuleOutcome { blocked: blocked, matched: matched.clone(), headers: mut_hdr, body: mut_body, status: mut_status }
+}
+
+/// Replaces headers/body from an intercept resolution when the action is `edit`.
+pub fn apply_intercept_resolution(res: InterceptResolution, headers: str, body: str) -> (bool, str, str) {
+    match res.action {
+        "drop" => (true, headers.clone(), body.clone()),
+        "edit" => (false, res.headers.clone(), res.body.clone()),
+        _ => (false, headers.clone(), body.clone()),
+    }
+}
+
+/// Extracts the first status code from an HTTP response head string if present.
+pub fn response_status_from_head(head: str) -> u16 {
+    let line_end: u64 = head.find("\r\n") ?? head.len
+    let line: str = head[0..line_end].trim()
+    let parts: Vec<str> = line.split(" ")
+    if parts.len() < 2u64 { return 0u16 }
+    let code: u64 = std.num.parse_u64(parts[1]) ?? 0u64
+    code.to_u16()
+}

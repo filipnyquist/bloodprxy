@@ -1,0 +1,297 @@
+/// Pure HTTP/1.1 parsing and rewriting helpers for the proxy (no sockets or services).
+namespace bloodprxy
+
+@derive(Eq, Show)
+pub struct Authority {
+    pub host: str
+    pub port: u16
+}
+
+@derive(Eq, Show)
+pub struct TargetUrl {
+    pub scheme: str
+    pub host: str
+    pub port: u16
+    pub path: str
+}
+
+@derive(Eq, Show, Copy)
+pub enum Framing {
+    Empty,
+    Chunked,
+    Sized { len: u64 },
+    UntilClose,
+}
+
+@derive(Eq, Show)
+pub struct RespHead {
+    pub status: u16,
+    pub headers: str,
+    pub framing: Framing,
+}
+
+pub fn unbracket_host(h: str) -> str {
+    if h.len >= 2u64 && h.byte(0u64) == 91u8 && h.byte(h.len - 1u64) == 93u8 {
+        return h[1..h.len - 1u64].clone()
+    }
+    h.clone()
+}
+
+pub fn host_for_header(host: str, port: u16) -> str {
+    let h: str = if host.contains(":") && !host.starts_with("[") {
+        "[${host}]"
+    } else {
+        host.clone()
+    }
+    "${h}:${port}"
+}
+
+pub fn parse_authority(auth: str, default_port: u16) -> Option<Authority> {
+    let a: str = auth.trim()
+    if a.len == 0u64 { return Option.None }
+    if a.byte(0u64) == 91u8 {
+        let close: u64 = a.find("]") ?? return Option.None
+        if close <= 1u64 { return Option.None }
+        let host: str = a[1..close].clone()
+        let rest: str = a[close + 1u64..a.len]
+        let port: u16 = if rest.len == 0u64 {
+            default_port
+        } else if rest.byte(0u64) == 58u8 {
+            let p: u64 = std.num.parse_u64(rest[1..rest.len]) ?? return Option.None
+            if p == 0u64 || p > 65535u64 { return Option.None }
+            p.to_u16()
+        } else {
+            return Option.None
+        }
+        return Option.Some { value: Authority { host: host, port: port } }
+    }
+    let colon: u64 = a.find(":") ?? a.len
+    if colon == a.len {
+        return Option.Some { value: Authority { host: a.clone(), port: default_port } }
+    }
+    let second_colon: u64 = a.find_from(":", colon + 1u64) ?? a.len
+    if colon == 0u64 || second_colon < a.len {
+        return Option.None
+    }
+    let host: str = a[0..colon].trim()
+    if host.len == 0u64 { return Option.None }
+    let p: u64 = std.num.parse_u64(a[colon + 1u64..a.len].trim()) ?? return Option.None
+    if p == 0u64 || p > 65535u64 { return Option.None }
+    Option.Some { value: Authority { host: host.clone(), port: p.to_u16() } }
+}
+
+pub fn parse_absolute_target(target: str) -> Option<TargetUrl> {
+    let scheme_end: u64 = target.find("://") ?? return Option.None
+    if scheme_end == 0u64 { return Option.None }
+    let scheme: str = std.text.lower(target[0..scheme_end].trim())
+    if scheme != "http" && scheme != "https" { return Option.None }
+    let rest_start: u64 = scheme_end + 3u64
+    let rest: str = target[rest_start..target.len]
+    let slash: u64 = rest.find("/") ?? rest.len
+    let qmark: u64 = rest.find("?") ?? rest.len
+    let cut: u64 = if slash < qmark { slash } else { qmark }
+    let auth: str = rest[0..cut]
+    let default_port: u16 = if scheme == "https" { 443u16 } else { 80u16 }
+    let a: Authority = parse_authority(auth, default_port) ?? return Option.None
+    let path: str = if cut >= rest.len() {
+        "/"
+    } else if rest.byte(cut) == 63u8 {
+        let p: str = std.text.with_capacity(rest.len - cut + 1u64)
+        p.push("/")
+        p.push(rest[cut..rest.len])
+        p
+    } else {
+        rest[cut..rest.len].clone()
+    }
+    Option.Some { value: TargetUrl { scheme: scheme, host: a.host, port: a.port, path: path } }
+}
+
+pub fn find_request_line_end(head: str) -> u64 {
+    head.find("\r\n") ?? head.len
+}
+
+pub fn header_block_of_head(head: str) -> str {
+    let le: u64 = find_request_line_end(head)
+    if le + 2u64 >= head.len { return "" }
+    let end: u64 = head.len
+    if end >= 4u64 && head.byte(end - 4u64) == 13u8 && head.byte(end - 3u64) == 10u8 && head.byte(end - 2u64) == 13u8 && head.byte(end - 1u64) == 10u8 {
+        end -= 4u64
+    }
+    if le + 2u64 >= end { return "" }
+    head[le + 2u64..end].clone()
+}
+
+pub fn is_hop_header(name: str, upgrade: bool) -> bool {
+    let n: str = std.text.lower(name.trim())
+    if n == "proxy-connection" || n == "proxy-authorization" { return true }
+    if upgrade {
+        return n == "content-length" || n == "transfer-encoding"
+    }
+    return n == "connection" || n == "keep-alive" || n == "te" || n == "trailer" || n == "transfer-encoding" || n == "content-length" || n == "upgrade"
+}
+
+/// Builds the origin-form HTTP/1.1 request sent upstream.
+pub fn build_upstream_request(
+    method: str,
+    target: str,
+    host_header: str,
+    headers_raw: str,
+    body: [u8],
+) -> Vec<u8> {
+    let upgrade: bool = std.text.lower(headers_raw).contains("upgrade:")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\n")
+    let saw_host: bool = false
+    for line in headers_raw.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name: str = trimmed[0..colon].trim()
+        if std.text.lower(name) == "host" {
+            saw_host = true
+            out.push_str(trimmed)
+            out.push_str("\r\n")
+            continue
+        }
+        if is_hop_header(name, upgrade) { continue }
+        out.push_str(trimmed)
+        out.push_str("\r\n")
+    }
+    if !saw_host {
+        out.push_str("Host: ")
+        out.push_str(host_header)
+        out.push_str("\r\n")
+    }
+    if upgrade {
+        if !std.text.lower(headers_raw).contains("connection:") {
+            out.push_str("Connection: Upgrade\r\n")
+        }
+    } else {
+        out.push_str("Connection: close\r\n")
+    }
+    if body.len > 0u64 || (method == "POST" || method == "PUT" || method == "PATCH") {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn status_line_for(status: u16) -> str {
+    let line: str = http.status_line(status)
+    if line.len > 0u64 { return line }
+    let reason: str = http.reason(status)
+    "HTTP/1.1 ${status} ${reason}\r\n"
+}
+
+/// Builds a client response head. `forced_length` replaces upstream framing headers when > 0.
+pub fn build_client_response_head(status: u16, headers_raw: str, forced_length: u64) -> str {
+    let out: str = std.text.with_capacity(headers_raw.len + 128u64)
+    out.push(status_line_for(status))
+    for line in headers_raw.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name: str = std.text.lower(trimmed[0..colon].trim())
+        if name == "connection" || name == "keep-alive" || name == "proxy-connection" { continue }
+        if forced_length > 0u64 && (name == "content-length" || name == "transfer-encoding") { continue }
+        out.push(trimmed)
+        out.push("\r\n")
+    }
+    if forced_length > 0u64 {
+        out.push("Content-Length: ")
+        out.push_u64(forced_length)
+        out.push("\r\n")
+    }
+    out.push("Connection: close\r\n\r\n")
+    out
+}
+
+pub fn build_synthetic_response(status: u16, content_type: str, body: str) -> Vec<u8> {
+    let out: str = std.text.with_capacity(body.len + 160u64)
+    out.push(status_line_for(status))
+    out.push("Content-Type: ")
+    out.push(content_type)
+    out.push("\r\nContent-Length: ")
+    out.push_u64(body.len)
+    out.push("\r\nConnection: close\r\n\r\n")
+    out.push(body)
+    std.bytes.of_str(out)
+}
+
+pub fn parse_response_head(head: str, head_only: bool) -> Option<RespHead> {
+    let le: u64 = head.find("\r\n") ?? return Option.None
+    let line: str = head[0..le].trim()
+    let parts: Vec<str> = line.split(" ")
+    if parts.len() < 2u64 { return Option.None }
+    let status: u64 = std.num.parse_u64(parts[1]) ?? return Option.None
+    if status < 100u64 || status > 999u64 { return Option.None }
+    let headers: str = header_block_of_head(head)
+    let chunked: bool = false
+    let content_length: Option<u64> = Option.None
+    for hline in headers.lines() {
+        let trimmed: str = hline.trim()
+        let colon: u64 = trimmed.find(":") ?? continue
+        let name: str = std.text.lower(trimmed[0..colon].trim())
+        let value: str = trimmed[colon + 1u64..trimmed.len].trim()
+        if name == "transfer-encoding" && std.text.lower(value).contains("chunked") {
+            chunked = true
+        } else if name == "content-length" {
+            content_length = try {
+                Option.Some { value: std.num.parse_u64(value)? }
+            } catch {
+                std.Malformed { .. } => Option.None,
+                std.Overflow {} => Option.None,
+            }
+        }
+    }
+    let st: u16 = status.to_u16()
+    let framing: Framing = if head_only || st == 204u16 || st == 304u16 || (st >= 100u16 && st < 200u16) {
+        Framing.Empty
+    } else if chunked {
+        Framing.Chunked
+    } else {
+        match content_length {
+            Option.Some { value: n } => Framing.Sized { len: n },
+            Option.None => Framing.UntilClose,
+        }
+    }
+    Option.Some { value: RespHead { status: st, headers: headers, framing: framing } }
+}
+
+pub fn header_lookup(headers: str, name: str) -> Option<str> {
+    let want: str = std.text.lower(name)
+    for line in headers.lines() {
+        let colon: u64 = line.find(":") ?? continue
+        if std.text.lower(line[0..colon].trim()) == want {
+            return Option.Some { value: line[colon + 1u64..line.len].trim().clone() }
+        }
+    }
+    Option.None
+}
+
+pub fn headers_contain_type(headers: str, token: str) -> bool {
+    let want: str = std.text.lower(token)
+    for line in headers.lines() {
+        let colon: u64 = line.find(":") ?? continue
+        let n: str = std.text.lower(line[0..colon].trim())
+        if n == "content-type" || n == "upgrade" {
+            if std.text.lower(line[colon + 1u64..line.len]).contains(want) { return true }
+        }
+    }
+    false
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    let w: std.time.Timestamp = std.sys.Clock.wall()
+    let ns: i64 = w.ns
+    if ns <= 0i64 { return 0u64 }
+    (ns / 1_000_000i64).to_u64()
+}

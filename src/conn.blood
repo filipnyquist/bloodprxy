@@ -1,0 +1,605 @@
+/// Blocking plain/TLS connection and buffered reader used by the proxy and admin servers.
+///
+/// The TLS path keeps its own ciphertext receive buffer so a server handshake can be fed bytes
+/// already read while parsing `CONNECT` (the ClientHello may arrive in the same TCP segment).
+namespace bloodprxy
+
+@derive(Eq, Show)
+pub enum IoFlow {
+    Data { bytes: Vec<u8> },
+    Eof,
+    WouldBlock,
+    Error { message: str },
+}
+
+@derive(Eq, Show)
+pub enum ConnError {
+    Io(str),
+    Tls(str),
+    Cert(str),
+    Random(str),
+    Closed,
+}
+
+pub struct TlsEstablished {
+    pub fd: std.os.Fd,
+    pub session: tls.Session,
+    pub alpn: Option<str>,
+    pub leftover: std.bytes.Bytes,
+}
+
+priv enum Chan {
+    Plain { fd: std.os.Fd },
+    Tls {
+        fd: std.os.Fd,
+        session: tls.Session,
+        rx: std.bytes.Bytes,
+        tx: std.bytes.Bytes,
+        peer_closed: bool,
+    },
+}
+
+pub linear struct Conn {
+    priv chan: Chan,
+}
+
+impl std.Show for Conn {
+    fn show(_x: Self, mut s: str) {
+        s.push("Conn")
+    }
+}
+
+pub fn Conn.plain(move fd: std.os.Fd) -> Conn {
+    Conn { chan: Chan.Plain { fd: fd } }
+}
+
+pub fn Conn.tls(move fd: std.os.Fd, move session: tls.Session, move leftover: std.bytes.Bytes) -> Conn {
+    Conn { chan: Chan.Tls { fd: fd, session: session, rx: leftover, tx: std.bytes.Bytes.new(), peer_closed: false } }
+}
+
+pub fn Conn.fd(c: Conn) -> i32 {
+    match c.chan {
+        Chan.Plain { fd } => fd.borrow().raw_fd(),
+        Chan.Tls { fd, .. } => fd.borrow().raw_fd(),
+    }
+}
+
+pub fn Conn.into_plain_fd(move c: Conn) -> std.os.Fd {
+    let Conn { chan } = move c
+    match move chan {
+        Chan.Plain { fd } => fd,
+        Chan.Tls { fd, session, .. } => {
+            session.abort()
+            fd
+        }
+    }
+}
+
+pub fn Conn.close(move c: Conn) needs { std.sys.Net } {
+    let Conn { chan } = move c
+    match move chan {
+        Chan.Plain { fd } => std.sys.Net.close_quiet(move fd),
+        Chan.Tls { fd, session, .. } => {
+            session.mark_failed()
+            session.abort()
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+/// Clean close: sends TLS close_notify when possible, then closes the socket.
+pub fn Conn.close_graceful(move c: Conn) needs { std.sys.Net } {
+    let Conn { chan } = move c
+    match move chan {
+        Chan.Plain { fd } => std.sys.Net.close_quiet(move fd),
+        Chan.Tls { fd, session, tx: _, .. } => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            session.close_notify(mut out)
+            let _ = send_all_quiet(fd, out.view_of())
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn io_err(err: std.sys.IoError) -> ConnError {
+    ConnError.Io(std.text.show(err))
+}
+
+priv fn is_would_block(err: std.sys.IoError) -> bool {
+    err.kind is std.sys.IoKind.WouldBlock
+}
+
+priv fn send_all(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { ConnError } {
+    if data.len == 0u64 { return }
+    try {
+        std.sys.Net.send(fd, data)?
+    } catch {
+        err => fail io_err(err)
+    }
+}
+
+priv fn send_all_quiet(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    if data.len == 0u64 { return true }
+    let ok: bool = try { std.sys.Net.send(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+pub fn random32() -> [u8; 32] needs { std.sys.Random } fails { ConnError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(32u64)?
+    } catch {
+        e => fail ConnError.Random(std.text.show(e))
+    }
+    let seed: [u8; 32] = tls.array32(raw.view_of())
+    std.crypto.Wipe.wipe_in_place(mut raw)
+    seed
+}
+
+/// Reads once from `c`, blocking on a blocking socket.
+pub fn Conn.read(move c: Conn, max: u64) -> (Conn, IoFlow) needs { std.sys.Net } {
+    let cap: u64 = if max == 0u64 { 16_384u64 } else { max }
+    let Conn { chan } = move c
+    match move chan {
+        Chan.Plain { fd } => {
+            let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
+            let flow: IoFlow = try {
+                let n: u64 = std.sys.Net.recv_upto(fd, mut buf, cap)?
+                if n == 0u64 { IoFlow.Eof } else { IoFlow.Data { bytes: std.bytes.Bytes.into_vec(move buf) } }
+            } catch {
+                err => if is_would_block(err) { IoFlow.WouldBlock } else { IoFlow.Error { message: std.text.show(err) } }
+            }
+            (Conn { chan: Chan.Plain { fd: fd } }, flow)
+        },
+        Chan.Tls { fd, session, rx, tx, peer_closed } => {
+            let out_flow: IoFlow = IoFlow.Eof
+            let final_closed: bool = peer_closed
+            let mut_rx: std.bytes.Bytes = rx
+            let mut_tx: std.bytes.Bytes = tx
+            let mut_session: tls.Session = session
+            let result: IoFlow = loop (keep_fd = fd, cur_closed: bool = peer_closed) {
+                if cur_closed { break IoFlow.Eof }
+                let plain: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16_384u64)
+                let opened_res = try {
+                    mut_session.open(mut mut_rx, mut plain, mut mut_tx)?
+                } catch {
+                    err => {
+                        let _ = send_all_quiet(fd, mut_tx.view_of())
+                        mut_tx.clear()
+                        mut_session.mark_failed()
+                        break IoFlow.Error { message: std.text.show(err) }
+                    }
+                }
+                if mut_tx.len() > 0u64 {
+                    let sent: bool = send_all_quiet(fd, mut_tx.view_of())
+                    mut_tx.clear()
+                    if !sent { mut_session.mark_failed(); break IoFlow.Error { message: "TLS write failed" } }
+                }
+                match opened_res {
+                    tls.Opened.Data => {
+                        if plain.len() > 0u64 { break IoFlow.Data { bytes: std.bytes.Bytes.into_vec(move plain) } }
+                        continue(keep_fd, cur_closed)
+                    }
+                    tls.Opened.PeerClosed => {
+                        final_closed = true
+                        break IoFlow.Eof
+                    }
+                    tls.Opened.Handled => continue(keep_fd, cur_closed),
+                    tls.Opened.NeedMore => {
+                        let n_res = try {
+                            std.sys.Net.recv_upto(fd, mut mut_rx, 16_384u64)?
+                        } catch {
+                            err => {
+                                if is_would_block(err) { break IoFlow.WouldBlock }
+                                mut_session.mark_failed()
+                                break IoFlow.Error { message: std.text.show(err) }
+                            }
+                        }
+                        if n_res == 0u64 {
+                            mut_session.mark_failed()
+                            break IoFlow.Error { message: "TLS truncated" }
+                        }
+                        continue(keep_fd, cur_closed)
+                    }
+                }
+            }
+            out_flow = result
+            (Conn { chan: Chan.Tls { fd: fd, session: mut_session, rx: mut_rx, tx: mut_tx, peer_closed: final_closed } }, move out_flow)
+        },
+    }
+}
+
+/// Writes all of `data`, blocking on a blocking socket.
+pub fn Conn.write(move c: Conn, data: [u8]) -> (Conn, IoFlow) needs { std.sys.Net } {
+    if data.len == 0u64 { return (move c, IoFlow.Data { bytes: [] }) }
+    let Conn { chan } = move c
+    match move chan {
+        Chan.Plain { fd } => {
+            let flow: IoFlow = try {
+                std.sys.Net.send(fd, data)?
+                IoFlow.Data { bytes: [] }
+            } catch {
+                err => if is_would_block(err) { IoFlow.WouldBlock } else { IoFlow.Error { message: std.text.show(err) } }
+            }
+            (Conn { chan: Chan.Plain { fd: fd } }, move flow)
+        },
+        Chan.Tls { fd, session, rx, tx, peer_closed } => {
+            let mut_session: tls.Session = session
+            let mut_tx: std.bytes.Bytes = tx
+            let flow: IoFlow = loop {
+                if mut_tx.len() > 0u64 {
+                    let sent: bool = send_all_quiet(fd, mut_tx.view_of())
+                    mut_tx.clear()
+                    if !sent { mut_session.mark_failed(); break IoFlow.Error { message: "TLS write failed" } }
+                }
+                let need: u64 = tls.sealed_len(data.len)
+                if mut_tx.cap() - mut_tx.len() < need { mut_tx.reserve(need) }
+                let _sealed = try {
+                    mut_session.seal(data, mut mut_tx)?
+                } catch {
+                    err => {
+                        break IoFlow.Error { message: std.text.show(err) }
+                    }
+                }
+                let sent: bool = send_all_quiet(fd, mut_tx.view_of())
+                mut_tx.clear()
+                if !sent { mut_session.mark_failed(); break IoFlow.Error { message: "TLS write failed" } }
+                break IoFlow.Data { bytes: [] }
+            }
+            (Conn { chan: Chan.Tls { fd: fd, session: mut_session, rx: rx, tx: mut_tx, peer_closed: peer_closed } }, move flow)
+        },
+    }
+}
+
+/// Server TLS 1.3 handshake over a blocking socket; ALPN is fixed to `http/1.1`.
+pub fn tls_accept(
+    move fd: std.os.Fd,
+    move identity: tls.ServerIdentity,
+    move leftover: std.bytes.Bytes,
+) -> TlsEstablished needs { std.sys.Net, std.sys.Random } fails { ConnError } {
+    let server: tls.TlsServer = try {
+        tls.TlsServer.from_config(tls.ServerConfig {
+            identities: [identity],
+            fallback: Option.Some { value: 0u64 },
+            alpn: ["http/1.1"],
+        })?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail ConnError.Cert(std.text.show(e))
+        }
+    }
+    let seed: [u8; 32] = try { random32()? } catch {
+        e => {
+            server.close()
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let hs0: tls.ServerHandshake = server.handshake(seed)
+    server.close()
+    let mut_rx: std.bytes.Bytes = leftover
+    let mut_tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: TlsEstablished = loop (hs: tls.ServerHandshake = hs0) {
+        let prog: tls.ServerProgress = try {
+            hs.step(mut mut_rx, mut mut_tx)?
+        } catch {
+            e => {
+                let _ = send_all_quiet(fd, mut_tx.view_of())
+                std.sys.Net.close_quiet(move fd)
+                fail ConnError.Tls(std.text.show(e))
+            }
+        }
+        match prog {
+            tls.ServerProgress.NeedMore { hs: next } => {
+                let send_err: Option<ConnError> = try {
+                    send_all(fd, mut_tx.view_of())?
+                    Option.None
+                } catch {
+                    e => Option.Some { value: e }
+                }
+                match send_err {
+                    Option.Some { value: e } => {
+                        let _ = next.abort()
+                        std.sys.Net.close_quiet(move fd)
+                        fail e
+                    }
+                    Option.None => mut_tx.clear(),
+                }
+                let n_res: Result<u64, ConnError> = try {
+                    let n: u64 = std.sys.Net.recv_upto(fd, mut mut_rx, 16_384u64)?
+                    Result.Ok(n)
+                } catch {
+                    e => Result.Err(io_err(e))
+                }
+                match n_res {
+                    Result.Err(e) => {
+                        let _ = next.abort()
+                        std.sys.Net.close_quiet(move fd)
+                        fail e
+                    }
+                    Result.Ok(n) => {
+                        if n == 0u64 {
+                            let _ = next.abort()
+                            std.sys.Net.close_quiet(move fd)
+                            fail ConnError.Tls("client closed during handshake")
+                        }
+                        continue(next)
+                    }
+                }
+            }
+            tls.ServerProgress.Established { session, peer } => {
+                let send_err: Option<ConnError> = try {
+                    send_all(fd, mut_tx.view_of())?
+                    Option.None
+                } catch {
+                    e => Option.Some { value: e }
+                }
+                match send_err {
+                    Option.Some { value: e } => {
+                        session.abort()
+                        std.sys.Net.close_quiet(move fd)
+                        fail e
+                    }
+                    Option.None => mut_tx.clear(),
+                }
+                break TlsEstablished { fd: fd, session: session, alpn: peer.alpn, leftover: mut_rx }
+            }
+        }
+    }
+    done
+}
+
+/// Client TLS 1.3 handshake over a blocking socket; ALPN is fixed to `http/1.1`.
+pub fn tls_connect(
+    move fd: std.os.Fd,
+    host: str,
+    move roots: tls.TrustStore,
+    move leftover: std.bytes.Bytes,
+    now: std.time.Timestamp,
+) -> TlsEstablished needs { std.sys.Net, std.sys.Random } fails { ConnError } {
+    let name: tls.ServerName = try {
+        tls.ServerName.parse(host)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail ConnError.Cert(std.text.show(e))
+        }
+    }
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: name,
+        roots: roots,
+        alpn: ["http/1.1"],
+    }
+    let seed: [u8; 32] = try { random32()? } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let hs0: tls.TlsHandshake = tls.TlsHandshake.client(move cfg, seed, now)
+    let mut_rx: std.bytes.Bytes = leftover
+    let mut_tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: TlsEstablished = loop (hs: tls.TlsHandshake = hs0) {
+        let prog: tls.Progress = try {
+            hs.step(mut mut_rx, mut mut_tx)?
+        } catch {
+            e => {
+                let _ = send_all_quiet(fd, mut_tx.view_of())
+                std.sys.Net.close_quiet(move fd)
+                fail ConnError.Tls(std.text.show(e))
+            }
+        }
+        match prog {
+            tls.Progress.NeedMore { hs: next } => {
+                let send_err: Option<ConnError> = try {
+                    send_all(fd, mut_tx.view_of())?
+                    Option.None
+                } catch {
+                    e => Option.Some { value: e }
+                }
+                match send_err {
+                    Option.Some { value: e } => {
+                        let _ = next.abort()
+                        std.sys.Net.close_quiet(move fd)
+                        fail e
+                    }
+                    Option.None => mut_tx.clear(),
+                }
+                let n_res: Result<u64, ConnError> = try {
+                    let n: u64 = std.sys.Net.recv_upto(fd, mut mut_rx, 16_384u64)?
+                    Result.Ok(n)
+                } catch {
+                    e => Result.Err(io_err(e))
+                }
+                match n_res {
+                    Result.Err(e) => {
+                        let _ = next.abort()
+                        std.sys.Net.close_quiet(move fd)
+                        fail e
+                    }
+                    Result.Ok(n) => {
+                        if n == 0u64 {
+                            let _ = next.abort()
+                            std.sys.Net.close_quiet(move fd)
+                            fail ConnError.Tls("server closed during handshake")
+                        }
+                        continue(next)
+                    }
+                }
+            }
+            tls.Progress.Established { session, peer } => {
+                let send_err: Option<ConnError> = try {
+                    send_all(fd, mut_tx.view_of())?
+                    Option.None
+                } catch {
+                    e => Option.Some { value: e }
+                }
+                match send_err {
+                    Option.Some { value: e } => {
+                        session.abort()
+                        std.sys.Net.close_quiet(move fd)
+                        fail e
+                    }
+                    Option.None => mut_tx.clear(),
+                }
+                break TlsEstablished { fd: fd, session: session, alpn: peer.alpn, leftover: mut_rx }
+            }
+        }
+    }
+    done
+}
+
+/// Buffered reader/writer over [[Conn]].
+pub linear struct BufRead {
+    priv conn: Conn,
+    priv rx: std.bytes.Bytes,
+    priv at: u64,
+}
+
+impl std.Show for BufRead {
+    fn show(_x: Self, mut s: str) {
+        s.push("BufRead")
+    }
+}
+
+pub fn BufRead.plain(move fd: std.os.Fd) -> BufRead {
+    BufRead { conn: Conn.plain(move fd), rx: std.bytes.Bytes.new(), at: 0u64 }
+}
+
+pub fn BufRead.from_tls(move fd: std.os.Fd, move session: tls.Session, move leftover: std.bytes.Bytes) -> BufRead {
+    BufRead { conn: Conn.tls(move fd, move session, move leftover), rx: std.bytes.Bytes.new(), at: 0u64 }
+}
+
+pub fn BufRead.from_established(move est: TlsEstablished) -> BufRead {
+    let TlsEstablished { fd, session, leftover, alpn: _ } = est
+    BufRead.from_tls(move fd, move session, move leftover)
+}
+
+pub fn accept_raw(listener_raw: i32) -> Result<std.os.Fd, std.sys.IoError> needs { std.sys.Net } {
+    let borrowed: std.os.Fd = std.os.from_raw(listener_raw)
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(borrowed)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = std.os.into_raw(move borrowed)
+    res
+}
+
+pub fn BufRead.fd(r: BufRead) -> i32 {
+    r.conn.fd()
+}
+
+pub fn BufRead.close(move r: BufRead) needs { std.sys.Net } {
+    let BufRead { conn, .. } = move r
+    conn.close()
+}
+
+pub fn BufRead.close_graceful(move r: BufRead) needs { std.sys.Net } {
+    let BufRead { conn, .. } = move r
+    conn.close_graceful()
+}
+
+pub fn BufRead.write(move r: BufRead, data: [u8]) -> (BufRead, IoFlow) needs { std.sys.Net } {
+    let BufRead { conn, rx, at } = move r
+    let (next_conn, flow) = conn.write(data)
+    (BufRead { conn: next_conn, rx: rx, at: at }, move flow)
+}
+
+priv fn br_unread_len(rx: std.bytes.Bytes, at: u64) -> u64 {
+    if at >= rx.len() { 0u64 } else { rx.len() - at }
+}
+
+priv fn br_compact(move rx: std.bytes.Bytes, at: u64) -> (std.bytes.Bytes, u64) {
+    if at == 0u64 { return (move rx, 0u64) }
+    if at >= rx.len() { return (std.bytes.Bytes.new(), 0u64) }
+    rx.consume(at)
+    (move rx, 0u64)
+}
+
+pub fn BufRead.read_some(move r: BufRead, max: u64) -> (BufRead, IoFlow) needs { std.sys.Net } {
+    let BufRead { conn, rx, at } = move r
+    let avail: u64 = br_unread_len(rx, at)
+    if avail > 0u64 {
+        let take: u64 = if max > 0u64 && avail > max { max } else { avail }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(take)
+        out.push_bytes(rx.view_range(at, at + take))
+        let next_at: u64 = at + take
+        let (next_rx, next_at2) = br_compact(move rx, next_at)
+        return (BufRead { conn: conn, rx: move next_rx, at: next_at2 }, IoFlow.Data { bytes: std.bytes.Bytes.into_vec(move out) })
+    }
+    let (next_rx, next_at) = br_compact(move rx, at)
+    let (next_conn, flow) = conn.read(max)
+    (BufRead { conn: next_conn, rx: move next_rx, at: next_at }, move flow)
+}
+
+/// Appends bytes already read from the connection ahead of future reads.
+pub fn BufRead.prepend(move r: BufRead, data: [u8]) -> BufRead {
+    let BufRead { conn, rx, at } = move r
+    let (rx2, at2) = br_compact(move rx, at)
+    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len + rx2.len())
+    combined.push_bytes(data)
+    combined.push_bytes(rx2.view_of())
+    BufRead { conn: conn, rx: combined, at: 0u64 }
+}
+
+/// Moves the underlying plain socket and any unread bytes to the caller (CONNECT upgrade).
+pub fn BufRead.into_plain_parts(move r: BufRead) -> (std.os.Fd, std.bytes.Bytes) {
+    let BufRead { conn, rx, at } = move r
+    let avail: u64 = br_unread_len(rx, at)
+    let tail: std.bytes.Bytes = std.bytes.Bytes.with_capacity(avail)
+    if avail > 0u64 { tail.push_bytes(rx.view_range(at, at + avail)) }
+    let fd: std.os.Fd = conn.into_plain_fd()
+    (move fd, move tail)
+}
+
+priv fn find_crlfcrlf(src: [u8], from: u64) -> Option<u64> {
+    if src.len < from + 4u64 { return Option.None }
+    let end: u64 = src.len - 3u64
+    let i: u64 = from
+    while i < end {
+        if src[i] == 13u8 && src[i + 1u64] == 10u8 && src[i + 2u64] == 13u8 && src[i + 3u64] == 10u8 {
+            return Option.Some { value: i + 4u64 }
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+@derive(Eq, Show)
+pub enum HeadFlow {
+    Head { bytes: Vec<u8> },
+    Eof,
+    TooLarge,
+    Error { message: str },
+}
+
+/// Reads one HTTP head (through the terminating CRLFCRLF) while preserving excess bytes.
+pub fn BufRead.read_head(move r: BufRead, max_head: u64) -> (BufRead, HeadFlow) needs { std.sys.Net } {
+    let cur: BufRead = r
+    loop (b: BufRead = cur) {
+        let avail: u64 = br_unread_len(b.rx, b.at)
+        let src: [u8] = b.rx.view_range(b.at, b.rx.len())
+        if find_crlfcrlf(src, 0u64) is Option.Some { value: end } {
+            let head_bytes: Vec<u8> = std.slice.to_vec(src[0..end])
+            let BufRead { conn, rx, at } = move b
+            let (next_rx, next_at) = br_compact(move rx, at + end)
+            return (BufRead { conn: conn, rx: move next_rx, at: next_at }, HeadFlow.Head { bytes: head_bytes })
+        }
+        if avail > max_head { return (b, HeadFlow.TooLarge) }
+        let (next, flow) = b.read_some(16_384u64)
+        match flow {
+            IoFlow.Data { bytes } => {
+                let BufRead { conn, rx, at } = move next
+                let (compacted, compact_at) = br_compact(move rx, at)
+                let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compacted.len() + bytes.len())
+                combined.push_bytes(compacted.view_of())
+                combined.push_bytes(bytes)
+                continue(BufRead { conn: conn, rx: combined, at: 0u64 })
+            }
+            IoFlow.Eof => return (next, HeadFlow.Eof),
+            IoFlow.WouldBlock => return (next, HeadFlow.Error { message: "unexpected would-block" }),
+            IoFlow.Error { message } => return (next, HeadFlow.Error { message: message }),
+        }
+    }
+}

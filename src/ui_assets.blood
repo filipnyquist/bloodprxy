@@ -1,0 +1,781 @@
+/// Embedded web UI assets (generated from assets/; keep them in sync).
+namespace bloodprxy
+
+pub const INDEX_HTML: str = r###"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bloodprxy — traffic history</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="side">
+      <a class="brand" href="/">
+        <img src="/logo.svg" alt="bloodprxy logo">
+        <div><strong>bloodprxy</strong><span id="brand-sub">MITM request catcher</span></div>
+      </a>
+      <nav class="nav" id="nav">
+        <button data-tab="history" class="active">Traffic History</button>
+        <button data-tab="intercept">Intercept <span class="pill" id="intercept-count">0</span></button>
+        <button data-tab="repeater">Repeater</button>
+        <button data-tab="rules">Rules</button>
+        <button data-tab="scope">Scope</button>
+        <button data-tab="mcp">MCP</button>
+        <button data-tab="settings">Settings</button>
+      </nav>
+      <div class="side-foot">
+        <div class="live"><span class="dot"></span> live capture</div>
+        <a href="/ca.pem" download="bloodprxy-ca.pem">Download CA certificate</a>
+        <span class="faint">Blood TLS pre-alpha</span>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="top">
+        <div>
+          <h1 id="view-title">Traffic History</h1>
+          <p class="sub" id="view-sub">Captured HTTP(S), WebSocket, SSE, and MCP requests</p>
+        </div>
+        <div class="top-actions" id="top-actions"></div>
+      </header>
+      <section id="view"></section>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>
+"###
+
+pub const APP_CSS: str = r###":root{
+  --bg:#0a0708;--panel:#120d0f;--panel-2:#171114;--line:#2a1d21;--line-soft:#1d1417;
+  --text:#f4eaed;--muted:#a48f95;--faint:#6f5b61;--accent:#ff3b5c;--accent-2:#ff8a5c;
+  --ok:#4ade9a;--warn:#ffb454;--bad:#ff5d73;--info:#7cc4ff;--mono:"JetBrains Mono","SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  --sans:"Inter",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+  --r:12px;--shadow:0 18px 50px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:radial-gradient(900px 520px at 82% -8%,#2a1017 0,transparent 65%),var(--bg);color:var(--text);font:14px/1.5 var(--sans);min-height:100%}
+a{color:var(--accent-2);text-decoration:none}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer}
+.shell{display:grid;grid-template-columns:228px minmax(0,1fr);min-height:100vh}
+.side{border-right:1px solid var(--line);background:linear-gradient(180deg,#130c0f,#0e090b);padding:20px 14px;display:flex;flex-direction:column;gap:18px;position:sticky;top:0;height:100vh}
+.brand{display:flex;gap:11px;align-items:center;padding:6px 8px;color:var(--text)}
+.brand img{width:42px;height:42px;border-radius:11px;box-shadow:0 0 22px rgba(255,59,92,.28)}
+.brand strong{display:block;font-size:16px;letter-spacing:.2px}
+.brand span{display:block;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.12em}
+.nav{display:flex;flex-direction:column;gap:4px}
+.nav button{display:flex;align-items:center;justify-content:space-between;width:100%;background:transparent;border:1px solid transparent;border-radius:10px;padding:9px 11px;color:var(--muted);text-align:left;transition:.15s}
+.nav button:hover{background:#1b1114;color:var(--text)}
+.nav button.active{background:linear-gradient(90deg,rgba(255,59,92,.16),rgba(255,138,92,.05));border-color:rgba(255,59,92,.32);color:#fff}
+.pill{font:600 11px/1 var(--mono);background:#2a171c;color:var(--accent-2);padding:4px 7px;border-radius:999px}
+.side-foot{margin-top:auto;display:flex;flex-direction:column;gap:10px;padding:10px 8px 2px;border-top:1px solid var(--line-soft);font-size:12px;color:var(--muted)}
+.live{display:flex;align-items:center;gap:7px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 10px var(--ok)}
+.main{min-width:0;padding:24px 28px 40px}
+.top{display:flex;justify-content:space-between;align-items:flex-start;gap:18px;margin-bottom:18px}
+h1{margin:0;font-size:22px;letter-spacing:-.01em}
+h2{margin:0 0 12px;font-size:15px;letter-spacing:.01em}
+h3{margin:0 0 8px;font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:.1em}
+.sub{margin:4px 0 0;color:var(--muted);font-size:13px}
+.top-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:flex-end}
+.chip{font:600 11px/1 var(--mono);padding:6px 9px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--muted)}
+.chip.ok{border-color:rgba(74,222,154,.4);color:var(--ok)}
+.chip.bad{border-color:rgba(255,93,115,.45);color:var(--bad)}
+.chip.accent{border-color:rgba(255,59,92,.4);color:var(--accent-2)}
+.card{background:linear-gradient(180deg,var(--panel-2),var(--panel));border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow)}
+.pad{padding:16px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.grow{flex:1;min-width:0}
+.btn{background:#1e1418;border:1px solid var(--line);border-radius:9px;padding:7px 12px;color:var(--text);font-weight:600;font-size:12.5px}
+.btn:hover{border-color:#4a2a33;background:#25181d}
+.btn.primary{background:linear-gradient(135deg,var(--accent),#e12d50);border-color:#ff5d78;color:#fff;box-shadow:0 8px 22px rgba(255,59,92,.22)}
+.btn.ghost{background:transparent}
+.btn.danger{color:var(--bad);border-color:rgba(255,93,115,.35)}
+.btn.sm{padding:5px 8px;font-size:11.5px}
+input,select,textarea{background:#0e0a0c;border:1px solid var(--line);border-radius:9px;padding:8px 10px;outline:none;min-width:0}
+input:focus,select:focus,textarea:focus{border-color:rgba(255,59,92,.55);box-shadow:0 0 0 3px rgba(255,59,92,.12)}
+textarea{width:100%;resize:vertical;font:12px/1.5 var(--mono)}
+.filters{display:grid;grid-template-columns:minmax(180px,1.4fr) 130px 160px 80px auto;gap:8px;margin-bottom:12px}
+.history{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,.95fr);gap:14px;align-items:start}
+.table-wrap{overflow:auto;max-height:calc(100vh - 210px);border-radius:var(--r)}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th{position:sticky;top:0;background:#140d10;color:var(--muted);text-align:left;font:600 10.5px/1 var(--sans);text-transform:uppercase;letter-spacing:.1em;padding:10px 10px;border-bottom:1px solid var(--line);z-index:1}
+td{padding:9px 10px;border-bottom:1px solid var(--line-soft);vertical-align:middle;white-space:nowrap}
+tr.flow{cursor:pointer}
+tr.flow:hover td{background:#1b1115}
+tr.flow.sel td{background:rgba(255,59,92,.09)}
+.mono{font-family:var(--mono)}
+.muted{color:var(--muted)}
+.faint{color:var(--faint)}
+.path{max-width:320px;overflow:hidden;text-overflow:ellipsis}
+.m{display:inline-block;min-width:48px;text-align:center;font:700 10.5px/1 var(--mono);padding:5px 6px;border-radius:6px;background:#24171c;color:var(--accent-2)}
+.m.POST{color:var(--ok)}.m.PUT,.m.PATCH{color:var(--warn)}.m.DELETE{color:var(--bad)}.m.CONNECT{color:var(--info)}
+.s{font:700 11px/1 var(--mono);padding:4px 7px;border-radius:6px;background:#1e1418;color:var(--muted)}
+.s.good{color:var(--ok);background:rgba(74,222,154,.1)}.s.redir{color:var(--info);background:rgba(124,196,255,.1)}.s.client{color:var(--warn);background:rgba(255,180,84,.1)}.s.server{color:var(--bad);background:rgba(255,93,115,.1)}
+.badge{font:600 10px/1 var(--mono);padding:4px 6px;border-radius:5px;border:1px solid var(--line);color:var(--muted)}
+.badge.mcp{border-color:rgba(255,138,92,.45);color:var(--accent-2)}
+.badge.ws{border-color:rgba(124,196,255,.4);color:var(--info)}
+.detail{position:sticky;top:14px;max-height:calc(100vh - 150px);overflow:auto}
+.detail-head{display:flex;justify-content:space-between;gap:10px;align-items:flex-start;margin-bottom:12px}
+.meta{display:grid;grid-template-columns:110px minmax(0,1fr);gap:6px 12px;font-size:12px;margin-bottom:14px}
+.meta dt{color:var(--faint)}.meta dd{margin:0;word-break:break-all}
+.tabs{display:flex;gap:6px;border-bottom:1px solid var(--line);margin-bottom:12px}
+.tabs button{background:transparent;border:0;border-bottom:2px solid transparent;padding:8px 10px;color:var(--muted);font-weight:600;font-size:12.5px}
+.tabs button.active{color:#fff;border-bottom-color:var(--accent)}
+pre{margin:0;padding:12px;background:#0c0809;border:1px solid var(--line-soft);border-radius:9px;overflow:auto;font:11.5px/1.55 var(--mono);white-space:pre-wrap;word-break:break-word;max-height:360px}
+.empty{padding:36px 20px;text-align:center;color:var(--muted)}
+.empty strong{display:block;color:var(--text);margin-bottom:4px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.form-grid label,.stack label{display:flex;flex-direction:column;gap:5px;font-size:11.5px;color:var(--muted);font-weight:600}
+.stack{display:flex;flex-direction:column;gap:10px}
+.check{display:flex;align-items:center;gap:8px;color:var(--text);font-weight:500}
+.check input{width:auto}
+.item{border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:10px;background:#100b0d}
+.item-top{display:flex;justify-content:space-between;gap:10px;align-items:center;margin-bottom:8px}
+.toast{position:fixed;right:22px;bottom:22px;background:#1c1216;border:1px solid rgba(255,59,92,.4);padding:10px 14px;border-radius:10px;box-shadow:var(--shadow);opacity:0;transform:translateY(8px);transition:.2s;pointer-events:none;max-width:420px}
+.toast.show{opacity:1;transform:none}
+.logo-hero{display:flex;gap:16px;align-items:center;margin-bottom:16px}
+.logo-hero img{width:64px;height:64px;border-radius:16px}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid var(--line-soft);font-size:12.5px}
+.kv:last-child{border-bottom:0}
+@media(max-width:1100px){.history{grid-template-columns:1fr}.detail{position:static;max-height:none}.filters{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}}
+@media(max-width:760px){.shell{grid-template-columns:1fr}.side{position:static;height:auto;flex-direction:row;align-items:center;flex-wrap:wrap}.nav{flex-direction:row;flex-wrap:wrap}.side-foot{margin:0;border:0;flex-direction:row}.main{padding:16px}.form-grid{grid-template-columns:1fr}}
+"###
+
+pub const APP_JS: str = r###"const S = {
+  tab: 'history',
+  token: 0,
+  status: null,
+  flows: null,
+  selectedId: 0,
+  flow: null,
+  detailTab: 'req',
+  filters: { query: '', method: '', host: '', limit: 50 },
+  intercept: null,
+  rules: null,
+  scope: null,
+  mcpFlows: null,
+  mcpTools: null,
+  repeater: { id: 0, method: 'GET', path: '/', headers: '', body: '', result: null },
+  loaded: {},
+};
+
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  attrs = attrs || {};
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === 'class') n.className = v;
+    else if (k === 'text') n.textContent = String(v);
+    else if (k === 'on') { for (const [ev, fn] of Object.entries(v)) n.addEventListener(ev, fn); }
+    else if (k === 'style' && typeof v === 'object') Object.assign(n.style, v);
+    else n.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const kid of kids.flat(Infinity)) {
+    if (kid === null || kid === undefined || kid === false) continue;
+    n.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return n;
+}
+
+let SYNC = false;
+
+function api_sync(path, opts) {
+  const x = new XMLHttpRequest();
+  const method = (opts && opts.method) || 'GET';
+  x.open(method, path, false);
+  if (opts && opts.headers) for (const [k, v] of Object.entries(opts.headers)) x.setRequestHeader(k, v);
+  x.send(opts && opts.body !== undefined ? opts.body : null);
+  const text = x.responseText || '';
+  let data = text;
+  try { data = text ? JSON.parse(text) : null; } catch (_) {}
+  if (x.status < 200 || x.status >= 300) throw new Error((data && (data.error || data.message)) || text || ('HTTP ' + x.status));
+  return data;
+}
+
+async function api(path, opts) {
+  if (SYNC) return api_sync(path, opts);
+  const r = await fetch(path, opts || {});
+  const text = await r.text();
+  let data = text;
+  try { data = text ? JSON.parse(text) : null; } catch (_) {}
+  if (!r.ok) throw new Error((data && (data.error || data.message)) || text || ('HTTP ' + r.status));
+  return data;
+}
+
+async function send(path, method, body) {
+  return api(path, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+}
+
+let toastTimer = null;
+function toast(msg, bad) {
+  const t = document.getElementById('toast');
+  if (!t) return;
+  t.textContent = msg;
+  t.style.borderColor = bad ? 'rgba(255,93,115,.55)' : 'rgba(74,222,154,.45)';
+  t.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+}
+
+function fmtBytes(n) {
+  n = Number(n || 0);
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / 1024 / 1024).toFixed(2) + ' MB';
+}
+
+function fmtTime(ms) {
+  if (!ms) return '—';
+  const d = new Date(Number(ms));
+  return d.toLocaleTimeString([], { hour12: false }) + '.' + String(d.getMilliseconds()).padStart(3, '0');
+}
+
+function shortTime(ms) {
+  if (!ms) return '—';
+  const d = new Date(Number(ms));
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ' + d.toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+}
+
+function statusClass(s) {
+  s = Number(s || 0);
+  if (s >= 500) return 'server';
+  if (s >= 400) return 'client';
+  if (s >= 300) return 'redir';
+  if (s >= 200) return 'good';
+  return '';
+}
+
+function prettyBody(text) {
+  if (!text) return '';
+  const t = String(text);
+  const trimmed = t.trim();
+  if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+    try { return JSON.stringify(JSON.parse(trimmed), null, 2); } catch (_) {}
+  }
+  return t;
+}
+
+function badge(text, cls) {
+  return el('span', { class: 'badge ' + (cls || ''), text });
+}
+
+function flowRow(f) {
+  const selected = f.id === S.selectedId;
+  return el('tr', { class: 'flow' + (selected ? ' sel' : ''), on: { click: () => selectFlow(f.id) } },
+    el('td', { class: 'mono faint' }, '#' + f.id),
+    el('td', {}, el('span', { class: 'm ' + f.method, text: f.method })),
+    el('td', { class: 'mono' }, String(f.status || '—')),
+    el('td', { class: 'path mono', title: f.path }, (f.tls ? 'https://' : 'http://') + f.host + f.path),
+    el('td', {}, f.kind && f.kind !== 'http' ? badge(f.kind, f.kind === 'ws' ? 'ws' : '') : null,
+      f.mcp ? badge('MCP' + (f.mcp_tool ? ' · ' + f.mcp_tool : ''), 'mcp') : null),
+    el('td', { class: 'mono muted' }, fmtBytes(f.resp_body_len)),
+    el('td', { class: 'mono muted' }, (f.duration_ms || 0) + ' ms'),
+    el('td', { class: 'mono faint' }, shortTime(f.started_ms)),
+  );
+}
+
+function kv(label, value) {
+  return el('div', { class: 'kv' }, el('span', { class: 'faint' }, label), el('span', { class: 'mono', style: { wordBreak: 'break-all' } }, value === null || value === undefined || value === '' ? '—' : String(value)));
+}
+
+function renderDetail(container) {
+  container.replaceChildren();
+  const f = S.flow;
+  if (!f) {
+    container.append(el('div', { class: 'card empty' }, el('strong', {}, 'Select a flow'), 'Click a captured request to inspect headers, bodies, and replay it.'));
+    return;
+  }
+  const sendRepeater = () => {
+    S.repeater = { id: f.id, method: f.method, path: f.path, headers: f.req_headers || '', body: f.req_body || '', result: null };
+    setTab('repeater');
+  };
+  const replay = async () => {
+    try {
+      const out = await send('/api/flows/' + f.id + '/replay', 'POST', {});
+      toast('Replayed as flow #' + out.id);
+      await refreshAll();
+      selectFlow(out.id);
+    } catch (e) { toast('Replay failed: ' + e.message, true); }
+  };
+  const meta = el('dl', { class: 'meta' },
+    el('dt', {}, 'Method'), el('dd', { class: 'mono' }, f.method),
+    el('dt', {}, 'URL'), el('dd', { class: 'mono' }, (f.tls ? 'https://' : 'http://') + f.host + (f.port && ((f.tls && f.port !== 443) || (!f.tls && f.port !== 80)) ? ':' + f.port : '') + f.path),
+    el('dt', {}, 'Status'), el('dd', { class: 'mono' }, f.status ? String(f.status) : '—'),
+    el('dt', {}, 'Duration'), el('dd', { class: 'mono' }, (f.duration_ms || 0) + ' ms'),
+    el('dt', {}, 'Protocol'), el('dd', { class: 'mono' }, (f.protocol || 'http/1.1') + (f.tls ? ' · TLS' : '') + (f.alpn ? ' · ALPN ' + f.alpn : '')),
+    el('dt', {}, 'Kind'), el('dd', {}, f.kind || 'http', f.mcp ? ' · ' + badge('MCP ' + (f.mcp_method || '') + (f.mcp_tool ? ' / ' + f.mcp_tool : ''), 'mcp') : null),
+    el('dt', {}, 'Sizes'), el('dd', { class: 'mono' }, fmtBytes(f.req_body_len) + ' req · ' + fmtBytes(f.resp_body_len) + ' resp'),
+    f.matched_rule ? el('dt', {}, 'Rule') : null, f.matched_rule ? el('dd', {}, f.matched_rule) : null,
+    f.error ? el('dt', {}, 'Error') : null, f.error ? el('dd', { style: { color: 'var(--bad)' } }, f.error) : null,
+    el('dt', {}, 'Source'), el('dd', { class: 'mono' }, (f.source || 'proxy') + (f.parent_id ? ' → #' + f.parent_id : '')),
+  );
+  const tabBtn = (id, label) => el('button', { class: S.detailTab === id ? 'active' : '', on: { click: () => { S.detailTab = id; renderDetail(container); } } }, label);
+  let content;
+  if (S.detailTab === 'req') {
+    content = el('div', { class: 'stack' },
+      el('div', {}, el('h3', {}, 'Request headers'), el('pre', { text: (f.request_line || '') + '\n' + (f.req_headers || '') })),
+      f.req_body ? el('div', {}, el('h3', {}, 'Request body' + (f.req_truncated ? ' (truncated capture)' : '')), el('pre', { text: prettyBody(f.req_body) })) : null,
+    );
+  } else {
+    content = el('div', { class: 'stack' },
+      el('div', {}, el('h3', {}, 'Response headers'), el('pre', { text: (f.status ? 'Status: ' + f.status + '\n' : '') + (f.resp_headers || '') })),
+      f.resp_body ? el('div', {}, el('h3', {}, 'Response body' + (f.resp_truncated ? ' (truncated capture)' : '')), el('pre', { text: prettyBody(f.resp_body) })) : null,
+    );
+  }
+  container.append(el('div', { class: 'card pad detail' },
+    el('div', { class: 'detail-head' },
+      el('div', {},
+        el('div', { class: 'row' }, el('span', { class: 'm ' + f.method, text: f.method }), el('span', { class: 's ' + statusClass(f.status), text: f.status || '—' }), el('strong', { class: 'mono' }, f.host + f.path)),
+        el('div', { class: 'sub mono faint' }, 'flow #' + f.id + ' · ' + shortTime(f.started_ms))),
+      el('div', { class: 'row' }, el('button', { class: 'btn sm', on: { click: sendRepeater } }, 'Repeater'), el('button', { class: 'btn primary sm', on: { click: replay } }, 'Replay'))),
+    meta,
+    el('div', { class: 'tabs' }, tabBtn('req', 'Request'), tabBtn('resp', 'Response')),
+    content,
+  ));
+}
+
+async function selectFlow(id) {
+  S.selectedId = id;
+  try {
+    S.flow = await api('/api/flows/' + id);
+  } catch (e) { toast('Could not load flow: ' + e.message, true); return; }
+  if (S.tab !== 'history') setTab('history');
+  render();
+}
+
+async function renderHistory(view, top) {
+  top.replaceChildren(
+    el('span', { class: 'chip accent' }, 'PROXY ' + (S.status ? S.status.proxy_addr : '—')),
+    el('button', { class: 'btn sm', on: { click: () => refreshAll() } }, 'Refresh'),
+  );
+  view.replaceChildren();
+  const filters = el('div', { class: 'filters' },
+    el('input', { placeholder: 'Search path, host, MCP tool…', value: S.filters.query, on: { input: (e) => { S.filters.query = e.target.value; debouncedReload(); } } }),
+    el('select', { on: { change: (e) => { S.filters.method = e.target.value; loadFlows().then(renderHistoryView); } } },
+      ...['', 'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'CONNECT', 'OPTIONS', 'HEAD'].map(m => el('option', { value: m, selected: S.filters.method === m ? '' : null }, m || 'Any method'))),
+    el('input', { placeholder: 'Filter host…', value: S.filters.host, on: { input: (e) => { S.filters.host = e.target.value; debouncedReload(); } } }),
+    el('input', { type: 'number', min: 1, max: 200, value: S.filters.limit, title: 'Limit', on: { change: (e) => { S.filters.limit = Math.max(1, Math.min(200, Number(e.target.value) || 50)); debouncedReload(); } } }),
+    el('button', { class: 'btn sm', on: { click: () => { S.filters = { query: '', method: '', host: '', limit: 50 }; render(); } } }, 'Clear'),
+  );
+  const layout = el('div', { class: 'history' },
+    el('div', { class: 'card table-wrap' }, el('div', { id: 'flow-table' })),
+    el('div', { id: 'flow-detail' }),
+  );
+  view.append(filters, layout);
+  renderDetail(document.getElementById('flow-detail'));
+  renderHistoryView();
+}
+
+let debounceTimer = null;
+function debouncedReload() {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => { loadFlows().then(renderHistoryView); }, 180);
+}
+
+async function loadFlows() {
+  const q = new URLSearchParams();
+  if (S.filters.query) q.set('q', S.filters.query);
+  if (S.filters.method) q.set('method', S.filters.method);
+  if (S.filters.host) q.set('host', S.filters.host);
+  q.set('limit', String(S.filters.limit));
+  try { S.flows = await api('/api/flows?' + q.toString()); }
+  catch (e) { S.flows = { flows: [], total: 0, error: e.message }; }
+}
+
+function renderHistoryView() {
+  const host = document.getElementById('flow-table');
+  if (!host) return;
+  host.replaceChildren();
+  const data = S.flows || { flows: [], total: 0 };
+  if (!data.flows || data.flows.length === 0) {
+    host.append(el('div', { class: 'empty' }, el('strong', {}, 'No captured flows yet'), 'Point a client at the proxy, then send a request. Curl example: export https_proxy=http://' + (S.status ? S.status.proxy_addr : '127.0.0.1:8080')));
+    return;
+  }
+  const table = el('table', {},
+    el('thead', {}, el('tr', {}, ...['#', 'Method', 'Status', 'Target', 'Tags', 'Resp', 'Time', 'When'].map(h => el('th', {}, h)))),
+    el('tbody', {}, ...data.flows.map(flowRow)),
+  );
+  host.append(table);
+}
+
+let viewToken = 0;
+
+async function renderIntercept(view, top) {
+  top.replaceChildren(el('span', { class: 'chip accent' }, 'INTERCEPT QUEUE'));
+  const data = await api('/api/intercept').catch(e => ({ enabled: false, items: [], error: e.message }));
+  S.intercept = data;
+  const toggle = async (field, val) => {
+    const body = { enabled: S.intercept.enabled, pause_requests: S.intercept.pause_requests, pause_responses: S.intercept.pause_responses };
+    body[field] = val;
+    body.enabled = body.pause_requests || body.pause_responses;
+    try { await send('/api/intercept/toggle', 'POST', body); S.intercept = await api('/api/intercept'); render(); } catch (e) { toast(e.message, true); }
+  };
+  const controls = el('div', { class: 'card pad', style: { marginBottom: '14px' } },
+    el('div', { class: 'row' },
+      el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: data.pause_requests ? '' : null, on: { change: (e) => toggle('pause_requests', e.target.checked) } }), 'Pause requests'),
+      el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: data.pause_responses ? '' : null, on: { change: (e) => toggle('pause_responses', e.target.checked) } }), 'Pause responses'),
+      el('span', { class: 'pill' }, (data.items || []).length + ' pending'),
+    ),
+    el('p', { class: 'sub' }, 'Paused requests or responses wait for Forward, Drop, or Edit below. They resume automatically when the toggle is off.'),
+  );
+  view.replaceChildren(controls);
+  const items = data.items || [];
+  if (items.length === 0) {
+    view.append(el('div', { class: 'card empty' }, el('strong', {}, 'Queue is clear'), 'Enable request or response interception to hold traffic here.'));
+    return;
+  }
+  for (const it of items) {
+    const hdr = el('textarea', { rows: 6 }, it.headers || '');
+    const body = el('textarea', { rows: 6 }, it.body || '');
+    const resolve = async (action) => {
+      try {
+        await send('/api/intercept/' + it.id + '/resolve', 'POST', { action, headers: hdr.value, body: body.value });
+        toast(action === 'drop' ? 'Dropped' : 'Forwarded');
+        render();
+      } catch (e) { toast(e.message, true); }
+    };
+    view.append(el('div', { class: 'item' },
+      el('div', { class: 'item-top' },
+        el('div', { class: 'row' }, el('span', { class: 'm ' + it.method, text: it.method }), el('strong', { class: 'mono' }, it.host + it.path), it.status ? el('span', { class: 's ' + statusClass(it.status), text: it.status }) : null, badge(it.phase, 'mcp')),
+        el('div', { class: 'row' },
+          el('button', { class: 'btn primary sm', on: { click: () => resolve('forward') } }, 'Forward'),
+          el('button', { class: 'btn sm', on: { click: () => resolve('edit') } }, 'Edit & Forward'),
+          el('button', { class: 'btn danger sm', on: { click: () => resolve('drop') } }, 'Drop'))),
+      el('div', { class: 'grid2' },
+        el('div', { class: 'stack' }, el('label', {}, 'Headers', hdr)),
+        el('div', { class: 'stack' }, el('label', {}, 'Body', body))),
+    ));
+  }
+}
+
+async function renderRepeater(view, top) {
+  top.replaceChildren(el('span', { class: 'chip accent' }, 'REPEATER'));
+  const r = S.repeater;
+  const loadFlow = async () => {
+    if (!r.id) return toast('Enter a flow id', true);
+    try {
+      const f = await api('/api/flows/' + r.id);
+      S.repeater = { id: f.id, method: f.method, path: f.path, headers: f.req_headers || '', body: f.req_body || '', result: null };
+      render();
+    } catch (e) { toast(e.message, true); }
+  };
+  const doSend = async () => {
+    try {
+      const out = await send('/api/replay', 'POST', { id: r.id, method: r.method, path: r.path, body: r.body });
+      S.repeater.result = out;
+      toast('Replay complete · status ' + out.status);
+      await refreshAll();
+      render();
+    } catch (e) { toast('Replay failed: ' + e.message, true); }
+  };
+  const form = el('div', { class: 'card pad stack' },
+    el('div', { class: 'row' },
+      el('div', { class: 'grow stack' }, el('label', { class: 'check' }, 'Source flow id'), el('input', { type: 'number', value: r.id || '', on: { input: (e) => { r.id = Number(e.target.value) || 0; } } })),
+      el('button', { class: 'btn', on: { click: loadFlow } }, 'Load flow'),
+      el('div', { class: 'stack' }, el('label', { class: 'check' }, 'Method'), el('input', { value: r.method, style: { width: '110px' }, on: { input: (e) => { r.method = e.target.value; } } })),
+      el('div', { class: 'grow stack' }, el('label', { class: 'check' }, 'Path'), el('input', { value: r.path, on: { input: (e) => { r.path = e.target.value; } } })),
+      el('button', { class: 'btn primary', on: { click: doSend } }, 'Send')),
+    el('div', { class: 'grid2' },
+      el('div', { class: 'stack' }, el('label', { class: 'check' }, 'Headers'), el('textarea', { rows: 12, on: { input: (e) => { r.headers = e.target.value; } } }, r.headers)),
+      el('div', { class: 'stack' }, el('label', { class: 'check' }, 'Body'), el('textarea', { rows: 12, on: { input: (e) => { r.body = e.target.value; } } }, r.body))),
+  );
+  view.replaceChildren(form);
+  if (r.result) {
+    const f = r.result;
+    view.append(el('div', { class: 'card pad', style: { marginTop: '14px' } },
+      el('div', { class: 'detail-head' },
+        el('div', {}, el('div', { class: 'row' }, el('span', { class: 'm ' + f.method, text: f.method }), el('span', { class: 's ' + statusClass(f.status), text: f.status }), el('strong', { class: 'mono' }, f.host + f.path)),
+          el('div', { class: 'sub mono faint' }, 'replay flow #' + f.id + ' · ' + (f.duration_ms || 0) + ' ms')),
+        el('button', { class: 'btn sm', on: { click: () => selectFlow(f.id) } }, 'Open in History')),
+      el('div', { class: 'grid2' },
+        el('div', {}, el('h3', {}, 'Response headers'), el('pre', { text: f.resp_headers || '' })),
+        el('div', {}, el('h3', {}, 'Response body'), el('pre', { text: prettyBody(f.resp_body) || '(empty)' }))),
+      f.error ? el('p', { class: 'sub', style: { color: 'var(--bad)' } }, f.error) : null,
+    ));
+  }
+}
+
+async function renderRules(view, top) {
+  top.replaceChildren(el('span', { class: 'chip accent' }, 'REWRITE RULES'));
+  S.rules = await api('/api/rules').catch(() => ({ rules: [] }));
+  const make = async () => {
+    const g = (id) => (document.getElementById(id)?.value || '');
+    const body = {
+      name: g('r-name'), phase: g('r-phase'), action: g('r-action'), match_host: g('r-host'), match_method: g('r-method'), match_path: g('r-path'),
+      header_name: g('r-hname'), header_value: g('r-hval'), find: g('r-find'), replace: g('r-replace'), status: Number(g('r-status')) || 0, enabled: true,
+    };
+    try { await send('/api/rules', 'POST', body); toast('Rule created'); render(); } catch (e) { toast(e.message, true); }
+  };
+  const form = el('div', { class: 'card pad', style: { marginBottom: '14px' } },
+    el('h2', {}, 'New rule'),
+    el('div', { class: 'form-grid' },
+      el('label', {}, 'Name', el('input', { id: 'r-name', placeholder: 'block analytics' })),
+      el('label', {}, 'Phase', el('select', { id: 'r-phase' }, el('option', { value: 'request' }, 'request'), el('option', { value: 'response' }, 'response'))),
+      el('label', {}, 'Action', el('select', { id: 'r-action' }, ...['block', 'set_header', 'replace_body', 'find_replace_body'].map(a => el('option', { value: a }, a)))),
+      el('label', {}, 'Status (for block)', el('input', { id: 'r-status', type: 'number', placeholder: '403' })),
+      el('label', {}, 'Match host contains', el('input', { id: 'r-host', placeholder: 'example.test' })),
+      el('label', {}, 'Match method', el('input', { id: 'r-method', placeholder: 'GET' })),
+      el('label', {}, 'Match path contains', el('input', { id: 'r-path', placeholder: '/api/' })),
+      el('label', {}, 'Header name', el('input', { id: 'r-hname', placeholder: 'X-Proxy' })),
+      el('label', {}, 'Header value', el('input', { id: 'r-hval', placeholder: 'bloodprxy' })),
+      el('label', {}, 'Find', el('input', { id: 'r-find', placeholder: 'old' })),
+      el('label', {}, 'Replace', el('input', { id: 'r-replace', placeholder: 'new' })),
+      el('label', {}, ' ', el('button', { class: 'btn primary', on: { click: make } }, 'Create rule'))),
+  );
+  view.replaceChildren(form);
+  const rules = (S.rules && S.rules.rules) || [];
+  const list = el('div', { class: 'card pad' }, el('h2', {}, 'Rules (' + rules.length + ')'));
+  if (rules.length === 0) list.append(el('div', { class: 'empty' }, el('strong', {}, 'No rules yet'), 'Create a rule to block, rewrite headers, or replace bodies.'));
+  for (const r of rules) {
+    list.append(el('div', { class: 'item' },
+      el('div', { class: 'item-top' },
+        el('div', { class: 'row' }, badge(r.phase), el('strong', {}, r.name || ('rule #' + r.id)), el('span', { class: 'mono muted' }, r.action), el('span', { class: 'mono faint' }, [r.match_host, r.match_method, r.match_path].filter(Boolean).join(' · ') || 'all traffic')),
+        el('button', { class: 'btn danger sm', on: { click: async () => { try { await send('/api/rules/' + r.id, 'DELETE'); toast('Rule deleted'); render(); } catch (e) { toast(e.message, true); } } } }, 'Delete')),
+      el('div', { class: 'mono faint' }, r.action === 'set_header' ? r.header_name + ': ' + r.header_value : r.action === 'block' ? 'status ' + (r.status || 403) : (r.find ? r.find + ' → ' + r.replace : JSON.stringify(r.replace).slice(0, 120))),
+    ));
+  }
+  view.append(list);
+}
+
+async function renderScope(view, top) {
+  top.replaceChildren(el('span', { class: 'chip accent' }, 'SCOPE & PASSTHROUGH'));
+  S.scope = await api('/api/scope').catch(() => ({ scope: [], tls_passthrough: [] }));
+  const sc = el('textarea', { rows: 7, placeholder: 'example.test\napi.internal' }, (S.scope.scope || []).join('\n'));
+  const tp = el('textarea', { rows: 7, placeholder: 'pinned.example.test' }, (S.scope.tls_passthrough || []).join('\n'));
+  const save = async () => {
+    const lines = (v) => v.split('\n').map(x => x.trim()).filter(Boolean);
+    try { await send('/api/scope', 'POST', { scope: lines(sc.value), tls_passthrough: lines(tp.value) }); toast('Scope saved'); render(); } catch (e) { toast(e.message, true); }
+  };
+  view.replaceChildren(el('div', { class: 'card pad stack' },
+    el('div', { class: 'grid2' },
+      el('div', { class: 'stack' }, el('label', {}, 'Capture scope host patterns (one per line; empty = capture all)'), sc),
+      el('div', { class: 'stack' }, el('label', {}, 'TLS passthrough hosts (skip MITM; one per line)'), tp)),
+    el('div', { class: 'row' }, el('button', { class: 'btn primary', on: { click: save } }, 'Save scope')),
+    el('p', { class: 'sub' }, 'TLS passthrough forwards CONNECT bytes without decrypting, which avoids certificate-pinning failures at the cost of no request capture.'),
+  ));
+}
+
+async function renderMcp(view, top) {
+  top.replaceChildren(el('span', { class: 'chip ok' }, 'MCP'));
+  if (!S.mcpTools) {
+    try {
+      const res = await send('/mcp', 'POST', { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+      S.mcpTools = (res.result && res.result.tools) || [];
+    } catch (_) { S.mcpTools = []; }
+  }
+  S.mcpFlows = await api('/api/mcp/flows').catch(() => ({ mcp_flows: [], total: 0 }));
+  const endpoint = 'http://' + (S.status ? S.status.admin_addr : '127.0.0.1:8081') + '/mcp';
+  const tools = el('div', { class: 'card pad', style: { marginBottom: '14px' } },
+    el('h2', {}, 'MCP server'),
+    el('p', { class: 'sub' }, 'Stateless MCP 2026-07-28 plus initialization-compatible tools. Streamable HTTP endpoint:'),
+    el('pre', { text: endpoint + '\n\n# stdio transport\nbloodprxy mcp-stdio' }),
+    el('div', { class: 'row', style: { marginTop: '10px', flexWrap: 'wrap' } }, ...(S.mcpTools || []).map(t => badge(t.name, 'mcp'))),
+  );
+  const flows = el('div', { class: 'card pad' },
+    el('h2', {}, 'Captured MCP calls (' + ((S.mcpFlows && S.mcpFlows.total) || 0) + ')'),
+  );
+  const list = (S.mcpFlows && S.mcpFlows.mcp_flows) || [];
+  if (list.length === 0) flows.append(el('div', { class: 'empty' }, el('strong', {}, 'No MCP traffic captured yet'), 'Send MCP Streamable HTTP or stdio-over-network traffic through the proxy to see tool calls here.'));
+  else {
+    const wrap = el('div', { class: 'table-wrap' }, el('table', {},
+      el('thead', {}, el('tr', {}, ...['#', 'Method', 'Status', 'Target', 'MCP method', 'MCP tool', 'When'].map(h => el('th', {}, h)))),
+      el('tbody', {}, ...list.map(f => el('tr', { class: 'flow', on: { click: () => selectFlow(f.id) } },
+        el('td', { class: 'mono faint' }, '#' + f.id), el('td', {}, el('span', { class: 'm ' + f.method, text: f.method })), el('td', { class: 'mono' }, String(f.status || '—')),
+        el('td', { class: 'path mono' }, f.host + f.path), el('td', { class: 'mono' }, f.mcp_method || '—'), el('td', { class: 'mono' }, f.mcp_tool || '—'), el('td', { class: 'mono faint' }, shortTime(f.started_ms)))))),
+    );
+    flows.append(wrap);
+  }
+  view.replaceChildren(tools, flows);
+}
+
+async function renderSettings(view, top) {
+  top.replaceChildren(el('span', { class: 'chip accent' }, 'SETTINGS'));
+  const s = S.status || {};
+  const info = el('div', { class: 'card pad', style: { marginBottom: '14px' } },
+    el('div', { class: 'logo-hero' }, el('img', { src: '/logo.svg', alt: 'bloodprxy logo' }),
+      el('div', {}, el('h2', {}, 'bloodprxy'), el('p', { class: 'sub' }, 'Request-catching HTTP(S) proxy with ClickHouse export, web UI, and MCP.'))),
+    kv('Proxy listener', s.proxy_addr), kv('Admin / UI / MCP', 'http://' + (s.admin_addr || '127.0.0.1:8081')), kv('CA directory', s.ca_dir),
+    kv('Flow log', s.log_path), kv('ClickHouse export', s.clickhouse + (s.export_rows ? ' · ' + s.export_rows + ' rows' : '')), kv('Flows captured', s.flows),
+  );
+  const ca = el('div', { class: 'card pad', style: { marginBottom: '14px' } },
+    el('h2', {}, 'HTTPS interception'),
+    el('p', { class: 'sub' }, 'Install the local CA certificate in the client that uses the proxy. Generated certificates are P-256 leaves signed by this CA.'),
+    el('pre', { text: 'curl --proxy http://' + (s.proxy_addr || '127.0.0.1:8080') + ' --cacert ' + (s.ca_dir || '.bloodproxy') + '/ca.pem https://example.test/' }),
+    el('div', { class: 'row', style: { marginTop: '10px' } },
+      el('a', { class: 'btn primary', href: '/ca.pem', download: 'bloodprxy-ca.pem' }, 'Download CA certificate'),
+      el('a', { class: 'btn', href: '/api/status', target: '_blank' }, 'Raw status JSON')),
+    el('p', { class: 'sub', style: { marginTop: '10px' } }, 'Warning: Blood TLS is early pre-alpha and unaudited; intercepts TLS 1.3 only.'),
+  );
+  const env = el('div', { class: 'card pad' },
+    el('h2', {}, 'Environment'),
+    el('p', { class: 'sub' }, 'Point clients at the proxy without interrupting localhost:'),
+    el('pre', { text: 'export http_proxy=http://' + (s.proxy_addr || '127.0.0.1:8080') + '\nexport https_proxy=http://' + (s.proxy_addr || '127.0.0.1:8080') + '\nexport no_proxy=localhost,127.0.0.1' }),
+    el('p', { class: 'sub', style: { marginTop: '10px' } }, 'ClickHouse export is configured with BLOODPROXY_CLICKHOUSE_URL=clickhouse://user:pass@host:9000/db.'),
+  );
+  view.replaceChildren(info, ca, env);
+}
+
+async function loadStatus() {
+  try {
+    S.status = await api('/api/status');
+    const count = document.getElementById('intercept-count');
+    if (count) count.textContent = String(S.status.pending_intercepts || 0);
+    const chips = document.querySelectorAll('.top-actions .chip');
+    if (S.tab === 'history') {
+      const top = document.getElementById('top-actions');
+      renderTopForTab(document.getElementById('top-actions'));
+    }
+    const brandSub = document.getElementById('brand-sub');
+    if (brandSub && S.status) brandSub.textContent = S.status.proxy_addr;
+  } catch (_) {}
+}
+
+function renderTopForTab(top) {
+  if (!top) return;
+  if (S.tab === 'history') {
+    top.replaceChildren(
+      el('span', { class: 'chip accent' }, 'PROXY ' + (S.status ? S.status.proxy_addr : '—')),
+      el('span', { class: 'chip ' + ((S.status && S.status.clickhouse === 'connected') ? 'ok' : '') }, 'CH ' + (S.status ? S.status.clickhouse : '—')),
+      el('span', { class: 'chip' }, (S.status ? S.status.flows : 0) + ' FLOWS'),
+      el('button', { class: 'btn sm', on: { click: () => refreshAll() } }, 'Refresh'),
+    );
+  } else if (S.tab === 'intercept') top.replaceChildren(el('span', { class: 'chip accent' }, 'INTERCEPT QUEUE'));
+  else if (S.tab === 'repeater') top.replaceChildren(el('span', { class: 'chip accent' }, 'REPEATER'));
+  else if (S.tab === 'rules') top.replaceChildren(el('span', { class: 'chip accent' }, 'REWRITE RULES'));
+  else if (S.tab === 'scope') top.replaceChildren(el('span', { class: 'chip accent' }, 'SCOPE & PASSTHROUGH'));
+  else if (S.tab === 'mcp') top.replaceChildren(el('span', { class: 'chip ok' }, 'MCP'));
+  else if (S.tab === 'settings') top.replaceChildren(el('span', { class: 'chip accent' }, 'SETTINGS'));
+}
+
+const TAB_META = {
+  history: ['Traffic History', 'Captured HTTP(S), WebSocket, SSE, and MCP requests'],
+  intercept: ['Intercept', 'Hold, edit, or drop requests and responses in flight'],
+  repeater: ['Repeater', 'Edit and resend a captured request'],
+  rules: ['Rules', 'Block, add headers, or rewrite request and response bodies'],
+  scope: ['Scope', 'Choose what to capture and which hosts skip TLS interception'],
+  mcp: ['MCP', 'Expose captured traffic to AI agents over stdio and Streamable HTTP'],
+  settings: ['Settings', 'Proxy, CA, logging, and ClickHouse export'],
+};
+
+async function renderTab() {
+  const view = document.getElementById('view');
+  const top = document.getElementById('top-actions');
+  const title = document.getElementById('view-title');
+  const sub = document.getElementById('view-sub');
+  const meta = TAB_META[S.tab] || TAB_META.history;
+  title.textContent = meta[0]; sub.textContent = meta[1];
+  document.querySelectorAll('#nav button[data-tab]').forEach(b => b.classList.toggle('active', b.dataset.tab === S.tab));
+  renderTopForTab(top);
+  const token = ++S.token;
+  try {
+    if (S.tab === 'history') {
+      await renderHistory(view, top);
+      if (token !== S.token) return;
+      await loadFlows();
+      if (token !== S.token) return;
+      renderHistoryView();
+      renderTopForTab(top);
+      const list = (S.flows && S.flows.flows) || [];
+      if (!S.selectedId && list.length > 0) {
+        S.selectedId = list[0].id;
+        try { S.flow = await api('/api/flows/' + S.selectedId); renderHistoryView(); renderDetail(document.getElementById('flow-detail')); } catch (_) {}
+      }
+    }
+    else if (S.tab === 'intercept') { await renderIntercept(view, top); }
+    else if (S.tab === 'repeater') { await renderRepeater(view, top); }
+    else if (S.tab === 'rules') { await renderRules(view, top); }
+    else if (S.tab === 'scope') { await renderScope(view, top); }
+    else if (S.tab === 'mcp') { await renderMcp(view, top); }
+    else if (S.tab === 'settings') { await renderSettings(view, top); }
+  } catch (e) {
+    if (token === S.token) view.replaceChildren(el('div', { class: 'card empty' }, el('strong', {}, 'Something went wrong'), e.message));
+  }
+}
+
+function setTab(tab) {
+  if (!TAB_META[tab]) return;
+  S.tab = tab;
+  history.replaceState(null, '', '#' + tab);
+  renderTab();
+}
+
+async function refreshAll() {
+  await loadStatus();
+  if (S.tab === 'history') {
+    await loadFlows();
+    renderHistoryView();
+    renderTopForTab(document.getElementById('top-actions'));
+    if (S.selectedId) {
+      try { S.flow = await api('/api/flows/' + S.selectedId); renderDetail(document.getElementById('flow-detail')); } catch (_) {}
+    }
+  } else {
+    renderTab();
+  }
+}
+
+let events = null;
+function connectEvents() {
+  if (events) try { events.close(); } catch (_) {}
+  events = new EventSource('/events');
+  events.addEventListener('flows', () => {
+    if (S.tab === 'history') {
+      loadFlows().then(() => { renderHistoryView(); if (S.selectedId) api('/api/flows/' + S.selectedId).then(f => { S.flow = f; renderDetail(document.getElementById('flow-detail')); }).catch(() => {}); });
+    } else if (S.tab === 'intercept' || S.tab === 'mcp') {
+      renderTab();
+    }
+    loadStatus();
+  });
+  events.onerror = () => { try { events.close(); } catch (_) {} setTimeout(connectEvents, 1800); };
+}
+
+function boot() {
+  const hash = (location.hash || '').replace('#', '');
+  if (TAB_META[hash]) S.tab = hash;
+  const still = new URLSearchParams(location.search).has('noevents');
+  SYNC = new URLSearchParams(location.search).has('snapshot');
+  document.querySelectorAll('#nav button[data-tab]').forEach(b => b.addEventListener('click', () => setTab(b.dataset.tab)));
+  loadStatus().then(() => { renderTab(); if (!still) connectEvents(); });
+  if (!still) setInterval(loadStatus, 8000);
+}
+document.addEventListener('DOMContentLoaded', boot);
+"###
+
+pub const LOGO_SVG: str = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="bloodprxy logo">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1b0c11"/>
+      <stop offset="1" stop-color="#0b0809"/>
+    </linearGradient>
+    <linearGradient id="vein" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ff3b5c"/>
+      <stop offset="1" stop-color="#ff8a5c"/>
+    </linearGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="2.4" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="96" height="96" rx="22" fill="url(#bg)"/>
+  <rect x="1.5" y="1.5" width="93" height="93" rx="21" fill="none" stroke="#ff3b5c" stroke-opacity=".28"/>
+  <g fill="none" stroke="url(#vein)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)">
+    <path d="M22 30h18c5 0 8 3 8 8v4"/>
+    <path d="M22 66h18c5 0 8-3 8-8v-4"/>
+    <path d="M60 48h14"/>
+    <path d="M74 48l-7-6M74 48l-7 6"/>
+  </g>
+  <circle cx="50" cy="48" r="6.5" fill="#12090b" stroke="url(#vein)" stroke-width="4"/>
+  <circle cx="22" cy="30" r="3.6" fill="#ff8a5c"/>
+  <circle cx="22" cy="66" r="3.6" fill="#ff3b5c"/>
+  <path d="M50 34c-2.8 4.5-5.5 7.6-5.5 11.2a5.5 5.5 0 0011 0C55.5 41.6 52.8 38.5 50 34z" fill="#ff3b5c" opacity=".9"/>
+</svg>
+"###
+
+pub const FAVICON_SVG: str = r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="22" fill="#12090b"/><g fill="none" stroke="#ff3b5c" stroke-width="6" stroke-linecap="round"><path d="M22 30h18c5 0 8 3 8 8v4"/><path d="M22 66h18c5 0 8-3 8-8v-4"/><path d="M60 48h14"/></g><circle cx="50" cy="48" r="7" fill="#12090b" stroke="#ff8a5c" stroke-width="5"/></svg>
+"###
+

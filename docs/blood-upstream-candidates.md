@@ -80,3 +80,17 @@ CONNECT is enabled.
 **Tests:** add wire-level tests in `pkg/http/h2_stream_tests.blood` for classic CONNECT
 (`:scheme`/`:path` rejected), extended CONNECT gating on the setting, data both directions, half
 close, reset, and connection flow-control accounting for tunnel streams.
+
+## Candidate 5 — `pkg/http`: raw-socket H2 adapter / helper
+
+**Where:** `pkg/http/h2` and `pkg/http/server/duplex.blood`.
+
+**Problem:** `H2Conn` is sans-I/O and usable, but bridging an already-terminated TLS connection into an HTTP/2 proxy requires replicating how `H2Socket` owns/parses frames, flow-control credit, stream lifetimes, and header/body ordering. A small public helper that drives an `H2Conn` over an arbitrary `BufRead`/`Conn` (or exposes a blocking stream wrapper) would let proxy implementations support HTTP/2 without importing `h2/socket.blood` internals.
+
+**Suggested API:** a `http.H2Conn`-backed transport adapter taking any reader/writer pair (bytes in, bytes out) plus a callback for completed stream requests; or publish the framing/loop portions used by `H2Socket` as reusable functions. Tests: loopback HTTP/2 request/response and streaming SSE over the adapter.
+
+## Candidate 6 — `std`/`pkg/tls`: `TlsEstablished` should expose negotiated ALPN without field moves
+
+**Where:** `pkg/tls/io/stream.blood` (`Handshake` / `Stream`).
+
+**Problem:** `Handshake.advance` returns `Drive.Open { stream }` and a separate `Stream.alpn()` accessor, while `TlsEstablished`-style wrappers in downstream code must either keep the `tls.io.Stream` wrapper or manually unpack fields. A tiny `Stream.alpn()`-preserving convenience constructor (or keeping `alpn` accessible while destructuring) would simplify custom connection wrappers; `Stream.from_session` currently requires manually threading the ALPN value. Low priority, but it removes boilerplate for every custom TLS transport consumer.

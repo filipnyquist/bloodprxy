@@ -1,0 +1,128 @@
+/// Asynchronous ClickHouse exporter using the bloodhouse native-protocol client.
+namespace bloodprxy
+
+const INSERT_SQL: str = "INSERT INTO bloodprxy_flows (id, started_ms, duration_ms, method, scheme, host, port, path, protocol, tls, alpn, status, req_headers, req_body, req_body_len, req_truncated, resp_headers, resp_body, resp_body_len, resp_truncated, error, kind, source, parent_id, mcp, mcp_method, mcp_tool, req_content_type, resp_content_type, request_line, matched_rule) VALUES"
+
+const CREATE_SQL: str = "CREATE TABLE IF NOT EXISTS bloodprxy_flows (id UInt64, started_ms UInt64, duration_ms UInt64, method String, scheme String, host String, port UInt16, path String, protocol String, tls UInt8, alpn String, status UInt16, req_headers String, req_body String, req_body_len UInt64, req_truncated UInt8, resp_headers String, resp_body String, resp_body_len UInt64, resp_truncated UInt8, error String, kind String, source String, parent_id UInt64, mcp UInt8, mcp_method String, mcp_tool String, req_content_type String, resp_content_type String, request_line String, matched_rule String) ENGINE = MergeTree PARTITION BY toDate(toDateTime(started_ms / 1000)) ORDER BY (host, started_ms, id) TTL toDateTime(started_ms / 1000) + INTERVAL 30 DAY SETTINGS ttl_only_drop_parts = 1"
+
+pub fn flow_row(f: Flow) -> Vec<clickhouse.Value> {
+    let row: Vec<clickhouse.Value> = Vec.with_capacity<clickhouse.Value>(31u64)
+    row.push(clickhouse.Value.UInt(f.id))
+    row.push(clickhouse.Value.UInt(f.started_ms))
+    row.push(clickhouse.Value.UInt(f.duration_ms))
+    row.push(clickhouse.Value.Str(f.method.clone()))
+    row.push(clickhouse.Value.Str(f.scheme.clone()))
+    row.push(clickhouse.Value.Str(f.host.clone()))
+    row.push(clickhouse.Value.UInt(f.port.to_u64()))
+    row.push(clickhouse.Value.Str(f.path.clone()))
+    row.push(clickhouse.Value.Str(f.protocol.clone()))
+    row.push(clickhouse.Value.UInt(if f.tls { 1u64 } else { 0u64 }))
+    row.push(clickhouse.Value.Str(f.alpn.clone()))
+    row.push(clickhouse.Value.UInt(f.status.to_u64()))
+    row.push(clickhouse.Value.Str(f.req_headers.clone()))
+    row.push(clickhouse.Value.Str(f.req_body.clone()))
+    row.push(clickhouse.Value.UInt(f.req_body_len))
+    row.push(clickhouse.Value.UInt(if f.req_truncated { 1u64 } else { 0u64 }))
+    row.push(clickhouse.Value.Str(f.resp_headers.clone()))
+    row.push(clickhouse.Value.Str(f.resp_body.clone()))
+    row.push(clickhouse.Value.UInt(f.resp_body_len))
+    row.push(clickhouse.Value.UInt(if f.resp_truncated { 1u64 } else { 0u64 }))
+    row.push(clickhouse.Value.Str(f.error.clone()))
+    row.push(clickhouse.Value.Str(f.kind.clone()))
+    row.push(clickhouse.Value.Str(f.source.clone()))
+    row.push(clickhouse.Value.UInt(f.parent_id))
+    row.push(clickhouse.Value.UInt(if f.mcp { 1u64 } else { 0u64 }))
+    row.push(clickhouse.Value.Str(f.mcp_method.clone()))
+    row.push(clickhouse.Value.Str(f.mcp_tool.clone()))
+    row.push(clickhouse.Value.Str(f.req_content_type.clone()))
+    row.push(clickhouse.Value.Str(f.resp_content_type.clone()))
+    row.push(clickhouse.Value.Str(f.request_line.clone()))
+    row.push(clickhouse.Value.Str(f.matched_rule.clone()))
+    row
+}
+
+priv fn exporter_error(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, msg: str) {
+    store_clickhouse_status(store, "error: ${msg}")
+}
+
+pub fn run_clickhouse_exporter(
+    store: std.sync.Shared<std.sync.Mutex<FlowStore>>,
+    url: str,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let forever: bool = true
+    loop {
+        if !forever { break }
+        let pcfg_res: Result<clickhouse.PoolConfig, clickhouse.Error> = try {
+            Result.Ok(clickhouse.PoolConfig.from_url(url)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let pcfg: clickhouse.PoolConfig = match pcfg_res {
+            Result.Ok(p) => p,
+            Result.Err(e) => {
+                exporter_error(store, "bad URL: ${e}")
+                std.sys.Clock.sleep(std.time.millis(2_000))
+                continue
+            }
+        }
+        let pool_res: Result<clickhouse.Pool, clickhouse.Error> = try {
+            Result.Ok(clickhouse.Pool.open(pcfg)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let pool: clickhouse.Pool = match pool_res {
+            Result.Ok(p) => p,
+            Result.Err(e) => {
+                exporter_error(store, "connect: ${e}")
+                std.sys.Clock.sleep(std.time.millis(2_000))
+                continue
+            }
+        }
+        let ddl_res: Result<(), clickhouse.Error> = try {
+            let _ = clickhouse.Pool.execute(pool, CREATE_SQL)?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        match ddl_res {
+            Result.Err(e) => {
+                exporter_error(store, "DDL: ${e}")
+                clickhouse.Pool.close(move pool)
+                std.sys.Clock.sleep(std.time.millis(2_000))
+                continue
+            }
+            Result.Ok(_) => (),
+        }
+        store_clickhouse_status(store, "connected")
+        let done_ok: bool = false
+        while !done_ok {
+            std.sys.Clock.sleep(std.time.millis(250))
+            let batch: Vec<Flow> = store_export_batch(store, 500u64)
+            if batch.len() == 0u64 { continue }
+            let rows: Vec<Vec<clickhouse.Value>> = Vec.with_capacity<Vec<clickhouse.Value>>(batch.len())
+            let max_id: u64 = 0u64
+            for f in batch {
+                let fid: u64 = f.id
+                rows.push(flow_row(f))
+                if fid > max_id { max_id = fid }
+            }
+            let ins_res: Result<u64, clickhouse.Error> = try {
+                Result.Ok(clickhouse.Pool.insert_rows(pool, INSERT_SQL, rows)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match ins_res {
+                Result.Ok(n) => {
+                    store_set_clickhouse_status(store, "connected", max_id, n)
+                }
+                Result.Err(e) => {
+                    exporter_error(store, "insert: ${e}")
+                    // Reopen on the next round; rows remain unexported and will be retried.
+                    done_ok = true
+                }
+            }
+        }
+        clickhouse.Pool.close(move pool)
+        std.sys.Clock.sleep(std.time.millis(1_000))
+    }
+}

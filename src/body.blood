@@ -1,0 +1,507 @@
+/// Bounded HTTP body reading, streaming relay, and tunnel relay helpers.
+namespace bloodprxy
+
+pub const CAPTURE_CAP: u64 = 262_144u64
+pub const BUFFER_BODY_CAP: u64 = 16_777_216u64
+
+@derive(Eq, Show)
+pub enum BodyOutcome {
+    Ok { body: Vec<u8>, total: u64, truncated: bool },
+    Error { message: str },
+}
+
+@derive(Eq, Show)
+pub enum RespRead {
+    Ok { head: RespHead, raw: str },
+    Eof,
+    Error { message: str },
+}
+
+pub fn body_cap_append(mut body: std.bytes.Bytes, bytes: [u8], limit: u64) {
+    let have: u64 = body.len()
+    if have >= limit { return }
+    let room: u64 = limit - have
+    let take: u64 = if bytes.len() > room { room } else { bytes.len() }
+    body.push_bytes(bytes[0..take])
+}
+
+pub fn read_request_body(move c: BufRead, chunked: bool, content_length: u64, cap: u64) -> (BufRead, BodyOutcome) needs { std.sys.Net } {
+    if chunked {
+        let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        let total: u64 = 0u64
+        let truncated: bool = false
+        let result: (BufRead, BodyOutcome) = loop (cur: BufRead = c, b: std.bytes.Bytes = body, tot: u64 = total, tr: bool = truncated) {
+            let (next, flow) = cur.read_some(16_384u64)
+            match flow {
+                IoFlow.Data { bytes } => {
+                    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let feed_res: Result<u64, str> = try {
+                        let n: u64 = dec.feed(bytes, mut tmp)?
+                        Result.Ok(n)
+                    } catch {
+                        _ => Result.Err("malformed chunked body")
+                    }
+                    match feed_res {
+                        Result.Err(msg) => {
+                            break (next, BodyOutcome.Error { message: msg })
+                        }
+                        Result.Ok { value: consumed } => {
+                            body_cap_append(mut b, tmp.view_of(), cap)
+                            let new_tot: u64 = tot + tmp.len()
+                            let new_tr: bool = tr || new_tot > cap
+                            let next3: BufRead = if dec.is_done() && consumed < bytes.len() { next.prepend(bytes[consumed..bytes.len()]) } else { next }
+                            if dec.is_done() {
+                                let fin: Result<(), str> = try { dec.finish()?; Result.Ok(()) } catch { _ => Result.Err("truncated chunked body") }
+                                match fin {
+                                    Result.Ok(_) => break (next3, BodyOutcome.Ok { body: std.bytes.Bytes.into_vec(move b), total: new_tot, truncated: new_tr }),
+                                    Result.Err(msg) => break (next3, BodyOutcome.Error { message: msg }),
+                                }
+                            }
+                            continue(next3, b, new_tot, new_tr)
+                        }
+                    }
+                }
+                IoFlow.Eof => {
+                    let fin: Result<(), str> = try { dec.finish()?; Result.Ok(()) } catch { _ => Result.Err("truncated chunked body") }
+                    match fin {
+                        Result.Ok(_) => break (next, BodyOutcome.Ok { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr }),
+                        Result.Err(msg) => break (next, BodyOutcome.Error { message: msg }),
+                    }
+                }
+                IoFlow.WouldBlock => continue(next, b, tot, tr),
+                IoFlow.Error { message } => break (next, BodyOutcome.Error { message: message }),
+            }
+        }
+        return result
+    }
+    if content_length == 0u64 {
+        return (c, BodyOutcome.Ok { body: Vec.new(), total: 0u64, truncated: false })
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let result: (BufRead, BodyOutcome) = loop (cur: BufRead = c, b: std.bytes.Bytes = body, rem: u64 = content_length, tot: u64 = 0u64, tr: bool = false) {
+        if rem == 0u64 {
+            break (cur, BodyOutcome.Ok { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr })
+        }
+        let ask: u64 = if rem > 16_384u64 { 16_384u64 } else { rem }
+        let (next, flow) = cur.read_some(ask)
+        match flow {
+            IoFlow.Data { bytes } => {
+                let n: u64 = bytes.len()
+                let take: u64 = if n > rem { rem } else { n }
+                body_cap_append(mut b, bytes[0..take], cap)
+                let next2: BufRead = if take < n { next.prepend(bytes[take..n]) } else { next }
+                continue(next2, b, rem - take, tot + take, tr || tot + take > cap)
+            }
+            IoFlow.Eof => break (next, BodyOutcome.Error { message: "request body truncated" }),
+            IoFlow.WouldBlock => continue(next, b, rem, tot, tr),
+            IoFlow.Error { message } => break (next, BodyOutcome.Error { message: message }),
+        }
+    }
+    result
+}
+
+/// Reads a response head, skipping interim 1xx heads except 101.
+pub fn read_response_head(move u: BufRead, is_head: bool) -> (BufRead, RespRead) needs { std.sys.Net } {
+    loop (cur: BufRead = u) {
+        let (next, hf) = cur.read_head(65_536u64)
+        match hf {
+            HeadFlow.Head { bytes } => {
+                let raw: str = std.text.from_utf8_lossy(bytes)
+                match parse_response_head(raw, is_head) {
+                    Option.None => return (next, RespRead.Error { message: "malformed response head" }),
+                    Option.Some { value: head } => {
+                        if head.status >= 100u16 && head.status < 200u16 && head.status != 101u16 {
+                            continue(next)
+                        }
+                        return (next, RespRead.Ok { head: head, raw: raw.clone() })
+                    }
+                }
+            }
+            HeadFlow.Eof => return (next, RespRead.Eof),
+            HeadFlow.TooLarge => return (next, RespRead.Error { message: "response head too large" }),
+            HeadFlow.Error { message } => return (next, RespRead.Error { message: message }),
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct RelayResult {
+    pub body: Vec<u8>,
+    pub total: u64,
+    pub truncated: bool,
+    pub error: str,
+}
+
+priv fn relay_sized(move c: BufRead, move u: BufRead, len: u64, cap: u64) -> (BufRead, BufRead, RelayResult) needs { std.sys.Net } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: (BufRead, BufRead, RelayResult) = loop (cl: BufRead = c, up: BufRead = u, rem: u64 = len, b: std.bytes.Bytes = body, tot: u64 = 0u64, tr: bool = false) {
+        if rem == 0u64 {
+            break (cl, up, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr, error: "" })
+        }
+        let ask: u64 = if rem > 16_384u64 { 16_384u64 } else { rem }
+        let (next_u, flow) = up.read_some(ask)
+        match flow {
+            IoFlow.Data { bytes } => {
+                let n: u64 = bytes.len()
+                let take: u64 = if n > rem { rem } else { n }
+                let slice: [u8] = bytes[0..take]
+                let (next_c, wf) = cl.write(slice)
+                body_cap_append(mut b, slice, cap)
+                let next_u2: BufRead = if take < n { next_u.prepend(bytes[take..n]) } else { next_u }
+                match wf {
+                    IoFlow.Error { message } => break (next_c, next_u2, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot + take, truncated: tr || tot + take > cap, error: message }),
+                    _ => continue(next_c, next_u2, rem - take, b, tot + take, tr || tot + take > cap),
+                }
+            }
+            IoFlow.Eof => break (cl, next_u, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr, error: "response body truncated" }),
+            IoFlow.WouldBlock => continue(cl, next_u, rem, b, tot, tr),
+            IoFlow.Error { message } => break (cl, next_u, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr, error: message }),
+        }
+    }
+    out
+}
+
+priv fn relay_chunked(move c: BufRead, move u: BufRead, cap: u64) -> (BufRead, BufRead, RelayResult) needs { std.sys.Net } {
+    let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: (BufRead, BufRead, RelayResult) = loop (cl: BufRead = c, up: BufRead = u, b: std.bytes.Bytes = body, tot: u64 = 0u64, tr: bool = false) {
+        if dec.is_done() {
+            let fin: Result<(), str> = try { dec.finish()?; Result.Ok(()) } catch { _ => Result.Err("truncated chunked response") }
+            let err: str = match fin { Result.Ok(_) => "", Result.Err(msg) => msg }
+            break (cl, up, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr, error: err })
+        }
+        let (next_u, flow) = up.read_some(16_384u64)
+        match flow {
+            IoFlow.Data { bytes } => {
+                let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                let feed_res: Result<u64, str> = try {
+                    let n: u64 = dec.feed(bytes, mut tmp)?
+                    Result.Ok(n)
+                } catch {
+                    _ => Result.Err("malformed chunked response")
+                }
+                match feed_res {
+                    Result.Err(msg) => {
+                        let (next_c, wf) = cl.write(bytes)
+                        let _ = wf
+                        break (next_c, next_u, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr, error: msg })
+                    }
+                    Result.Ok { value: consumed } => {
+                        let out_bytes: [u8] = if consumed < bytes.len() { bytes[0..consumed] } else { bytes }
+                        let (next_c, wf) = cl.write(out_bytes)
+                        body_cap_append(mut b, tmp.view_of(), cap)
+                        let new_tot: u64 = tot + tmp.len()
+                        let new_tr: bool = tr || new_tot > cap
+                        let next_u2: BufRead = if consumed < bytes.len() { next_u.prepend(bytes[consumed..bytes.len()]) } else { next_u }
+                        let write_err: str = match wf { IoFlow.Error { message } => message, _ => "" }
+                        if write_err.len > 0u64 {
+                            break (next_c, next_u2, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: new_tot, truncated: new_tr, error: write_err })
+                        }
+                        continue(next_c, next_u2, b, new_tot, new_tr)
+                    }
+                }
+            }
+            IoFlow.Eof => {
+                let fin: Result<(), str> = try { dec.finish()?; Result.Ok(()) } catch { _ => Result.Err("truncated chunked response") }
+                let err: str = match fin { Result.Ok(_) => "", Result.Err(msg) => msg }
+                break (cl, next_u, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr, error: err })
+            }
+            IoFlow.WouldBlock => continue(cl, next_u, b, tot, tr),
+            IoFlow.Error { message } => break (cl, next_u, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr, error: message }),
+        }
+    }
+    out
+}
+
+priv fn relay_until_close(move c: BufRead, move u: BufRead, cap: u64) -> (BufRead, BufRead, RelayResult) needs { std.sys.Net } {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let out: (BufRead, BufRead, RelayResult) = loop (cl: BufRead = c, up: BufRead = u, b: std.bytes.Bytes = body, tot: u64 = 0u64, tr: bool = false) {
+        let (next_u, flow) = up.read_some(16_384u64)
+        match flow {
+            IoFlow.Data { bytes } => {
+                let n: u64 = bytes.len()
+                let (next_c, wf) = cl.write(bytes)
+                body_cap_append(mut b, bytes, cap)
+                match wf {
+                    IoFlow.Error { message } => break (next_c, next_u, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot + n, truncated: tr || tot + n > cap, error: message }),
+                    _ => continue(next_c, next_u, b, tot + n, tr || tot + n > cap),
+                }
+            }
+            IoFlow.Eof => break (cl, next_u, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr, error: "" }),
+            IoFlow.WouldBlock => continue(cl, next_u, b, tot, tr),
+            IoFlow.Error { message } => break (cl, next_u, RelayResult { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr, error: message }),
+        }
+    }
+    out
+}
+
+/// Relays the response body to the client and closes both sides.
+pub fn relay_body_and_close(
+    move client: BufRead,
+    move upstream: BufRead,
+    framing: Framing,
+    cap: u64,
+) -> RelayResult needs { std.sys.Net } {
+    let result: (BufRead, BufRead, RelayResult) = match framing {
+        Framing.Empty => (client, upstream, RelayResult { body: Vec.new(), total: 0u64, truncated: false, error: "" }),
+        Framing.Sized { len } => relay_sized(client, upstream, len, cap),
+        Framing.Chunked => relay_chunked(client, upstream, cap),
+        Framing.UntilClose => relay_until_close(client, upstream, cap),
+    }
+    let (c, u, res) = result
+    c.close_graceful()
+    u.close()
+    res
+}
+
+/// Buffered body reader for response rules and interactive response interception.
+pub fn read_full_body(move u: BufRead, framing: Framing, cap: u64) -> (BufRead, BodyOutcome) needs { std.sys.Net } {
+    match framing {
+        Framing.Empty => (u, BodyOutcome.Ok { body: Vec.new(), total: 0u64, truncated: false }),
+        Framing.Sized { len } => {
+            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let out: (BufRead, BodyOutcome) = loop (up: BufRead = u, b: std.bytes.Bytes = body, rem: u64 = len, tot: u64 = 0u64, tr: bool = false) {
+                if rem == 0u64 {
+                    break (up, BodyOutcome.Ok { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr })
+                }
+                let ask: u64 = if rem > 16_384u64 { 16_384u64 } else { rem }
+                let (next_u, flow) = up.read_some(ask)
+                match flow {
+                    IoFlow.Data { bytes } => {
+                        let n: u64 = bytes.len()
+                        let take: u64 = if n > rem { rem } else { n }
+                        body_cap_append(mut b, bytes[0..take], cap)
+                        let next_u2: BufRead = if take < n { next_u.prepend(bytes[take..n]) } else { next_u }
+                        if tot + take > cap {
+                            break (next_u2, BodyOutcome.Error { message: "response body exceeds buffered cap" })
+                        }
+                        continue(next_u2, b, rem - take, tot + take, tr)
+                    }
+                    IoFlow.Eof => break (next_u, BodyOutcome.Error { message: "response body truncated" }),
+                    IoFlow.WouldBlock => continue(next_u, b, rem, tot, tr),
+                    IoFlow.Error { message } => break (next_u, BodyOutcome.Error { message: message }),
+                }
+            }
+            out
+        }
+        Framing.Chunked => {
+            let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let out: (BufRead, BodyOutcome) = loop (up: BufRead = u, b: std.bytes.Bytes = body, tot: u64 = 0u64, tr: bool = false) {
+                if dec.is_done() {
+                    let fin: Result<(), str> = try { dec.finish()?; Result.Ok(()) } catch { _ => Result.Err("truncated chunked response") }
+                    match fin {
+                        Result.Ok(_) => break (up, BodyOutcome.Ok { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr }),
+                        Result.Err(msg) => break (up, BodyOutcome.Error { message: msg }),
+                    }
+                }
+                let (next_u, flow) = up.read_some(16_384u64)
+                match flow {
+                    IoFlow.Data { bytes } => {
+                        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                        let feed_res: Result<u64, str> = try {
+                            let n: u64 = dec.feed(bytes, mut tmp)?
+                            Result.Ok(n)
+                        } catch {
+                            _ => Result.Err("malformed chunked response")
+                        }
+                        match feed_res {
+                            Result.Err(msg) => break (next_u, BodyOutcome.Error { message: msg }),
+                            Result.Ok { value: consumed } => {
+                                body_cap_append(mut b, tmp.view_of(), cap)
+                                let new_tot: u64 = tot + tmp.len()
+                                let next_u2: BufRead = if consumed < bytes.len() { next_u.prepend(bytes[consumed..bytes.len()]) } else { next_u }
+                                if new_tot > cap {
+                                    break (next_u2, BodyOutcome.Error { message: "response body exceeds buffered cap" })
+                                }
+                                continue(next_u2, b, new_tot, tr)
+                            }
+                        }
+                    }
+                    IoFlow.Eof => {
+                        let fin: Result<(), str> = try { dec.finish()?; Result.Ok(()) } catch { _ => Result.Err("truncated chunked response") }
+                        match fin {
+                            Result.Ok(_) => break (next_u, BodyOutcome.Ok { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr }),
+                            Result.Err(msg) => break (next_u, BodyOutcome.Error { message: msg }),
+                        }
+                    }
+                    IoFlow.WouldBlock => continue(next_u, b, tot, tr),
+                    IoFlow.Error { message } => break (next_u, BodyOutcome.Error { message: message }),
+                }
+            }
+            out
+        }
+        Framing.UntilClose => {
+            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let out: (BufRead, BodyOutcome) = loop (up: BufRead = u, b: std.bytes.Bytes = body, tot: u64 = 0u64, tr: bool = false) {
+                let (next_u, flow) = up.read_some(16_384u64)
+                match flow {
+                    IoFlow.Data { bytes } => {
+                        body_cap_append(mut b, bytes, cap)
+                        let new_tot: u64 = tot + bytes.len()
+                        if new_tot > cap {
+                            break (next_u, BodyOutcome.Error { message: "response body exceeds buffered cap" })
+                        }
+                        continue(next_u, b, new_tot, tr)
+                    }
+                    IoFlow.Eof => break (next_u, BodyOutcome.Ok { body: std.bytes.Bytes.into_vec(move b), total: tot, truncated: tr }),
+                    IoFlow.WouldBlock => continue(next_u, b, tot, tr),
+                    IoFlow.Error { message } => break (next_u, BodyOutcome.Error { message: message }),
+                }
+            }
+            out
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct TunnelResult {
+    pub client_bytes: u64,
+    pub upstream_bytes: u64,
+    pub frames: str,
+    pub error: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WsFrameLog {
+    pub direction: str,
+    pub opcode: u8,
+    pub len: u64,
+    pub preview: str,
+}
+
+priv fn ws_feed(
+    direction: str,
+    mut buf: std.bytes.Bytes,
+    bytes: [u8],
+    mut log: str,
+    mut count: u64,
+) -> () {
+    buf.push_bytes(bytes)
+    loop {
+        match http.ws_decode_frame(buf.view_of(), 1_048_576u64) {
+            http.WsDecoded.Frame { frame, consumed } => {
+                let prev_len: u64 = frame.payload.len()
+                let preview_len: u64 = if prev_len > 160u64 { 160u64 } else { prev_len }
+                let preview: str = std.text.from_utf8_lossy(frame.payload[0..preview_len])
+                let clean: str = preview.replace("\r", " ").replace("\n", " ")
+                if count < 200u64 {
+                    log.push("[${direction}] opcode=${frame.opcode} len=${prev_len} ${clean}\n")
+                }
+                count += 1u64
+                buf.consume(consumed)
+            }
+            http.WsDecoded.Incomplete => break,
+            http.WsDecoded.TooLarge { len: _, max: _ } => {
+                log.push("[${direction}] frame too large\n")
+                buf.clear()
+                break
+            }
+            http.WsDecoded.Malformed => {
+                log.push("[${direction}] malformed frame\n")
+                buf.clear()
+                break
+            }
+        }
+    }
+    if buf.len() > 2_097_152u64 { buf.clear() }
+}
+
+/// Bidirectional raw tunnel relay (CONNECT passthrough and WebSocket/upgrade).
+pub fn relay_tunnel(move client: BufRead, move upstream: BufRead, is_ws: bool) -> TunnelResult needs { std.sys.Net, std.sys.Poll } {
+    let cfd: i32 = client.fd()
+    let ufd: i32 = upstream.fd()
+    let poller_opt: Option<std.sys.Poller> = try {
+        let p: std.sys.Poller = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, cfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut p, ufd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+        Option.Some { value: p }
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    match poller_opt {
+        Option.None => {
+            client.close_graceful()
+            upstream.close()
+            return TunnelResult { client_bytes: 0u64, upstream_bytes: 0u64, frames: "", error: "poll failed" }
+        }
+        Option.Some { value: poller } => {
+            let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+            let cbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let ubuf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let outcome: (BufRead, BufRead, u64, u64, str) = loop (
+                c: BufRead = client,
+                u: BufRead = upstream,
+                cb: std.bytes.Bytes = cbuf,
+                ub: std.bytes.Bytes = ubuf,
+                ctot: u64 = 0u64,
+                utot: u64 = 0u64,
+                log: str = "",
+                frames: u64 = 0u64,
+            ) {
+                let n: u64 = try {
+                    std.sys.Poll.wait(mut poller, mut events, Option.Some { value: 250_000_000u64 })?
+                } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+                if n == 0u64 { continue(c, u, cb, ub, ctot, utot, log, frames) }
+                let token: u64 = 0u64
+                let hang: bool = false
+                let i: u64 = 0u64
+                while i < events.len() {
+                    let ev = events[i]
+                    i += 1u64
+                    if ev.readable && (ev.token.raw == 1u64 || ev.token.raw == 2u64) && token == 0u64 {
+                        token = ev.token.raw
+                    }
+                    if ev.hangup || ev.error { hang = true }
+                }
+                if token == 1u64 {
+                    let (next_c, flow) = c.read_some(16_384u64)
+                    match flow {
+                        IoFlow.Data { bytes } => {
+                            let n2: u64 = bytes.len()
+                            if is_ws { ws_feed("client", mut cb, bytes, mut log, mut frames) }
+                            let (next_u, wf) = u.write(bytes)
+                            match wf {
+                                IoFlow.Error { message } => break (next_c, next_u, ctot + n2, utot, if log.len > 0u64 { log } else { message }),
+                                IoFlow.WouldBlock => continue(next_c, next_u, cb, ub, ctot + n2, utot, log, frames),
+                                _ => continue(next_c, next_u, cb, ub, ctot + n2, utot, log, frames),
+                            }
+                        }
+                        IoFlow.Eof => break (next_c, u, ctot, utot, log),
+                        IoFlow.Error { message } => break (next_c, u, ctot, utot, message),
+                        IoFlow.WouldBlock => continue(next_c, u, cb, ub, ctot, utot, log, frames),
+                    }
+                } else if token == 2u64 {
+                    let (next_u, flow) = u.read_some(16_384u64)
+                    match flow {
+                        IoFlow.Data { bytes } => {
+                            let n2: u64 = bytes.len()
+                            if is_ws { ws_feed("server", mut ub, bytes, mut log, mut frames) }
+                            let (next_c, wf) = c.write(bytes)
+                            match wf {
+                                IoFlow.Error { message } => break (next_c, next_u, ctot, utot + n2, if log.len > 0u64 { log } else { message }),
+                                IoFlow.WouldBlock => continue(next_c, next_u, cb, ub, ctot, utot + n2, log, frames),
+                                _ => continue(next_c, next_u, cb, ub, ctot, utot + n2, log, frames),
+                            }
+                        }
+                        IoFlow.Eof => break (c, next_u, ctot, utot, log),
+                        IoFlow.Error { message } => break (c, next_u, ctot, utot, message),
+                        IoFlow.WouldBlock => continue(c, next_u, cb, ub, ctot, utot, log, frames),
+                    }
+                } else if hang {
+                    break (c, u, ctot, utot, log)
+                } else {
+                    continue(c, u, cb, ub, ctot, utot, log, frames)
+                }
+            }
+            let (c2, u2, ctot, utot, log) = outcome
+            let _closed: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            c2.close_graceful()
+            u2.close()
+            TunnelResult { client_bytes: ctot, upstream_bytes: utot, frames: log, error: "" }
+        }
+    }
+}

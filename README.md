@@ -1,12 +1,27 @@
+<p align="center">
+  <img src="assets/logo.svg" width="96" height="96" alt="bloodprxy logo">
+</p>
+
 # bloodprxy
 
-A request-catching HTTP(S) / `CONNECT` intercepting proxy written in [Blood](https://github.com/anomalyco/blood), with ClickHouse export via [bloodhouse](https://github.com/filipnyquist/bloodhouse), its own logging/web UI, and first-class MCP support.
+A request-catching HTTP(S) / `CONNECT` intercepting proxy written in [Blood](https://github.com/anomalyco/blood), with ClickHouse export via [bloodhouse](https://github.com/filipnyquist/bloodhouse), a built-in web UI, structured logging, and first-class MCP support.
 
-> **Status: Phase 0 (foundations).** This checkout currently contains project scaffolding, the CLI/config skeleton, P-256 CA + per-host leaf issuance, and a TLS 1.3 loopback probe. Proxy listeners, MITM forwarding, storage, UI and MCP arrive in later phases — see [`docs/superpowers/plans/2026-12-24-phase-0.md`](docs/superpowers/plans/2026-12-24-phase-0.md).
+![Traffic history](docs/screenshots/history.png)
 
-> [!WARNING]
-> **Blood TLS and cryptography are early pre-alpha and unaudited. Do not use in production.**
-> The CA/MITM surfaces built here are experimental and their APIs will change.
+## What works
+
+- **Forward proxy:** HTTP/1.1 absolute-form requests and `CONNECT` tunnels, with bidirectional streaming relay.
+- **HTTPS MITM:** P-256 CA and per-host leaf certificates minted on demand (`cert_ca_p256` / `cert_leaf_p256`), TLS 1.3 termination and upstream verification, ALPN `http/1.1`. TLS passthrough host patterns skip decryption for pinned clients.
+- **Streaming protocols:** SSE pass-through with capture (`kind=sse`), WebSocket upgrade relay with frame-level capture (`kind=ws`), chunked request and response bodies, large responses relayed incrementally with bounded capture.
+- **Rules:** block (`451`/custom status), add/override request or response headers (`set_header`), replace a body (`replace_body`), substring body rewrite (`find_replace_body`), with host/method/path matching.
+- **Interactive interception:** pause requests and/or responses, edit headers and bodies, forward, drop, or edit-then-forward from the UI, REST API, or MCP. Works for request and response phases.
+- **Replay / Repeater:** resend any captured flow with overridden method, path, or body; replays are recorded as linked flows (`source=replay`, `parent_id`).
+- **MCP-aware capture:** JSON-RPC bodies and MCP headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Session-Id`, ...) are detected and exposed as MCP tool calls; flows get `mcp`, `mcp_method`, and `mcp_tool`.
+- **ClickHouse export:** async batched exporter using the bloodhouse native protocol client and connection pool; auto-creates the `bloodprxy_flows` table, with export status/rows shown in the UI and `/api/status`.
+- **Own logging:** every captured flow is appended as JSON to `<data-dir>/flows.jsonl`; operational state and errors are visible through the status API/UI and stderr.
+- **Web UI:** traffic history with filtering/search and a request/response inspector, Intercept queue, Repeater, Rules, Scope, MCP overview, and Settings/CA download. Live updates use SSE (`/events`).
+- **MCP server:** stateless MCP `2026-07-28` Streamable HTTP `POST /mcp` (plus `initialize` compatibility for older clients) with tools, resources, and prompts; `bloodprxy mcp-stdio` bridges newline-delimited stdio JSON-RPC to the running proxy.
+- **CA management CLI:** `ca init`, `ca show`, `ca mint`.
 
 ## Build, test, run
 
@@ -20,51 +35,116 @@ blood lint
 blood build bloodprxy.main -o /tmp/bloodprxy
 ```
 
-## Phase 0 CLI
+Start the proxy (the CA is created automatically in the data directory if missing):
 
 ```sh
-# version + help
-/tmp/bloodprxy version
-/tmp/bloodprxy help
-
-# create a local P-256 CA (default data dir: .bloodproxy, or $BLOODPROXY_DATA)
-/tmp/bloodprxy ca init /tmp/bloodprxy-data/ca
-/tmp/bloodprxy ca show /tmp/bloodprxy-data/ca
-/tmp/bloodprxy ca mint localhost /tmp/bloodprxy-data/ca
-
-# terminate TLS 1.3 with a freshly minted leaf for one connection and verify with curl
-/tmp/bloodprxy tls-probe --data-dir /tmp/bloodprxy-data/ca --host localhost --port 18443 &
-curl --noproxy '*' --cacert /tmp/bloodprxy-data/ca/ca.pem \
-  --resolve localhost:18443:127.0.0.1 https://localhost:18443/
+/tmp/bloodprxy proxy \
+  --data-dir ~/.bloodproxy \
+  --proxy-addr 127.0.0.1:8080 \
+  --admin-addr 127.0.0.1:8081 \
+  --upstream-ca /path/to/extra-roots.pem        # optional, replaces system roots
+  # --clickhouse 'clickhouse://user:pass@127.0.0.1:9000/default'
 ```
 
-Environment overrides: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_ADMIN_ADDR`.
+Then use it with any client:
 
-### CA on-disk layout
+```sh
+# HTTP
+curl --proxy http://127.0.0.1:8080 http://example.test/
 
-| File | Contents | Mode |
-| --- | --- | --- |
-| `ca.der` | CA certificate (DER) | owner-only (new-file default) |
-| `ca.pem` | CA certificate (PEM), used by clients/curl | owner-only (new-file default) |
-| `ca.key` | Raw 32-byte P-256 private scalar | `0600` |
+# HTTPS (trust and download the generated CA from the UI or /ca.pem)
+curl --proxy http://127.0.0.1:8080 --cacert ~/.bloodproxy/ca.pem https://example.test/
 
-`ca init` refuses to overwrite an existing CA. The private key is never printed or included in
-`Show` output.
+# WebSocket over an HTTP proxy
+# GET http://host/path HTTP/1.1 + Upgrade: websocket (relayed and captured)
 
-## Phase 0 decisions
+# MCP over stdio (bridges to the running proxy's Streamable HTTP endpoint)
+export BLOODPROXY_ADMIN_ADDR=127.0.0.1:8081
+bloodprxy mcp-stdio
+```
 
-- [`docs/adr/0001-phase-0-foundations.md`](docs/adr/0001-phase-0-foundations.md) — Phase 0 scope, dependencies, CA layout and TLS boundaries.
-- [`docs/blood-upstream-candidates.md`](docs/blood-upstream-candidates.md) — improvements that belong in Blood's standard packages and can be proposed as PRs.
-- `pkg/tls`, `pkg/tls.io` are used from Blood's own packages; `clickhouse` is pinned to bloodhouse `v0.7.0` as a Git dependency (Blood path dependencies must live inside the same checkout).
+Environment variables: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_ADMIN_ADDR`, `BLOODPROXY_CLICKHOUSE_URL`, `BLOODPROXY_UPSTREAM_CA`.
+
+### MCP
+
+- Streamable HTTP: `POST http://127.0.0.1:8081/mcp`
+- Stdio bridge: `bloodprxy mcp-stdio [--admin-addr IP:PORT]`
+- Protocol: stateless MCP `2026-07-28` with per-request metadata and initialization fallback.
+- Tools: `proxy_status`, `flows_list`, `flows_get`, `flows_search`, `replay_send`, `ca_certificate`, `rules_list`, `rules_create`, `rules_delete`, `intercept_list`, `intercept_resolve`, `scope_get`, `scope_set`, `mcp_calls_list`.
+- Resources: `bloodprxy://flows`, `bloodprxy://flows/<id>`, `bloodprxy://ca/cert.pem`.
+- Prompts: `security_review`, `mcp_triage`.
+
+Captured traffic is untrusted input: paginate with `limit`, fetch bodies for specific ids, and avoid feeding unbounded flow dumps into an agent.
+
+### ClickHouse
+
+Pass `--clickhouse` or set `BLOODPROXY_CLICKHOUSE_URL`. The exporter auto-creates:
+
+```sql
+CREATE TABLE IF NOT EXISTS bloodprxy_flows (
+  id UInt64, started_ms UInt64, duration_ms UInt64,
+  method String, scheme String, host String, port UInt16, path String, protocol String,
+  tls UInt8, alpn String, status UInt16,
+  req_headers String, req_body String, req_body_len UInt64, req_truncated UInt8,
+  resp_headers String, resp_body String, resp_body_len UInt64, resp_truncated UInt8,
+  error String, kind String, source String, parent_id UInt64,
+  mcp UInt8, mcp_method String, mcp_tool String,
+  req_content_type String, resp_content_type String, request_line String, matched_rule String
+) ENGINE = MergeTree
+PARTITION BY toDate(toDateTime(started_ms / 1000))
+ORDER BY (host, started_ms, id)
+TTL toDateTime(started_ms / 1000) + INTERVAL 30 DAY
+SETTINGS ttl_only_drop_parts = 1
+```
+
+Bodies are captured up to 256 KiB per direction; `req_truncated`/`resp_truncated` mark truncated captures. Inserts are batched (up to 500 rows per round) and retried from the local store on failure (at-least-once).
+
+## Web UI
+
+| | |
+| --- | --- |
+| ![Intercept](docs/screenshots/intercept.png) | ![MCP](docs/screenshots/mcp.png) |
+| Intercept queue with edit/forward/drop | MCP server overview and captured MCP calls |
+| ![Rules](docs/screenshots/rules.png) | ![Settings](docs/screenshots/settings.png) |
+| Rewrite rules | Proxy/CA/ClickHouse settings |
+
+The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints, SSE live updates, `/ca.pem`, and `/mcp`. It has no authentication yet; keep it on loopback or put a reverse proxy in front.
+
+## Known limits / roadmap
+
+- **HTTP/2:** clients negotiate ALPN `http/1.1`; native HTTP/2 multiplexing (including RFC 8441 WebSocket-over-H2 and H2 `CONNECT`) is not implemented yet. HTTPS origins that only offer HTTP/2 are reached over HTTP/1.1 fallback when available.
+- **HTTP/3 / QUIC:** not intercepted; standard HTTP/1.1 `CONNECT` proxies operate over TCP. MASQUE/CONNECT-UDP support is future work.
+- **TLS:** Blood TLS is **TLS 1.3 only**, early pre-alpha and unaudited — no TLS 1.2, client-certificate auth, resumption, or OCSP/CRL. Use TLS passthrough for TLS-1.2-only or pinned origins.
+- **Response interception buffers** the complete response (up to 16 MiB) before forwarding so rules/intercept can rewrite it; SSE/streaming responses with response interception enabled are therefore held until they finish. Request interception already has the full request body buffered.
+- **WebSocket:** pass-through and frame capture work; interactive per-frame edit/drop is not exposed yet.
+- **MCP:** Streamable HTTP responses are JSON (request-scoped SSE streams are served for captured/forwarded traffic but not emitted by the MCP server itself yet); `subscriptions/listen` and `server/discover` are minimal.
+- **Storage:** local flow store is in memory plus `flows.jsonl`; it does not reload old flows into the UI on restart yet.
+
+## Safety
+
+> **Warning:** Blood TLS and cryptography are early pre-alpha and unaudited. Do not use this proxy in production or as a security boundary.
+
+- The CA private key is stored in `<data-dir>/ca.key` with mode `0600` and is never printed.
+- `ca init` refuses to overwrite an existing CA; `proxy` auto-creates one only when the CA is missing.
+- Admin UI/MCP default to loopback only. Captured HTML is shown as escaped text (never rendered unsandboxed in the UI).
 
 ## Layout
 
 ```text
 package.blood
-src/config.blood        # data-only config, env overrides
-src/ca.blood            # P-256 CA init/load + per-host leaf minting
-src/tls_probe.blood     # one-shot TLS 1.3 HTTP probe
-src/main.blood          # CLI entry point
-src/*_tests.blood       # unit + loopback integration tests
-docs/                   # ADR, plan, upstream candidates
+assets/                     # UI sources + logo.svg (embedded into src/ui_assets.blood)
+src/config.blood            # data-only config, env overrides
+src/ca.blood                # P-256 CA init/load + per-host leaf minting
+src/conn.blood              # blocking plain/TLS connection, TLS 1.3 handshakes, buffered reads
+src/httputil.blood          # HTTP/1.1 parsing and rewriting helpers
+src/body.blood              # request/response body reading, streaming relay, tunnel + WS frame capture
+src/flow.blood              # flow model, shared store, rules, intercept queue, MCP metadata
+src/proxy.blood             # forward proxy, CONNECT MITM, replay, rules/intercept integration
+src/admin.blood             # built-in web UI/API/SSE/MCP HTTP server
+src/mcp.blood               # MCP dispatch, tools/resources/prompts, stdio bridge
+src/export.blood            # bloodhouse ClickHouse exporter
+src/main.blood              # CLI
+docs/                       # ADR, plan, upstream PR candidates, screenshots
 ```
+
+Recurring Blood-package improvements found while building this live in [`docs/blood-upstream-candidates.md`](docs/blood-upstream-candidates.md).

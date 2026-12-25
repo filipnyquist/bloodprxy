@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>bloodprxy — traffic history</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="side">
+      <a class="brand" href="/">
+        <img src="/logo.svg" alt="bloodprxy logo">
+        <div><strong>bloodprxy</strong><span id="brand-sub">MITM request catcher</span></div>
+      </a>
+      <nav class="nav" id="nav">
+        <button data-tab="history" class="active">Traffic History</button>
+        <button data-tab="intercept">Intercept <span class="pill" id="intercept-count">0</span></button>
+        <button data-tab="repeater">Repeater</button>
+        <button data-tab="rules">Rules</button>
+        <button data-tab="scope">Scope</button>
+        <button data-tab="mcp">MCP</button>
+        <button data-tab="settings">Settings</button>
+      </nav>
+      <div class="side-foot">
+        <div class="live"><span class="dot"></span> live capture</div>
+        <a href="/ca.pem" download="bloodprxy-ca.pem">Download CA certificate</a>
+        <span class="faint">Blood TLS pre-alpha</span>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="top">
+        <div>
+          <h1 id="view-title">Traffic History</h1>
+          <p class="sub" id="view-sub">Captured HTTP(S), WebSocket, SSE, and MCP requests</p>
+        </div>
+        <div class="top-actions" id="top-actions"></div>
+      </header>
+      <section id="view"></section>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

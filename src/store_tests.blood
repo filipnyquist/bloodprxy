@@ -1,0 +1,100 @@
+namespace bloodprxy
+
+test "flow store captures lists filters and encodes JSON" {
+    let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/ca", "/tmp/ca/flows.jsonl", 100u64)
+    let f1 = Flow { started_ms: 100u64, duration_ms: 5u64, method: "GET", host: "a.test", port: 80u16, path: "/one", status: 200u16, resp_body_len: 12u64 }
+    let f2 = Flow { started_ms: 200u64, duration_ms: 9u64, method: "POST", host: "b.test", port: 443u16, path: "/two", status: 500u16, tls: true, mcp: true, mcp_tool: "lookup" }
+    let i1: u64 = store_add_flow(store, f1)
+    let i2: u64 = store_add_flow(store, f2)
+    assert i1 == 1u64 && i2 == 2u64
+    let all: str = store_flows_json(store, "", "", "", 10u64, 0u64)
+    assert all.contains("\"total\":2")
+    assert all.contains("\"host\":\"b.test\"")
+    let filtered: str = store_flows_json(store, "", "POST", "", 10u64, 0u64)
+    assert filtered.contains("\"host\":\"b.test\"") && !filtered.contains("\"host\":\"a.test\"")
+    let searched: str = store_flows_json(store, "lookup", "", "", 10u64, 0u64)
+    assert searched.contains("\"mcp_tool\":\"lookup\"")
+    assert store_flow_json(store, 1u64) is Option.Some { .. }
+    assert store_flow_json(store, 99u64) is Option.None
+    let mcp: str = store_mcp_flows_json(store, 10u64)
+    assert mcp.contains("\"total\":1") && mcp.contains("lookup")
+    let stats: str = store_stats_json(store)
+    assert stats.contains("\"flows\":2") && stats.contains("\"mcp_flows\":1")
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}
+
+test "rules apply block header and body rewrites and store round-trips" {
+    let blocked = apply_rules([
+        Rule { name: "block", phase: "request", action: "block", match_path: "/x", status: 451u16 },
+    ], "Host: a\r\n", "", 0u16)
+    assert blocked.blocked && blocked.status == 451u16 && blocked.matched == "block"
+    let set = apply_rules([
+        Rule { name: "hdr", action: "set_header", header_name: "X-Test", header_value: "yes" },
+    ], "Host: a\r\nX-Test: old\r\n", "body", 0u16)
+    assert set.headers.contains("X-Test: yes") && !set.headers.contains("X-Test: old")
+    let rep = apply_rules([
+        Rule { name: "rep", action: "find_replace_body", find: "cat", replace: "dog" },
+    ], "", "a cat sat", 0u16)
+    assert rep.body == "a dog sat"
+    let store = store_new("", "", "", "", 0u64)
+    let id: u64 = store_add_rule(store, Rule { name: "r", action: "block" })
+    assert id == 1u64
+    assert store_rules_json(store).contains("\"name\":\"r\"")
+    assert store_rules_clone(store, "request", "example.test", "GET", "/").len() == 1u64
+    assert store_rules_clone(store, "response", "example.test", "GET", "/").len() == 0u64
+    assert store_delete_rule(store, id)
+    assert !store_delete_rule(store, id)
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}
+
+test "intercept queue pauses and resolves edited headers and body" {
+    let store = store_new("", "", "", "", 0u64)
+    store_flags_set(store, true, true, false)
+    assert store_intercept_enabled(store, "request")
+    assert !store_intercept_enabled(store, "response")
+    let id: u64 = store_intercept_create(store, InterceptItem {
+        phase: "request", method: "POST", host: "h.test", path: "/p",
+        headers: "Host: h.test\r\n", body: "old",
+    })
+    assert store_intercept_poll(store, id) is Option.None
+    assert store_intercept_list_json(store).contains("h.test")
+    assert store_intercept_resolve(store, id, "edit", "Host: h.test\r\nX: 1\r\n", "new")
+    let res: Option<InterceptResolution> = store_intercept_poll(store, id)
+    let r: InterceptResolution = match res {
+        Option.Some { value: v } => v,
+        Option.None => InterceptResolution { action: "", headers: "", body: "" },
+    }
+    assert r.action == "edit" && r.headers.contains("X: 1") && r.body == "new"
+    assert store_intercept_poll(store, id) is Option.None
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}
+
+test "scope helpers filter capture and mark TLS passthrough" {
+    let store = store_new("", "", "", "", 0u64)
+    assert store_scope_allowed(store, "anything.test")
+    assert !store_tls_passthrough(store, "anything.test")
+    store_set_scope(store, ["example.test"], ["pinned.test"])
+    assert store_scope_allowed(store, "api.example.test")
+    assert !store_scope_allowed(store, "other.test")
+    assert store_tls_passthrough(store, "pinned.test")
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}
+
+test "MCP metadata detection covers headers body and non-MCP traffic" {
+    assert mcp_meta("", "", "") is Option.None
+    let m: McpMeta = mcp_meta("Mcp-Method: tools/call\r\nMcp-Name: search\r\n", "", "") ?? fail std.NotFound {}
+    assert m.method == "tools/call" && m.tool == "search"
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_weather\",\"arguments\":{}}}"
+    let m2: McpMeta = mcp_meta("Content-Type: application/json\r\n", body, "") ?? fail std.NotFound {}
+    assert m2.method == "tools/call" && m2.tool == "get_weather"
+}
+
+test "export rows match the ClickHouse schema column count and values" {
+    let f = Flow { id: 9u64, started_ms: 123u64, duration_ms: 4u64, method: "GET", scheme: "https", host: "h.test", port: 443u16, path: "/x", status: 201u16, tls: true, mcp: true, mcp_tool: "t", req_body: "q", req_body_len: 1u64 }
+    let row: Vec<clickhouse.Value> = flow_row(f)
+    assert row.len() == 31u64
+    assert row[0] is clickhouse.Value.UInt { .. }
+    assert row[5] is clickhouse.Value.Str { .. }
+    assert row[9] is clickhouse.Value.UInt(1u64)
+    assert row[24] is clickhouse.Value.UInt(1u64)
+}

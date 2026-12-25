@@ -1,0 +1,66 @@
+namespace bloodprxy
+
+test "parse_authority handles host ports and IPv6 literals" {
+    let h1: Option<Authority> = parse_authority("example.test:8443", 80u16)
+    let a1: Authority = h1 ?? fail std.NotFound {}
+    assert a1.host == "example.test" && a1.port == 8443u16
+    let h2: Option<Authority> = parse_authority("example.test", 443u16)
+    let a2: Authority = h2 ?? fail std.NotFound {}
+    assert a2.host == "example.test" && a2.port == 443u16
+    let h3: Option<Authority> = parse_authority("[2001:db8::1]:9443", 443u16)
+    let a3: Authority = h3 ?? fail std.NotFound {}
+    assert a3.host == "2001:db8::1" && a3.port == 9443u16
+    assert host_for_header("2001:db8::1", 9443u16) == "[2001:db8::1]:9443"
+    assert parse_authority("bad:port", 80u16) is Option.None
+    assert parse_authority("host:0", 80u16) is Option.None
+}
+
+test "parse_absolute_target splits scheme host port and target" {
+    let t: TargetUrl = parse_absolute_target("http://example.test:8080/a?x=1") ?? fail std.NotFound {}
+    assert t.scheme == "http" && t.host == "example.test" && t.port == 8080u16 && t.path == "/a?x=1"
+    let t2: TargetUrl = parse_absolute_target("https://example.test") ?? fail std.NotFound {}
+    assert t2.scheme == "https" && t2.port == 443u16 && t2.path == "/"
+    let t3: TargetUrl = parse_absolute_target("http://example.test?q=1") ?? fail std.NotFound {}
+    assert t3.port == 80u16 && t3.path == "/?q=1"
+    assert parse_absolute_target("/relative") is Option.None
+}
+
+test "build_upstream_request rewrites hop-by-hop framing and keeps Host" {
+    let raw: str = "Host: example.test\r\nAccept: */*\r\nProxy-Connection: keep-alive\r\nConnection: keep-alive\r\nContent-Length: 99\r\nX-Test: ok\r\n"
+    let hello: Vec<u8> = std.bytes.of_str("hello")
+    let out: Vec<u8> = build_upstream_request("POST", "/submit", "example.test", raw, hello.view_of())
+    let text: str = std.text.from_utf8_slice(out.view_of()) ?? ""
+    assert text.starts_with("POST /submit HTTP/1.1\r\n")
+    assert text.contains("Host: example.test\r\n")
+    assert text.contains("X-Test: ok\r\n")
+    assert text.contains("Content-Length: 5\r\n")
+    assert text.contains("Connection: close\r\n")
+    assert !text.contains("Proxy-Connection")
+    assert text.ends_with("\r\n\r\nhello")
+}
+
+test "build_client_response_head drops connection headers and can force length" {
+    let raw: str = "Content-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: 2\r\nSet-Cookie: a=b\r\n"
+    let head: str = build_client_response_head(200u16, raw, 5u64)
+    assert head.starts_with("HTTP/1.1 200 OK\r\n")
+    assert head.contains("Set-Cookie: a=b\r\n")
+    assert head.contains("Content-Length: 5\r\n")
+    assert head.contains("Connection: close\r\n")
+    assert !head.contains("keep-alive")
+}
+
+test "parse_response_head detects framing and status" {
+    let raw: str = "HTTP/1.1 201 Created\r\nContent-Length: 7\r\nContent-Type: text/plain\r\n\r\n"
+    let p: RespHead = parse_response_head(raw, false) ?? fail std.NotFound {}
+    assert p.status == 201u16
+    assert p.framing is Framing.Sized { len: 7u64 }
+    let chunked: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let p2: RespHead = parse_response_head(chunked, false) ?? fail std.NotFound {}
+    assert p2.framing is Framing.Chunked
+    let until: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+    let p3: RespHead = parse_response_head(until, false) ?? fail std.NotFound {}
+    assert p3.framing is Framing.UntilClose
+    let head: str = "HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n"
+    let p4: RespHead = parse_response_head(head, true) ?? fail std.NotFound {}
+    assert p4.framing is Framing.Empty
+}

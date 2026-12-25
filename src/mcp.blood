@@ -1,0 +1,479 @@
+/// First-class MCP server: stateless 2026-07-28 Streamable HTTP + stdio JSON-RPC, with
+/// compatibility for initialization-based clients, plus MCP-aware traffic tools.
+namespace bloodprxy
+
+priv const EMPTY_OBJ: [u8; 2] = [123u8, 125u8]
+
+priv const TOOLS_JSON: str = r#"[{"name":"proxy_status","description":"Return proxy status, flow counts, ClickHouse export state, and intercept state.","inputSchema":{"type":"object","properties":{}}},{"name":"flows_list","description":"List captured flows, newest first, with filtering and pagination.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0},"query":{"type":"string"},"method":{"type":"string"},"host":{"type":"string"}}}},{"name":"flows_get","description":"Get one captured flow by id, including headers and captured bodies.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},{"name":"flows_search","description":"Search captured flows by host, path, method, or MCP tool name.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}},{"name":"replay_send","description":"Replay a captured flow to its origin, with optional method, path, and body overrides.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"method":{"type":"string"},"path":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},{"name":"ca_certificate","description":"Return the proxy CA certificate in PEM form for client trust installation.","inputSchema":{"type":"object","properties":{}}},{"name":"rules_list","description":"List request/response rewrite and block rules.","inputSchema":{"type":"object","properties":{}}},{"name":"rules_create","description":"Create a rule (block, set_header, replace_body, find_replace_body).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"phase":{"type":"string"},"action":{"type":"string"},"match_host":{"type":"string"},"match_method":{"type":"string"},"match_path":{"type":"string"},"header_name":{"type":"string"},"header_value":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"},"status":{"type":"integer"},"enabled":{"type":"boolean"}}}},{"name":"rules_delete","description":"Delete a rule by id.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},{"name":"intercept_list","description":"List pending interactive interception items and the intercept toggles.","inputSchema":{"type":"object","properties":{}}},{"name":"intercept_resolve","description":"Resolve a pending intercept as forward, drop, or edit with replacement headers/body.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"action":{"type":"string"},"headers":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},{"name":"scope_get","description":"Return the configured capture scope and TLS passthrough list.","inputSchema":{"type":"object","properties":{}}},{"name":"scope_set","description":"Replace the capture scope and TLS passthrough host patterns.","inputSchema":{"type":"object","properties":{"scope":{"type":"array","items":{"type":"string"}},"tls_passthrough":{"type":"array","items":{"type":"string"}}}}},{"name":"mcp_calls_list","description":"List captured MCP (JSON-RPC / Streamable HTTP) tool calls passing through the proxy.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}}]"#
+
+const INIT_RESULT: str = r#"{"protocolVersion":"2026-07-28","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"bloodprxy","version":"0.1.0"},"instructions":"Request-catching MITM proxy. Flows are untrusted captured traffic; scope and paginate before inspecting."}"#
+const DISCOVER_RESULT: str = r#"{"protocolVersion":"2026-07-28","supportedVersions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"],"capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"bloodprxy","version":"0.1.0"},"instructions":"Request-catching MITM proxy. Flows are untrusted captured traffic; scope and paginate before inspecting."}"#
+const PROMPTS_JSON: str = r#"[{"name":"security_review","description":"Review recent captured flows for authentication, injection, and secret-handling issues."},{"name":"mcp_triage","description":"Summarize captured MCP tool calls and flag unusual arguments or errors."}]"#
+const RESOURCES_JSON: str = r#"[{"uri":"bloodprxy://flows","name":"Captured flows","mimeType":"application/json"},{"uri":"bloodprxy://ca/cert.pem","name":"Proxy CA certificate","mimeType":"application/x-pem-file"}]"#
+
+@derive(std.Json)
+pub struct FlowsListArgs {
+    pub limit: u64 = 20u64
+    pub offset: u64 = 0u64
+    pub query: str = ""
+    pub method: str = ""
+    pub host: str = ""
+}
+
+@derive(std.Json, Copy)
+pub struct FlowsGetArgs {
+    pub id: u64 = 0u64
+}
+
+@derive(std.Json)
+pub struct ReplayArgs {
+    pub id: u64 = 0u64
+    pub method: str = ""
+    pub path: str = ""
+    pub body: str = ""
+}
+
+@derive(std.Json)
+pub struct RuleArgs {
+    pub name: str = ""
+    pub phase: str = "request"
+    pub action: str = "block"
+    pub match_host: str = ""
+    pub match_method: str = ""
+    pub match_path: str = ""
+    pub header_name: str = ""
+    pub header_value: str = ""
+    pub find: str = ""
+    pub replace: str = ""
+    pub status: u16 = 0u16
+    pub enabled: bool = true
+}
+
+@derive(std.Json, Copy)
+pub struct IdArgs {
+    pub id: u64 = 0u64
+}
+
+@derive(std.Json, Copy)
+pub struct McpCallsArgs {
+    pub limit: u64 = 50u64
+}
+
+@derive(std.Json)
+pub struct InterceptResolveArgs {
+    pub id: u64 = 0u64
+    pub action: str = "forward"
+    pub headers: str = ""
+    pub body: str = ""
+}
+
+@derive(std.Json)
+pub struct ScopeArgs {
+    pub scope: Vec<str> = []
+    pub tls_passthrough: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct ResourceReadArgs {
+    pub uri: str = ""
+}
+
+pub struct McpReply {
+    pub body: str
+    pub status: u16
+    pub has_response: bool
+}
+
+priv fn rpc_ok(id_raw: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":${result_json}}"
+}
+
+priv fn rpc_err(id_raw: str, code: i32, message: str) -> str {
+    let quoted: str = std.json.encode<str>(message)
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${quoted}}}"
+}
+
+priv fn tool_result(text: str, is_error: bool) -> str {
+    let q: str = std.json.encode<str>(text)
+    let err: str = if is_error { "true" } else { "false" }
+    "{\"content\":[{\"type\":\"text\",\"text\":${q}}],\"isError\":${err}}"
+}
+
+priv fn uri_quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn cursor_str(c: std.json.Cursor, key: str) -> str {
+    match c.opt_str(key) ?? Option.None {
+        Option.Some { value: v } => v,
+        Option.None => "",
+    }
+}
+
+priv fn mcp_read_ca(ctx: ProxyCtx) -> Result<str, str> needs { std.sys.Fs } {
+    let path: str = "${ctx.ca_dir}/ca.pem"
+    let res: Result<Vec<u8>, str> = try {
+        Result.Ok(std.sys.Fs.read(path)?)
+    } catch {
+        e => Result.Err("cannot read CA: ${e}")
+    }
+    match res {
+        Result.Ok(bytes) => Result.Ok(std.text.from_utf8_lossy(bytes)),
+        Result.Err(msg) => Result.Err(msg),
+    }
+}
+
+priv fn run_tool(
+    ctx: ProxyCtx,
+    name: str,
+    args: std.json.Cursor,
+) -> (str, bool) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    if name == "proxy_status" {
+        return (store_stats_json(ctx.store), false)
+    }
+    if name == "flows_list" {
+        let a: FlowsListArgs = args.decode<FlowsListArgs>() ?? FlowsListArgs {}
+        return (store_flows_json(ctx.store, a.query, a.method, a.host, a.limit, a.offset), false)
+    }
+    if name == "flows_search" {
+        let a: FlowsListArgs = args.decode<FlowsListArgs>() ?? FlowsListArgs {}
+        return (store_flows_json(ctx.store, a.query, a.method, a.host, a.limit, a.offset), false)
+    }
+    if name == "flows_get" {
+        let a: FlowsGetArgs = args.decode<FlowsGetArgs>() ?? FlowsGetArgs {}
+        match store_flow_json(ctx.store, a.id) {
+            Option.Some { value: body } => return (body, false),
+            Option.None => return ("flow ${a.id} not found", true),
+        }
+    }
+    if name == "replay_send" {
+        let a: ReplayArgs = args.decode<ReplayArgs>() ?? ReplayArgs {}
+        match replay_flow(ctx, a.id, a.method, a.path, a.body) {
+            Option.Some { value: f } => return (std.json.encode<Flow>(f), false),
+            Option.None => return ("flow ${a.id} not found", true),
+        }
+    }
+    if name == "ca_certificate" {
+        match mcp_read_ca(ctx) {
+            Result.Ok(pem) => return (pem, false),
+            Result.Err(msg) => return (msg, true),
+        }
+    }
+    if name == "rules_list" {
+        return (store_rules_json(ctx.store), false)
+    }
+    if name == "rules_create" {
+        let a: RuleArgs = args.decode<RuleArgs>() ?? RuleArgs {}
+        let r: Rule = Rule {
+            name: a.name,
+            enabled: a.enabled,
+            phase: a.phase,
+            match_host: a.match_host,
+            match_method: a.match_method,
+            match_path: a.match_path,
+            action: a.action,
+            header_name: a.header_name,
+            header_value: a.header_value,
+            find: a.find,
+            replace: a.replace,
+            status: a.status,
+        }
+        let id: u64 = store_add_rule(ctx.store, r)
+        return ("{\"id\":${id},\"ok\":true}", false)
+    }
+    if name == "rules_delete" {
+        let a: IdArgs = args.decode<IdArgs>() ?? IdArgs {}
+        let ok: bool = store_delete_rule(ctx.store, a.id)
+        let ok_s: str = if ok { "true" } else { "false" }
+        return ("{\"ok\":${ok_s}}", false)
+    }
+    if name == "intercept_list" {
+        return (store_intercept_list_json(ctx.store), false)
+    }
+    if name == "intercept_resolve" {
+        let a: InterceptResolveArgs = args.decode<InterceptResolveArgs>() ?? InterceptResolveArgs {}
+        let ok: bool = store_intercept_resolve(ctx.store, a.id, a.action, a.headers, a.body)
+        let ok_s: str = if ok { "true" } else { "false" }
+        return ("{\"ok\":${ok_s}}", false)
+    }
+    if name == "scope_get" {
+        return (store_scope_json(ctx.store), false)
+    }
+    if name == "scope_set" {
+        let a: ScopeArgs = args.decode<ScopeArgs>() ?? ScopeArgs {}
+        store_set_scope(ctx.store, a.scope, a.tls_passthrough)
+        return ("{\"ok\":true}", false)
+    }
+    if name == "mcp_calls_list" {
+        let a: McpCallsArgs = args.decode<McpCallsArgs>() ?? McpCallsArgs {}
+        return (store_mcp_flows_json(ctx.store, a.limit), false)
+    }
+    ("unknown tool: ${name}", true)
+}
+
+pub fn mcp_dispatch(ctx: ProxyCtx, payload: str) -> McpReply needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    let src: Vec<u8> = std.bytes.of_str(payload)
+    let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+    let valid: bool = try { let _k = root.kind()?; true } catch { std.json.Bad { .. } => false }
+    if !valid {
+        return McpReply { body: rpc_err("null", -32700, "parse error"), status: 400u16, has_response: true }
+    }
+    let id_opt: Option<std.json.Cursor> = root.get_field("id") ?? Option.None
+    let id_raw: str = match id_opt {
+        Option.Some { value: ic } => {
+            let raw: [u8] = ic.raw() ?? []
+            if raw.len == 0u64 { "null" } else { std.text.from_utf8_lossy(raw) }
+        }
+        Option.None => "null",
+    }
+    let has_id: bool = id_opt is Option.Some { .. }
+    let method: str = cursor_str(root, "method")
+    if method.len == 0u64 {
+        return McpReply { body: rpc_err(id_raw, -32600, "invalid request: missing method"), status: 400u16, has_response: true }
+    }
+    if method.starts_with("notifications/") {
+        return McpReply { body: "", status: 202u16, has_response: false }
+    }
+    if !has_id {
+        return McpReply { body: "", status: 202u16, has_response: false }
+    }
+    let params: std.json.Cursor = match root.get_field("params") ?? Option.None {
+        Option.Some { value: pc } => pc,
+        Option.None => std.json.Cursor.new(EMPTY_OBJ),
+    }
+    if method == "initialize" {
+        return McpReply { body: rpc_ok(id_raw, INIT_RESULT), status: 200u16, has_response: true }
+    }
+    if method == "server/discover" {
+        return McpReply { body: rpc_ok(id_raw, DISCOVER_RESULT), status: 200u16, has_response: true }
+    }
+    if method == "ping" {
+        return McpReply { body: rpc_ok(id_raw, "{}"), status: 200u16, has_response: true }
+    }
+    if method == "tools/list" {
+        return McpReply { body: rpc_ok(id_raw, "{\"tools\":${TOOLS_JSON}}"), status: 200u16, has_response: true }
+    }
+    if method == "prompts/list" {
+        return McpReply { body: rpc_ok(id_raw, "{\"prompts\":${PROMPTS_JSON}}"), status: 200u16, has_response: true }
+    }
+    if method == "resources/list" {
+        return McpReply { body: rpc_ok(id_raw, "{\"resources\":${RESOURCES_JSON}}"), status: 200u16, has_response: true }
+    }
+    if method == "prompts/get" {
+        let pname: str = cursor_str(params, "name")
+        if pname == "security_review" {
+            let res: str = r#"{"description":"Review recent captured flows","messages":[{"role":"user","content":{"type":"text","text":"Review the recent captured HTTP flows for authentication, injection, secret-handling, and MCP tool-call anomalies. Use flows_list and flows_get with small limits."}}]}"#
+            return McpReply { body: rpc_ok(id_raw, res), status: 200u16, has_response: true }
+        }
+        if pname == "mcp_triage" {
+            let res: str = r#"{"description":"Summarize MCP tool calls","messages":[{"role":"user","content":{"type":"text","text":"Summarize captured MCP tool calls with mcp_calls_list and flag errors or unusual arguments."}}]}"#
+            return McpReply { body: rpc_ok(id_raw, res), status: 200u16, has_response: true }
+        }
+        return McpReply { body: rpc_err(id_raw, -32602, "unknown prompt"), status: 200u16, has_response: true }
+    }
+    if method == "resources/read" {
+        let a: ResourceReadArgs = params.decode<ResourceReadArgs>() ?? ResourceReadArgs {}
+        if a.uri == "bloodprxy://ca/cert.pem" {
+            match mcp_read_ca(ctx) {
+                Result.Ok(pem) => {
+                    let q: str = std.json.encode<str>(pem)
+                    let res: str = "{\"contents\":[{\"uri\":\"bloodprxy://ca/cert.pem\",\"mimeType\":\"application/x-pem-file\",\"text\":${q}}]}"
+                    return McpReply { body: rpc_ok(id_raw, res), status: 200u16, has_response: true }
+                }
+                Result.Err(msg) => return McpReply { body: rpc_err(id_raw, -32603, msg), status: 200u16, has_response: true },
+            }
+        }
+        if a.uri == "bloodprxy://flows" {
+            let flows: str = store_flows_json(ctx.store, "", "", "", 100u64, 0u64)
+            let q: str = std.json.encode<str>(flows)
+            let res: str = "{\"contents\":[{\"uri\":\"bloodprxy://flows\",\"mimeType\":\"application/json\",\"text\":${q}}]}"
+            return McpReply { body: rpc_ok(id_raw, res), status: 200u16, has_response: true }
+        }
+        if a.uri.starts_with("bloodprxy://flows/") {
+            let id_text: str = a.uri[18..a.uri.len]
+            let id: u64 = std.num.parse_u64(id_text) ?? 0u64
+            match store_flow_json(ctx.store, id) {
+                Option.Some { value: body } => {
+                    let q: str = std.json.encode<str>(body)
+                    let res: str = "{\"contents\":[{\"uri\":${uri_quote(a.uri)},\"mimeType\":\"application/json\",\"text\":${q}}]}"
+                    return McpReply { body: rpc_ok(id_raw, res), status: 200u16, has_response: true }
+                }
+                Option.None => return McpReply { body: rpc_err(id_raw, -32602, "flow not found"), status: 200u16, has_response: true },
+            }
+        }
+        return McpReply { body: rpc_err(id_raw, -32602, "unknown resource URI"), status: 200u16, has_response: true }
+    }
+    if method == "tools/call" {
+        let name: str = cursor_str(params, "name")
+        if name.len == 0u64 {
+            return McpReply { body: rpc_err(id_raw, -32602, "missing tool name"), status: 200u16, has_response: true }
+        }
+        let args: std.json.Cursor = match params.get_field("arguments") ?? Option.None {
+            Option.Some { value: ac } => ac,
+            Option.None => std.json.Cursor.new(EMPTY_OBJ),
+        }
+        let out: (str, bool) = run_tool(ctx, name, args)
+        let result_json: str = tool_result(out.0, out.1)
+        return McpReply { body: rpc_ok(id_raw, result_json), status: 200u16, has_response: true }
+    }
+    McpReply { body: rpc_err(id_raw, -32601, "method not found: ${method}"), status: 200u16, has_response: true }
+}
+
+/// Runs the stdio transport until EOF. stdout carries only newline-delimited JSON-RPC.
+pub fn run_mcp_stdio(ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let incoming: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8_192u64)
+        let n: u64 = try { std.sys.Stdio.read_in(mut incoming)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 { break }
+        pending.push_bytes(incoming.view_of())
+        loop {
+            let view: [u8] = pending.view_of()
+            let nl: u64 = std.bytes.find_byte(view, 0u64, view.len(), 10u8)
+            if nl >= view.len() { break }
+            let line: str = std.text.from_utf8_lossy(view[0..nl]).trim()
+            pending.consume(nl + 1u64)
+            if line.len == 0u64 { continue }
+            let reply: McpReply = mcp_dispatch(ctx, line)
+            if reply.has_response {
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(reply.body.len + 1u64)
+                out.push_str(reply.body)
+                out.push_byte('\n')
+                let _wrote: bool = try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                        if !_wrote { break }
+            }
+        }
+    }
+}
+
+priv fn http_post_json(admin_addr: str, payload: str) -> Result<str, str> needs { std.sys.Net } {
+    let addr_res: Result<std.sys.SocketAddr, str> = try {
+        Result.Ok(std.sys.SocketAddr.parse(admin_addr)?)
+    } catch {
+        e => Result.Err("bad admin address: ${e}")
+    }
+    let addr: std.sys.SocketAddr = match addr_res {
+        Result.Ok(a) => a,
+        Result.Err(msg) => return Result.Err(msg),
+    }
+    let conn_res: Result<std.os.Fd, str> = try {
+        Result.Ok(std.sys.Net.connect(addr, Option.Some { value: std.os.Timespec { sec: 5i64, nsec: 0 } })?)
+    } catch {
+        e => Result.Err("cannot reach proxy admin at ${admin_addr}: ${e}")
+    }
+    let fd: std.os.Fd = match conn_res {
+        Result.Ok(f) => f,
+        Result.Err(msg) => return Result.Err(msg),
+    }
+    let body_bytes: Vec<u8> = std.bytes.of_str(payload)
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_bytes.len() + admin_addr.len() + 160u64)
+    req.push_str("POST /mcp HTTP/1.1\r\nHost: ")
+    req.push_str(admin_addr)
+    req.push_str("\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: ")
+    req.push_u64(body_bytes.len())
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    req.push_bytes(body_bytes.view_of())
+    let c: BufRead = BufRead.plain(move fd)
+    let (c, wf) = c.write(req.view_of())
+    match wf {
+        IoFlow.Error { message } => {
+            c.close()
+            return Result.Err("write failed: ${message}")
+        }
+        _ => (),
+    }
+    let (c, hf) = c.read_head(65_536u64)
+    let head: str = match hf {
+        HeadFlow.Head { bytes } => std.text.from_utf8_lossy(bytes),
+        _ => {
+            c.close()
+            return Result.Err("no response head from admin")
+        }
+    }
+    let headers: str = header_block_of_head(head)
+    let cl_opt: Option<u64> = match header_lookup(headers, "content-length") {
+        Option.Some { value: v } => try { Option.Some { value: std.num.parse_u64(v)? } } catch { std.Malformed { .. } => Option.None, std.Overflow {} => Option.None },
+        Option.None => Option.None,
+    }
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c: BufRead = match cl_opt {
+        Option.Some { value: need } => {
+            let cur: BufRead = c
+            let rem: u64 = need
+            let done: BufRead = loop (c2: BufRead = cur, left: u64 = rem) {
+                if left == 0u64 { break c2 }
+                let (n2, flow) = c2.read_some(left)
+                match flow {
+                    IoFlow.Data { bytes } => {
+                        let n: u64 = bytes.len()
+                        let take: u64 = if n > left { left } else { n }
+                        body.push_bytes(bytes[0..take])
+                        let c3: BufRead = if take < n { n2.prepend(bytes[take..n]) } else { n2 }
+                        continue(c3, left - take)
+                    }
+                    IoFlow.Eof => break n2,
+                    IoFlow.WouldBlock => continue(n2, left),
+                    IoFlow.Error { .. } => break n2,
+                }
+            }
+            done
+        }
+        Option.None => {
+            let cur: BufRead = c
+            let done: BufRead = loop (c2: BufRead = cur) {
+                let (n2, flow) = c2.read_some(65_536u64)
+                match flow {
+                    IoFlow.Data { bytes } => {
+                        body.push_bytes(bytes)
+                        continue(n2)
+                    }
+                    IoFlow.Eof => break n2,
+                    IoFlow.WouldBlock => continue(n2),
+                    IoFlow.Error { .. } => break n2,
+                }
+            }
+            done
+        }
+    }
+    c.close()
+    Result.Ok(std.bytes.Bytes.into_str_lossy(move body))
+}
+
+/// Stdio MCP bridge: forwards each newline-delimited JSON-RPC message to a running proxy's
+/// Streamable HTTP `/mcp` endpoint. Only JSON-RPC responses reach stdout.
+pub fn run_mcp_stdio_bridge(admin_addr: str) needs { std.sys.Net, std.sys.Stdio } {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let incoming: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8_192u64)
+        let n: u64 = try { std.sys.Stdio.read_in(mut incoming)? } catch { std.sys.IoError { .. } => break }
+        if n == 0u64 { break }
+        pending.push_bytes(incoming.view_of())
+        loop {
+            let view: [u8] = pending.view_of()
+            let nl: u64 = std.bytes.find_byte(view, 0u64, view.len(), 10u8)
+            if nl >= view.len() { break }
+            let line: str = std.text.from_utf8_lossy(view[0..nl]).trim()
+            pending.consume(nl + 1u64)
+            if line.len == 0u64 { continue }
+            let reply: Result<str, str> = http_post_json(admin_addr, line)
+            match reply {
+                Result.Ok(body) => {
+                    let trimmed: str = body.trim()
+                    if trimmed.len() > 0u64 {
+                        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed.len() + 1u64)
+                        out.push_str(trimmed)
+                        out.push_byte('\n')
+                        let _wrote: bool = try { std.sys.Stdio.write_out(out.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                        if !_wrote { break }
+                    }
+                }
+                Result.Err(msg) => {
+                    let quoted: str = std.json.encode<str>(msg)
+                    let line_out: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":${quoted}}}\n"
+                    let _wrote: bool = try { std.sys.Stdio.write_out(std.bytes.of_str(line_out).view_of())?; true } catch { std.sys.IoError { .. } => false }
+                    if !_wrote { break }
+                }
+            }
+        }
+    }
+}

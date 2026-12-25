@@ -1,0 +1,765 @@
+/// HTTP/1.1 forward proxy, CONNECT MITM, response relay, and capture integration.
+namespace bloodprxy
+
+pub struct ProxyCtx {
+    pub store: std.sync.Shared<std.sync.Mutex<FlowStore>>,
+    pub ca_dir: str,
+    pub log_path: str,
+    pub upstream_ca_path: str,
+}
+
+@derive(Eq, Show)
+pub enum ReqRead {
+    Ok { head: http.RequestHead, raw: str, target: str },
+    Eof,
+    Error { message: str },
+}
+
+pub linear enum UpstreamResult {
+    Open { br: BufRead },
+    Failed { message: str },
+}
+
+pub linear enum ConnectResult {
+    Ok { fd: std.os.Fd },
+    Err { message: str },
+}
+
+pub fn read_request_head(move c: BufRead) -> (BufRead, ReqRead) needs { std.sys.Net } {
+    let (next, hf) = c.read_head(65_536u64)
+    match hf {
+        HeadFlow.Head { bytes } => {
+            let raw: str = std.text.from_utf8_lossy(bytes)
+            let parsed: Result<http.RequestHead, str> = try {
+                let h: http.RequestHead = http.parse_head(bytes, bytes.len())?
+                Result.Ok(h)
+            } catch {
+                _ => Result.Err("malformed request head")
+            }
+            match parsed {
+                Result.Err(msg) => (next, ReqRead.Error { message: msg }),
+                Result.Ok(head) => {
+                    let off: u64 = head.target.off.to_u64()
+                    let len: u64 = head.target.len.to_u64()
+                    let target: str = std.text.from_utf8_lossy(bytes[off..off + len])
+                    (next, ReqRead.Ok { head: head, raw: raw, target: target })
+                }
+            }
+        }
+        HeadFlow.Eof => (next, ReqRead.Eof),
+        HeadFlow.TooLarge => (next, ReqRead.Error { message: "request head too large" }),
+        HeadFlow.Error { message } => (next, ReqRead.Error { message: message }),
+    }
+}
+
+priv fn wait_intercept(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, id: u64) -> InterceptResolution needs { std.sys.Clock } {
+    loop {
+        match store_intercept_poll(store, id) {
+            Option.Some { value: r } => break r,
+            Option.None => {
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+        }
+    }
+}
+
+priv fn finish_flow(ctx: ProxyCtx, flow: Flow) -> Flow needs { std.sys.Clock, std.sys.Fs } {
+    let f: Flow = flow_clone(flow)
+    let now: u64 = now_ms()
+    if now > f.started_ms { f.duration_ms = now - f.started_ms }
+    match mcp_meta(f.req_headers.clone(), f.req_body.clone(), f.resp_headers.clone()) {
+        Option.Some { value: meta } => {
+            f.mcp = true
+            f.mcp_method = meta.method
+            f.mcp_tool = meta.tool
+        }
+        Option.None => (),
+    }
+    if !store_scope_allowed(ctx.store, f.host) {
+        return f
+    }
+    let id: u64 = store_add_flow(ctx.store, f)
+    f.id = id
+    let _logged: bool = append_flow_log(ctx.log_path, flow_clone(f))
+    f
+}
+
+priv fn reply_then_close(move c: BufRead, bytes: Vec<u8>) needs { std.sys.Net } {
+    let (next, wf) = c.write(bytes.view_of())
+    let _ = wf
+    next.close_graceful()
+}
+
+priv fn close_pair(move c: BufRead, move u: BufRead) needs { std.sys.Net } {
+    c.close_graceful()
+    u.close()
+}
+
+priv fn fail_with_response(move client: BufRead, ctx: ProxyCtx, flow: Flow, status: u16, message: str) -> Flow needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let f: Flow = flow_clone(flow)
+    let resp: Vec<u8> = build_synthetic_response(status, "text/plain", "${message}\n")
+    reply_then_close(client, resp)
+    f.status = status
+    f.error = message.clone()
+    finish_flow(ctx, f)
+}
+
+priv fn connect_tcp(host: str, port: u16) -> ConnectResult needs { std.sys.Dns, std.sys.Net } {
+    let bare: str = unbracket_host(host)
+    let addrs_res: Result<Vec<str>, str> = try {
+        Result.Ok(std.sys.Dns.resolve(bare)?)
+    } catch {
+        _ => Result.Err("DNS lookup failed for ${bare}")
+    }
+    match addrs_res {
+        Result.Err(msg) => return ConnectResult.Err { message: msg },
+        Result.Ok(addrs) => {
+            for ip in addrs {
+                let addr_res: Result<std.sys.SocketAddr, str> = try {
+                    let a: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(ip, port)?
+                    Result.Ok(a)
+                } catch {
+                    _ => Result.Err("bad address")
+                }
+                match addr_res {
+                    Result.Ok(addr) => {
+                        let conn_res: Result<std.os.Fd, str> = try {
+                            let fd: std.os.Fd = std.sys.Net.connect(addr, Option.Some { value: std.os.Timespec { sec: 10i64, nsec: 0 } })?
+                            Result.Ok(fd)
+                        } catch {
+                            e => Result.Err(std.text.show(e))
+                        }
+                        match conn_res {
+                            Result.Ok(fd) => return ConnectResult.Ok { fd: fd },
+                            Result.Err(_) => continue,
+                        }
+                    }
+                    Result.Err(_) => continue,
+                }
+            }
+            return ConnectResult.Err { message: "connect failed for ${bare}:${port}" }
+        }
+    }
+}
+
+priv fn load_roots(path: str) -> Result<tls.TrustStore, str> needs { std.sys.Fs, std.sys.TlsRoots } {
+    if path.len > 0u64 {
+        let data_res: Result<Vec<u8>, str> = try {
+            Result.Ok(std.sys.Fs.read(path)?)
+        } catch {
+            e => Result.Err("cannot read upstream CA: ${e}")
+        }
+        match data_res {
+            Result.Err(msg) => return Result.Err(msg),
+            Result.Ok(data) => {
+                let store_res: Result<tls.TrustStore, str> = try {
+                    Result.Ok(tls.TrustStore.from_pem(data.view_of())?)
+                } catch {
+                    e => Result.Err("invalid upstream CA: ${e}")
+                }
+                match store_res {
+                    Result.Ok(store) => return Result.Ok(store),
+                    Result.Err(msg) => return Result.Err(msg),
+                }
+            }
+        }
+    }
+    let sys_res: Result<tls.TrustStore, str> = try {
+        Result.Ok(tls.TrustStore.system()?)
+    } catch {
+        e => Result.Err("cannot load system trust roots: ${e}")
+    }
+    sys_res
+}
+
+pub fn open_upstream(host: str, port: u16, use_tls: bool, upstream_ca_path: str) -> UpstreamResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Clock } {
+    let fd: std.os.Fd = match connect_tcp(host, port) {
+        ConnectResult.Ok { fd } => fd,
+        ConnectResult.Err { message } => return UpstreamResult.Failed { message: message },
+    }
+    if !use_tls { return UpstreamResult.Open { br: BufRead.plain(move fd) } }
+    let roots_res: Result<tls.TrustStore, str> = load_roots(upstream_ca_path)
+    match roots_res {
+        Result.Err(msg) => {
+            std.sys.Net.close_quiet(move fd)
+            UpstreamResult.Failed { message: msg }
+        }
+        Result.Ok(roots) => {
+            let est_res: Result<TlsEstablished, ConnError> = try {
+                Result.Ok(tls_connect(move fd, unbracket_host(host), roots, std.bytes.Bytes.new(), std.sys.Clock.wall())?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match est_res {
+                Result.Ok(est) => UpstreamResult.Open { br: BufRead.from_established(est) },
+                Result.Err(e) => UpstreamResult.Failed { message: std.text.show(e) },
+            }
+        }
+    }
+}
+
+priv fn respond_buffered(
+    move client: BufRead,
+    move upstream: BufRead,
+    ctx: ProxyCtx,
+    flow: Flow,
+    resp_head: RespHead,
+    method: str,
+    host: str,
+    target: str,
+) -> Flow needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let f: Flow = flow_clone(flow)
+    let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
+    let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
+    let (up2, rb) = read_full_body(upstream, resp_head.framing, BUFFER_BODY_CAP)
+    up2.close()
+    match rb {
+        BodyOutcome.Error { message } => {
+            fail_with_response(client, ctx, f, 502u16, "response buffering failed: ${message}")
+        }
+        BodyOutcome.Ok { body: rbody, total: _total, truncated } => {
+            let rtext: str = std.text.from_utf8_lossy(rbody)
+            let rout: RuleOutcome = apply_rules(resp_rules, resp_head.headers.clone(), rtext.clone(), resp_head.status)
+            let final_status: u16 = rout.status
+            let final_headers: str = rout.headers.clone()
+            let final_body: str = rout.body.clone()
+            let matched: str = rout.matched.clone()
+            f.status = final_status
+            f.resp_headers = final_headers.clone()
+            f.resp_body = final_body.clone()
+            f.resp_body_len = final_body.len
+            f.resp_truncated = truncated
+            if matched.len > 0u64 { f.matched_rule = matched }
+            if intercept_resp {
+                let item: InterceptItem = InterceptItem {
+                    phase: "response",
+                    method: method.clone(),
+                    host: host.clone(),
+                    path: target.clone(),
+                    status: final_status,
+                    headers: final_headers.clone(),
+                    body: final_body.clone(),
+                    created_ms: now_ms(),
+                }
+                let iid: u64 = store_intercept_create(ctx.store, item)
+                let res: InterceptResolution = wait_intercept(ctx.store, iid)
+                match res.action {
+                    "drop" => {
+                        return fail_with_response(client, ctx, f, 403u16, "response dropped in intercept")
+                    }
+                    "edit" => {
+                        f.resp_headers = res.headers.clone()
+                        f.resp_body = res.body.clone()
+                        f.resp_body_len = res.body.len
+                        f.matched_rule = "intercept"
+                        let head_str: str = build_client_response_head(final_status, res.headers.clone(), res.body.len)
+                        let out_bytes: Vec<u8> = std.bytes.of_str("${head_str}${res.body}")
+                        let (c2, wf) = client.write(out_bytes.view_of())
+                        let _ = wf
+                        c2.close_graceful()
+                        return finish_flow(ctx, f)
+                    }
+                    _ => (),
+                }
+            }
+            let head_str: str = build_client_response_head(final_status, final_headers.clone(), final_body.len)
+            let out_bytes: Vec<u8> = std.bytes.of_str("${head_str}${final_body}")
+            let (c2, wf) = client.write(out_bytes.view_of())
+            let _ = wf
+            c2.close_graceful()
+            finish_flow(ctx, f)
+        }
+    }
+}
+
+priv fn respond_streaming(
+    move client: BufRead,
+    move upstream: BufRead,
+    ctx: ProxyCtx,
+    flow: Flow,
+    resp_head: RespHead,
+    is_sse: bool,
+    is_ws: bool,
+) -> Flow needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let f: Flow = flow_clone(flow)
+    let head_str: str = build_client_response_head(resp_head.status, resp_head.headers.clone(), 0u64)
+    let head_bytes: Vec<u8> = std.bytes.of_str(head_str)
+    let (c2, wf) = client.write(head_bytes.view_of())
+    match wf {
+        IoFlow.Error { message } => {
+            close_pair(c2, upstream)
+            f.error = message
+            return finish_flow(ctx, f)
+        }
+        _ => {
+            let relay: RelayResult = relay_body_and_close(c2, upstream, resp_head.framing, CAPTURE_CAP)
+            f.resp_body = std.text.from_utf8_lossy(relay.body)
+            f.resp_body_len = relay.total
+            f.resp_truncated = relay.truncated
+            f.error = relay.error.clone()
+            f.kind = if is_sse { "sse" } else if is_ws { "ws" } else { "http" }
+            finish_flow(ctx, f)
+        }
+    }
+}
+
+pub fn exchange_http(
+    move client: BufRead,
+    ctx: ProxyCtx,
+    scheme: str,
+    host: str,
+    port: u16,
+    target: str,
+    head: http.RequestHead,
+    raw_head: str,
+    method: str,
+    alpn: str,
+    secured: bool,
+    parent_id: u64,
+    source: str,
+) -> Flow needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let started: u64 = now_ms()
+    let req_line_end: u64 = find_request_line_end(raw_head)
+    let request_line: str = raw_head[0..req_line_end].trim().clone()
+    let headers: str = header_block_of_head(raw_head)
+    let req_ct: str = header_lookup(headers, "content-type") ?? ""
+    let flow: Flow = Flow {
+        started_ms: started,
+        method: method.clone(),
+        scheme: scheme.clone(),
+        host: host.clone(),
+        port: port,
+        path: target.clone(),
+        protocol: "http/1.1",
+        tls: secured,
+        alpn: alpn.clone(),
+        req_headers: headers.clone(),
+        request_line: request_line,
+        req_content_type: req_ct.clone(),
+        source: source.clone(),
+        parent_id: parent_id,
+    }
+    let (client, body_out) = read_request_body(client, head.chunked, head.content_length, CAPTURE_CAP)
+    let body_bytes: Vec<u8> = match body_out {
+        BodyOutcome.Error { message } => {
+            return fail_with_response(client, ctx, flow, 400u16, "bad request body: ${message}")
+        }
+        BodyOutcome.Ok { body, total, truncated } => {
+            flow.req_body = std.text.from_utf8_lossy(body)
+            flow.req_body_len = total
+            flow.req_truncated = truncated
+            body
+        }
+    }
+    let hdrs0: str = headers.clone()
+    let body_text0: str = std.text.from_utf8_lossy(body_bytes.view_of())
+    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host, method, target)
+    let hdrs: str = hdrs0
+    let body: Vec<u8> = body_bytes
+    let body_text: str = body_text0
+    if req_rules.len() > 0u64 {
+        let out: RuleOutcome = apply_rules(req_rules, hdrs.clone(), body_text.clone(), 0u16)
+        if out.blocked {
+            let resp: Vec<u8> = build_synthetic_response(out.status, "text/plain", out.body.clone())
+            reply_then_close(client, resp)
+            flow.status = out.status
+            flow.resp_headers = "Content-Type: text/plain"
+            flow.resp_body = out.body.clone()
+            flow.resp_body_len = out.body.len()
+            flow.error = "blocked by rule ${out.matched}"
+            flow.matched_rule = out.matched.clone()
+            return finish_flow(ctx, flow)
+        }
+        hdrs = out.headers.clone()
+        body_text = out.body.clone()
+        body = std.bytes.of_str(out.body.clone())
+        flow.req_headers = hdrs.clone()
+        flow.req_body = body_text.clone()
+        flow.req_body_len = body.len()
+        flow.matched_rule = out.matched.clone()
+    }
+    if store_intercept_enabled(ctx.store, "request") {
+        let item: InterceptItem = InterceptItem {
+            phase: "request",
+            method: method.clone(),
+            host: host.clone(),
+            path: target.clone(),
+            status: 0u16,
+            headers: hdrs.clone(),
+            body: body_text.clone(),
+            created_ms: now_ms(),
+        }
+        let iid: u64 = store_intercept_create(ctx.store, item)
+        let res: InterceptResolution = wait_intercept(ctx.store, iid)
+        match res.action {
+            "drop" => {
+                flow.matched_rule = "intercept"
+                return fail_with_response(client, ctx, flow, 403u16, "dropped by interceptor")
+            }
+            "edit" => {
+                hdrs = res.headers.clone()
+                body_text = res.body.clone()
+                body = std.bytes.of_str(res.body.clone())
+                flow.req_headers = hdrs.clone()
+                flow.req_body = body_text.clone()
+                flow.req_body_len = body.len()
+                flow.matched_rule = "intercept"
+            }
+            _ => (),
+        }
+    }
+    let host_header: str = header_lookup(hdrs, "host") ?? host_for_header(host, port)
+    let upgrade_req: bool = header_lookup(hdrs, "upgrade") is Option.Some { .. }
+    let upstream_bytes: Vec<u8> = build_upstream_request(method, target, host_header, hdrs, body.view_of())
+    let opened: UpstreamResult = open_upstream(host, port, scheme == "https", ctx.upstream_ca_path)
+    match opened {
+        UpstreamResult.Failed { message } => {
+            fail_with_response(client, ctx, flow, 502u16, "upstream error: ${message}")
+        }
+        UpstreamResult.Open { br: upstream } => {
+            let (upstream, wf) = upstream.write(upstream_bytes.view_of())
+            match wf {
+                IoFlow.Error { message } => {
+                    close_pair(client, upstream)
+                    flow.status = 502u16
+                    flow.error = "upstream write failed: ${message}"
+                    finish_flow(ctx, flow)
+                }
+                _ => {
+                    let is_head: bool = method == "HEAD"
+                    let (upstream, rr) = read_response_head(upstream, is_head)
+                    match rr {
+                        RespRead.Eof => {
+                            close_pair(client, upstream)
+                            flow.status = 502u16
+                            flow.error = "upstream closed without response"
+                            finish_flow(ctx, flow)
+                        }
+                        RespRead.Error { message } => {
+                            close_pair(client, upstream)
+                            flow.status = 502u16
+                            flow.error = message
+                            finish_flow(ctx, flow)
+                        }
+                        RespRead.Ok { head: resp_head, raw: resp_raw } => {
+                            flow.status = resp_head.status
+                            flow.resp_headers = resp_head.headers.clone()
+                            flow.resp_content_type = header_lookup(resp_head.headers, "content-type") ?? ""
+                            let is_sse: bool = headers_contain_type(resp_head.headers, "text/event-stream")
+                            let is_ws: bool = upgrade_req || resp_head.status == 101u16
+                            if resp_head.status == 101u16 {
+                                let (c2, wf2) = client.write(std.bytes.of_str(resp_raw.clone()).view_of())
+                                match wf2 {
+                                    IoFlow.Error { message } => {
+                                        close_pair(c2, upstream)
+                                        flow.error = message
+                                        finish_flow(ctx, flow)
+                                    }
+                                    _ => {
+                                        let tr: TunnelResult = relay_tunnel(c2, upstream, is_ws)
+                                        flow.kind = "ws"
+                                        flow.resp_body = tr.frames.clone()
+                                        flow.resp_body_len = tr.client_bytes + tr.upstream_bytes
+                                        flow.error = tr.error.clone()
+                                        finish_flow(ctx, flow)
+                                    }
+                                }
+                            } else {
+                                let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
+                                let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
+                                if resp_rules.len() > 0u64 || intercept_resp {
+                                    respond_buffered(client, upstream, ctx, flow, resp_head, method, host, target)
+                                } else {
+                                    respond_streaming(client, upstream, ctx, flow, resp_head, is_sse, is_ws)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn handle_connect(
+    move client: BufRead,
+    ctx: ProxyCtx,
+    auth: Authority,
+    raw_head: str,
+    alpn_hint: str,
+) -> Flow needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let started: u64 = now_ms()
+    let headers: str = header_block_of_head(raw_head)
+    let flow: Flow = Flow {
+        started_ms: started,
+        method: "CONNECT",
+        scheme: "https",
+        host: auth.host.clone(),
+        port: auth.port,
+        path: "",
+        protocol: "http/1.1",
+        tls: true,
+        req_headers: headers.clone(),
+        request_line: "CONNECT ${auth.host}:${auth.port} HTTP/1.1",
+        kind: "connect",
+    }
+    if store_tls_passthrough(ctx.store, auth.host) {
+        let opened: UpstreamResult = open_upstream(auth.host, auth.port, false, ctx.upstream_ca_path)
+        match opened {
+            UpstreamResult.Failed { message } => {
+                return fail_with_response(client, ctx, flow, 502u16, "CONNECT upstream error: ${message}")
+            }
+            UpstreamResult.Open { br: upstream } => {
+                let est: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 Connection Established\r\nProxy-Agent: bloodprxy/0.1\r\n\r\n")
+                let (c2, wf) = client.write(est.view_of())
+                match wf {
+                    IoFlow.Error { message } => {
+                        close_pair(c2, upstream)
+                        flow.error = message
+                        return finish_flow(ctx, flow)
+                    }
+                    _ => {
+                        let tr: TunnelResult = relay_tunnel(c2, upstream, false)
+                        flow.status = 200u16
+                        flow.resp_body_len = tr.client_bytes + tr.upstream_bytes
+                        flow.error = tr.error.clone()
+                        return finish_flow(ctx, flow)
+                    }
+                }
+            }
+        }
+    }
+    let ca_res: Result<CaAuthority, CaError> = try { Result.Ok(load_ca(ctx.ca_dir)?) } catch { e => Result.Err(e) }
+    let ca: CaAuthority = match ca_res {
+        Result.Ok(c) => c,
+        Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "CA load failed: ${e}"),
+    }
+    let leaf_res: Result<LeafCert, CaError> = try { Result.Ok(ca.mint_leaf(auth.host, std.sys.Clock.wall(), 30u64)?) } catch { e => Result.Err(e) }
+    let leaf: LeafCert = match leaf_res {
+        Result.Ok(l) => l,
+        Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "leaf mint failed: ${e}"),
+    }
+    let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try { Result.Ok(leaf.identity()?) } catch { e => Result.Err(e) }
+    let identity: tls.ServerIdentity = match id_res {
+        Result.Ok(id) => id,
+        Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "leaf identity failed: ${e}"),
+    }
+    let est_resp: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 Connection Established\r\nProxy-Agent: bloodprxy/0.1\r\n\r\n")
+    let (c2, wf) = client.write(est_resp.view_of())
+    match wf {
+        IoFlow.Error { message } => {
+            c2.close_graceful()
+            identity.wipe()
+            flow.error = "TLS handshake failed: ${message}"
+            return finish_flow(ctx, flow)
+        }
+        _ => {
+            let (cfd, leftover) = c2.into_plain_parts()
+            let tls_res: Result<TlsEstablished, ConnError> = try {
+                Result.Ok(tls_accept(cfd, identity, leftover)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match tls_res {
+                Result.Err(e) => {
+                    flow.error = "TLS handshake failed: ${e}"
+                    finish_flow(ctx, flow)
+                }
+                Result.Ok(est) => {
+                    let alpn: str = "http/1.1"
+                    let tls_client: BufRead = BufRead.from_established(est)
+                    let (tls_client, rr) = read_request_head(tls_client)
+                    match rr {
+                        ReqRead.Eof => {
+                            tls_client.close_graceful()
+                            flow.error = "client closed after CONNECT"
+                            finish_flow(ctx, flow)
+                        }
+                        ReqRead.Error { message } => {
+                            tls_client.close_graceful()
+                            flow.error = message
+                            finish_flow(ctx, flow)
+                        }
+                        ReqRead.Ok { head, raw, target } => {
+                            let method: str = http.method_name(head.method).clone()
+                            exchange_http(tls_client, ctx, "https", auth.host, auth.port, target, head, raw, method, alpn, true, 0u64, "proxy")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let (c, rr) = read_request_head(client)
+    match rr {
+        ReqRead.Eof => c.close(),
+        ReqRead.Error { message } => {
+            let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad request: ${message}\n")
+            reply_then_close(c, resp)
+        }
+        ReqRead.Ok { head, raw, target } => {
+            let method: str = http.method_name(head.method).clone()
+            if method == "CONNECT" {
+                let auth_opt: Option<Authority> = parse_authority(target, 443u16)
+                match auth_opt {
+                    Option.None => {
+                        let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad CONNECT authority\n")
+                        reply_then_close(c, resp)
+                    }
+                    Option.Some { value: auth } => {
+                        let _ = handle_connect(c, ctx, auth, raw, "")
+                    }
+                }
+                return
+            }
+            let headers: str = header_block_of_head(raw)
+            let scheme: str = "http"
+            let host: str = ""
+            let port: u16 = 80u16
+            let up_target: str = target.clone()
+            if parse_absolute_target(target) is Option.Some { value: abs } {
+                scheme = abs.scheme
+                host = abs.host
+                port = abs.port
+                up_target = abs.path
+            } else {
+                let host_hdr: Option<str> = header_lookup(headers, "host")
+                match host_hdr {
+                    Option.None => {
+                        let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "missing Host header\n")
+                        reply_then_close(c, resp)
+                        return
+                    }
+                    Option.Some { value: hh } => {
+                        match parse_authority(hh, 80u16) {
+                            Option.None => {
+                                let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad Host header\n")
+                                reply_then_close(c, resp)
+                                return
+                            }
+                            Option.Some { value: a } => {
+                                host = a.host
+                                port = a.port
+                            }
+                        }
+                    }
+                }
+            }
+            let secured: bool = scheme == "https"
+            let _ = exchange_http(c, ctx, scheme, host, port, up_target, head, raw, method, "", secured, 0u64, "proxy")
+        }
+    }
+}
+
+pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let serving: bool = true
+    loop {
+        if !serving { break }
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = accept_raw(listener_raw)
+        match fd_res {
+            Result.Ok(fd) => {
+                let client: BufRead = BufRead.plain(fd)
+                handle_connection(client, ctx)
+            }
+            Result.Err(_) => {
+                continue
+            }
+        }
+    }
+}
+
+pub fn replay_flow(
+    ctx: ProxyCtx,
+    id: u64,
+    method_override: str,
+    target_override: str,
+    body_override: str,
+) -> Option<Flow> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    let src_opt: Option<Flow> = store_flow_clone(ctx.store, id)
+    let src: Flow = match src_opt {
+        Option.None => return Option.None,
+        Option.Some { value: f } => f,
+    }
+    let method: str = if method_override.len > 0u64 { method_override.clone() } else { src.method.clone() }
+    let target: str = if target_override.len > 0u64 { target_override.clone() } else { src.path.clone() }
+    let body_text: str = if body_override.len > 0u64 { body_override.clone() } else { src.req_body.clone() }
+    let body: Vec<u8> = std.bytes.of_str(body_text.clone())
+    let headers: str = src.req_headers.clone()
+    let host_header: str = header_lookup(headers, "host") ?? host_for_header(src.host, src.port)
+    let req_bytes: Vec<u8> = build_upstream_request(method, target, host_header, headers.clone(), body.view_of())
+    let flow: Flow = Flow {
+        started_ms: now_ms(),
+        method: method.clone(),
+        scheme: src.scheme.clone(),
+        host: src.host.clone(),
+        port: src.port,
+        path: target.clone(),
+        protocol: "http/1.1",
+        tls: src.tls,
+        alpn: src.alpn.clone(),
+        req_headers: headers.clone(),
+        req_body: body_text.clone(),
+        req_body_len: body.len(),
+        source: "replay",
+        parent_id: src.id,
+        request_line: "${method} ${target} HTTP/1.1",
+    }
+    let use_tls: bool = src.scheme == "https" || src.tls
+    let opened: UpstreamResult = open_upstream(src.host, src.port, use_tls, ctx.upstream_ca_path)
+    match opened {
+        UpstreamResult.Failed { message } => {
+            flow.status = 502u16
+            flow.error = message
+            Option.Some { value: finish_flow(ctx, flow) }
+        }
+        UpstreamResult.Open { br: upstream } => {
+            let (upstream, wf) = upstream.write(req_bytes.view_of())
+            match wf {
+                IoFlow.Error { message } => {
+                    upstream.close()
+                    flow.status = 502u16
+                    flow.error = "replay write failed: ${message}"
+                    Option.Some { value: finish_flow(ctx, flow) }
+                }
+                _ => {
+                    let (upstream, rr) = read_response_head(upstream, method == "HEAD")
+                    match rr {
+                        RespRead.Eof => {
+                            upstream.close()
+                            flow.status = 502u16
+                            flow.error = "replay upstream closed"
+                            Option.Some { value: finish_flow(ctx, flow) }
+                        }
+                        RespRead.Error { message } => {
+                            upstream.close()
+                            flow.status = 502u16
+                            flow.error = message
+                            Option.Some { value: finish_flow(ctx, flow) }
+                        }
+                        RespRead.Ok { head: resp_head, raw: _ } => {
+                            flow.status = resp_head.status
+                            flow.resp_headers = resp_head.headers.clone()
+                            flow.resp_content_type = header_lookup(resp_head.headers, "content-type") ?? ""
+                            let (up2, rb) = read_full_body(upstream, resp_head.framing, BUFFER_BODY_CAP)
+                            up2.close()
+                            match rb {
+                                BodyOutcome.Error { message } => {
+                                    flow.error = message
+                                }
+                                BodyOutcome.Ok { body: rbody, total, truncated } => {
+                                    flow.resp_body = std.text.from_utf8_lossy(rbody)
+                                    flow.resp_body_len = total
+                                    flow.resp_truncated = truncated
+                                }
+                            }
+                            Option.Some { value: finish_flow(ctx, flow) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

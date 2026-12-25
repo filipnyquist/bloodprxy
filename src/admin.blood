@@ -1,0 +1,334 @@
+/// Built-in admin/logging web UI server, REST endpoints, SSE live updates, and MCP HTTP endpoint.
+namespace bloodprxy
+
+@derive(std.Json, Copy)
+pub struct ToggleReq {
+    pub enabled: bool = false
+    pub pause_requests: bool = false
+    pub pause_responses: bool = false
+}
+
+@derive(std.Json)
+pub struct ResolveReq {
+    pub action: str = "forward"
+    pub headers: str = ""
+    pub body: str = ""
+}
+
+@derive(std.Json)
+pub struct ReplayReq {
+    pub id: u64 = 0u64
+    pub method: str = ""
+    pub path: str = ""
+    pub body: str = ""
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return Option.Some { value: b - 48u8 } }
+    if b >= 65u8 && b <= 70u8 { return Option.Some { value: b - 55u8 } }
+    if b >= 97u8 && b <= 102u8 { return Option.Some { value: b - 87u8 } }
+    Option.None
+}
+
+priv fn url_decode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i += 1u64
+        } else if b == 37u8 && i + 2u64 < s.len() {
+            let hi: Option<u8> = hex_val(s.byte(i + 1u64))
+            let lo: Option<u8> = hex_val(s.byte(i + 2u64))
+            match hi {
+                Option.Some { value: h } => match lo {
+                    Option.Some { value: l } => {
+                        out.push_byte((h << 4u8) | l)
+                        i += 3u64
+                    }
+                    Option.None => {
+                        out.push_byte(b)
+                        i += 1u64
+                    }
+                },
+                Option.None => {
+                    out.push_byte(b)
+                    i += 1u64
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn query_param(target: str, key: str) -> str {
+    let q_at: u64 = target.find("?") ?? return ""
+    if q_at + 1u64 >= target.len() { return "" }
+    let q: str = target[q_at + 1u64..target.len()].clone()
+    for pair in q.split("&") {
+        let eq: u64 = pair.find("=") ?? pair.len()
+        let k: str = url_decode(pair[0..eq])
+        if k == key {
+            if eq < pair.len() { return url_decode(pair[eq + 1u64..pair.len()]) }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn path_of(target: str) -> str {
+    let q: u64 = target.find("?") ?? target.len()
+    target[0..q].clone()
+}
+
+priv fn admin_reply(move c: BufRead, status: u16, ctype: str, body: str, extra: str) needs { std.sys.Net } {
+    let bytes_body: Vec<u8> = std.bytes.of_str(body)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes_body.len() + extra.len() + 192u64)
+    out.push_str(status_line_for(status))
+    out.push_str("Content-Type: ")
+    out.push_str(ctype)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(bytes_body.len())
+    out.push_str("\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n")
+    out.push_str(extra)
+    out.push_str("\r\n")
+    out.push_bytes(bytes_body.view_of())
+    let (c2, wf) = c.write(out.view_of())
+    let _ = wf
+    c2.close_graceful()
+}
+
+priv fn admin_sse(move c: BufRead, store: std.sync.Shared<std.sync.Mutex<FlowStore>>) needs { std.sys.Clock, std.sys.Net } {
+    let head: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
+    let (c1, wf) = c.write(std.bytes.of_str(head).view_of())
+    match wf {
+        IoFlow.Error { .. } => {
+            c1.close_graceful()
+            return
+        }
+        IoFlow.Eof => {
+            c1.close_graceful()
+            return
+        }
+        _ => (),
+    }
+    let _done: () = loop (
+        cur: BufRead = c1,
+        last: u64 = 0u64,
+        beats: u64 = 0u64,
+    ) {
+        std.sys.Clock.sleep(std.time.millis(350))
+        let ver: u64 = store_version(store)
+        let msg: str = if ver != last {
+            "event: flows\ndata: {\"version\":${ver}}\n\n"
+        } else if beats >= 30u64 {
+            ": keepalive\n\n"
+        } else {
+            ""
+        }
+        if msg.len() == 0u64 {
+            continue(cur, last, beats + 1u64)
+        }
+        let (next, wf2) = cur.write(std.bytes.of_str(msg).view_of())
+        match wf2 {
+            IoFlow.Error { .. } => {
+                next.close_graceful()
+                break
+            }
+            IoFlow.Eof => {
+                next.close_graceful()
+                break
+            }
+            _ => continue(next, if ver != last { ver } else { last }, 0u64),
+        }
+    }
+}
+
+pub fn admin_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    let serving: bool = true
+    loop {
+        if !serving { break }
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = accept_raw(listener_raw)
+        match fd_res {
+            Result.Ok(fd) => handle_admin(BufRead.plain(fd), ctx),
+            Result.Err(_) => continue,
+        }
+    }
+}
+
+pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    let (c, rr) = read_request_head(client)
+    match rr {
+        ReqRead.Eof => c.close(),
+        ReqRead.Error { message } => {
+            admin_reply(c, 400u16, "text/plain", "bad request: ${message}\n", "")
+        }
+        ReqRead.Ok { head, raw: _, target } => {
+            let method: str = http.method_name(head.method).clone()
+            let path: str = path_of(target)
+            let (c2, body_out) = read_request_body(c, head.chunked, head.content_length, 2_097_152u64)
+            let body_text: str = match body_out {
+                BodyOutcome.Error { message } => {
+                    admin_reply(c2, 400u16, "text/plain", "bad body: ${message}\n", "")
+                    return
+                }
+                BodyOutcome.Ok { body, total: _, truncated: _ } => std.text.from_utf8_lossy(body),
+            }
+            if path == "/events" && method == "GET" {
+                admin_sse(c2, ctx.store)
+                return
+            }
+            let status: u16 = 200u16
+            let ctype: str = "application/json"
+            let out_body: str = ""
+            let extra: str = ""
+            if path == "/" || path == "/index.html" {
+                ctype = "text/html; charset=utf-8"
+                out_body = INDEX_HTML.clone()
+            } else if path == "/app.js" {
+                ctype = "application/javascript; charset=utf-8"
+                out_body = APP_JS.clone()
+            } else if path == "/app.css" {
+                ctype = "text/css; charset=utf-8"
+                out_body = APP_CSS.clone()
+            } else if path == "/logo.svg" {
+                ctype = "image/svg+xml"
+                out_body = LOGO_SVG.clone()
+            } else if path == "/favicon.svg" {
+                ctype = "image/svg+xml"
+                out_body = FAVICON_SVG.clone()
+            } else if path == "/ca.pem" || path == "/api/ca.pem" {
+                let ca_path: str = "${ctx.ca_dir}/ca.pem"
+                let res: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(ca_path)?) } catch { e => Result.Err(e) }
+                match res {
+                    Result.Ok(bytes) => {
+                        ctype = "application/x-pem-file; charset=utf-8"
+                        out_body = std.text.from_utf8_lossy(bytes)
+                        extra = "Content-Disposition: attachment; filename=\"bloodprxy-ca.pem\"\r\n"
+                    }
+                    Result.Err(_) => {
+                        status = 404u16
+                        ctype = "text/plain"
+                        out_body = "CA not initialized\n"
+                    }
+                }
+            } else if path == "/api/status" {
+                out_body = store_stats_json(ctx.store)
+            } else if path == "/api/flows" {
+                let q: str = query_param(target, "q")
+                let m: str = query_param(target, "method")
+                let h: str = query_param(target, "host")
+                let lim: u64 = std.num.parse_u64(query_param(target, "limit")) ?? 50u64
+                let off: u64 = std.num.parse_u64(query_param(target, "offset")) ?? 0u64
+                out_body = store_flows_json(ctx.store, q, m, h, lim, off)
+            } else if path == "/api/mcp/flows" {
+                out_body = store_mcp_flows_json(ctx.store, 100u64)
+            } else if path == "/api/rules" {
+                if method == "POST" {
+                    let r: RuleArgs = std.json.decode<RuleArgs>(body_text) ?? RuleArgs {}
+                    let rule: Rule = Rule {
+                        name: r.name, enabled: r.enabled, phase: r.phase, match_host: r.match_host,
+                        match_method: r.match_method, match_path: r.match_path, action: r.action,
+                        header_name: r.header_name, header_value: r.header_value, find: r.find,
+                        replace: r.replace, status: r.status,
+                    }
+                    let id: u64 = store_add_rule(ctx.store, rule)
+                    out_body = "{\"id\":${id},\"ok\":true}"
+                } else {
+                    out_body = store_rules_json(ctx.store)
+                }
+            } else if path == "/api/intercept" {
+                out_body = store_intercept_list_json(ctx.store)
+            } else if path == "/api/intercept/toggle" && method == "POST" {
+                let t: ToggleReq = std.json.decode<ToggleReq>(body_text) ?? ToggleReq {}
+                store_flags_set(ctx.store, t.enabled, t.pause_requests, t.pause_responses)
+                out_body = "{\"ok\":true}"
+            } else if path == "/api/scope" {
+                if method == "POST" {
+                    let s: ScopeArgs = std.json.decode<ScopeArgs>(body_text) ?? ScopeArgs {}
+                    store_set_scope(ctx.store, s.scope, s.tls_passthrough)
+                    out_body = "{\"ok\":true}"
+                } else {
+                    out_body = store_scope_json(ctx.store)
+                }
+            } else if path == "/api/replay" && method == "POST" {
+                let r: ReplayReq = std.json.decode<ReplayReq>(body_text) ?? ReplayReq {}
+                match replay_flow(ctx, r.id, r.method, r.path, r.body) {
+                    Option.Some { value: f } => out_body = std.json.encode<Flow>(f),
+                    Option.None => {
+                        status = 404u16
+                        out_body = "{\"error\":\"flow not found\"}"
+                    }
+                }
+            } else if path.starts_with("/api/flows/") {
+                let parts: Vec<str> = path.split("/")
+                let id: u64 = if parts.len() > 3u64 { std.num.parse_u64(parts[3]) ?? 0u64 } else { 0u64 }
+                if parts.len() > 4u64 && parts[4] == "replay" && method == "POST" {
+                    match replay_flow(ctx, id, "", "", "") {
+                        Option.Some { value: f } => out_body = std.json.encode<Flow>(f),
+                        Option.None => {
+                            status = 404u16
+                            out_body = "{\"error\":\"flow not found\"}"
+                        }
+                    }
+                } else {
+                    match store_flow_json(ctx.store, id) {
+                        Option.Some { value: body } => out_body = body,
+                        Option.None => {
+                            status = 404u16
+                            out_body = "{\"error\":\"flow not found\"}"
+                        }
+                    }
+                }
+            } else if path.starts_with("/api/rules/") && method == "DELETE" {
+                let parts: Vec<str> = path.split("/")
+                let id: u64 = if parts.len() > 3u64 { std.num.parse_u64(parts[3]) ?? 0u64 } else { 0u64 }
+                let ok: bool = store_delete_rule(ctx.store, id)
+                let ok_s: str = if ok { "true" } else { "false" }
+                out_body = "{\"ok\":${ok_s}}"
+            } else if path.starts_with("/api/intercept/") && method == "POST" {
+                let parts: Vec<str> = path.split("/")
+                if parts.len() > 4u64 && parts[4] == "resolve" {
+                    let id: u64 = std.num.parse_u64(parts[3]) ?? 0u64
+                    let r: ResolveReq = std.json.decode<ResolveReq>(body_text) ?? ResolveReq {}
+                    let ok: bool = store_intercept_resolve(ctx.store, id, r.action, r.headers, r.body)
+                    let ok_s: str = if ok { "true" } else { "false" }
+                    out_body = "{\"ok\":${ok_s}}"
+                } else {
+                    status = 404u16
+                    out_body = "{\"error\":\"unknown intercept path\"}"
+                }
+            } else if path == "/mcp" {
+                if method == "POST" {
+                    let reply: McpReply = mcp_dispatch(ctx, body_text)
+                    status = reply.status
+                    if reply.has_response {
+                        out_body = reply.body
+                    } else {
+                        ctype = "application/json"
+                        out_body = ""
+                    }
+                } else {
+                    status = 405u16
+                    ctype = "application/json"
+                    out_body = "{\"error\":\"POST required for Streamable HTTP MCP\"}"
+                    extra = "Allow: POST\r\n"
+                }
+            } else {
+                status = 404u16
+                ctype = "application/json"
+                out_body = "{\"error\":\"not found\"}"
+            }
+            let _ = raw_unused(head)
+            admin_reply(c2, status, ctype, out_body, extra)
+        }
+    }
+}
+
+priv fn raw_unused(h: http.RequestHead) -> u8 {
+    h.minor
+}

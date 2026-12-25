@@ -1,7 +1,7 @@
 namespace bloodprxy
 
 test "CLI version help and unknown command report through capture" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let code: u8 = run_cli(["version"])
         assert code == 0u8
         let version_out: str = std.sys.Stdio.Capture.stdout_text()?
@@ -23,7 +23,7 @@ test "CLI version help and unknown command report through capture" {
 }
 
 test "CLI ca init show and mint work and refuse overwrite" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-cli")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.path.join(td.path(), "ca")
