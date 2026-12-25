@@ -167,26 +167,23 @@ priv fn admin_mcp_sse(move c: BufRead, store: std.sync.Shared<std.sync.Mutex<Flo
     let _done: () = loop (cur: BufRead = c1, last: u64 = store_version(store), beats: u64 = 0u64) {
         std.sys.Clock.sleep(std.time.millis(350))
         let ver: u64 = store_version(store)
-        let msg: str = if ver != last {
-            let subs: Vec<str> = store_mcp_subscriptions(store)
-            if subs.len() > 0u64 {
-                let out: std.bytes.Bytes = std.bytes.Bytes.new()
-                for uri in subs {
-                    out.push_str("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":")
-                    out.push_str(std.json.encode<str>(uri.clone()))
-                    out.push_str("}}\n\n")
-                }
-                std.bytes.Bytes.into_str_lossy(move out)
-            } else {
-                ""
+        let changed: bool = ver != last
+        let subs: Vec<str> = if changed { store_mcp_subscriptions(store) } else { [] }
+        let msg: str = if changed && subs.len() > 0u64 {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            for uri in subs {
+                out.push_str("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":")
+                out.push_str(std.json.encode<str>(uri.clone()))
+                out.push_str("}}\n\n")
             }
+            std.bytes.Bytes.into_str_lossy(move out)
         } else if beats >= 30u64 {
             ": keepalive\n\n"
         } else {
             ""
         }
         if msg.len() == 0u64 {
-            continue(cur, last, beats + 1u64)
+            continue(cur, if changed { ver } else { last }, beats + 1u64)
         }
         let (next, wf2) = cur.write(std.bytes.of_str(msg).view_of())
         match wf2 {
@@ -198,7 +195,7 @@ priv fn admin_mcp_sse(move c: BufRead, store: std.sync.Shared<std.sync.Mutex<Flo
                 next.close_graceful()
                 break
             }
-            _ => continue(next, if ver != last { ver } else { last }, 0u64),
+            _ => continue(next, if changed { ver } else { last }, 0u64),
         }
     }
 }
