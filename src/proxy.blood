@@ -981,6 +981,53 @@ pub fn sniff_h2c_preface(move c: BufRead) -> (BufRead, bool) needs { std.sys.Net
     result
 }
 
+priv fn h2c_read_preface_settings(move c: BufRead) -> (BufRead, Vec<u8>, u64, bool) needs { std.sys.Net } {
+    let pref: Vec<u8> = std.bytes.of_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    let acc0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let result: (BufRead, std.bytes.Bytes, u64, bool) = loop (cur: BufRead = c, acc: std.bytes.Bytes = acc0) {
+        if acc.len() >= 24u64 {
+            let i: u64 = 0u64
+            let mismatch: bool = false
+            while i < 24u64 {
+                if acc.byte(i) != pref[i] { mismatch = true; break }
+                i += 1u64
+            }
+            if mismatch { break (cur, acc, 0u64, false) }
+            if acc.len() >= 33u64 {
+                let flen: u64 = (acc.byte(24u64).to_u64() << 16u64) | (acc.byte(25u64).to_u64() << 8u64) | acc.byte(26u64).to_u64()
+                let ftype: u8 = acc.byte(27u64)
+                let fstream: u32 = (acc.byte(29u64).to_u32() << 24u32) | (acc.byte(30u64).to_u32() << 16u32) | (acc.byte(31u64).to_u32() << 8u32) | acc.byte(32u64).to_u32()
+                if ftype != 4u8 || (fstream & 0x7fffffffu32) != 0u32 || flen > 16_384u64 {
+                    break (cur, acc, 0u64, false)
+                }
+                let frame_end: u64 = 24u64 + 9u64 + flen
+                if acc.len() >= frame_end { break (cur, acc, frame_end, true) }
+            }
+        }
+        let ask: u64 = if acc.len() < 24u64 {
+            24u64 - acc.len()
+        } else if acc.len() < 33u64 {
+            33u64 - acc.len()
+        } else {
+            let flen: u64 = (acc.byte(24u64).to_u64() << 16u64) | (acc.byte(25u64).to_u64() << 8u64) | acc.byte(26u64).to_u64()
+            (24u64 + 9u64 + flen) - acc.len()
+        }
+        let bounded: u64 = if ask > 16_384u64 { 16_384u64 } else { ask }
+        let (next, flow) = cur.read_some(bounded)
+        match flow {
+            IoFlow.Data { bytes } => {
+                acc.push_bytes(bytes)
+                continue(next, acc)
+            }
+            IoFlow.WouldBlock => continue(next, acc),
+            IoFlow.Eof => break (next, acc, 0u64, false),
+            IoFlow.Error { message: _ } => break (next, acc, 0u64, false),
+        }
+    }
+    let (c_end, acc_end, frame_end, ok) = result
+    (c_end, std.bytes.Bytes.into_vec(move acc_end), frame_end, ok)
+}
+
 priv fn serve_h1_client_loop(
     move client: BufRead,
     ctx: ProxyCtx,
@@ -1050,6 +1097,31 @@ priv fn serve_h1_client_loop(
                     }
                 }
                 let secured: bool = scheme == "https"
+                let upgrade_val: str = std.text.lower(header_lookup(headers, "upgrade") ?? "")
+                let h2c_upgrade: bool = !secured && upgrade_val.contains("h2c") && !chunked && content_length == 0u64
+                if h2c_upgrade {
+                    let resp101: Vec<u8> = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")
+                    let (c3, wf) = cur2.write(resp101.view_of())
+                    match wf {
+                        IoFlow.Error { message: _ } => { c3.close(); break }
+                        IoFlow.Eof => { c3.close(); break }
+                        _ => (),
+                    }
+                    let (c4, acc, frame_end, hs_ok) = h2c_read_preface_settings(c3)
+                    if !hs_ok {
+                        c4.close()
+                        break
+                    }
+                    let authority: str = header_lookup(headers, "host") ?? host_for_header(host, port)
+                    let syn: Vec<u8> = h2c_upgrade_request_frame(method.clone(), scheme.clone(), authority, up_target.clone(), headers.clone())
+                    let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(acc.len() + syn.len() + 64u64)
+                    combined.push_bytes(acc[0..frame_end])
+                    combined.push_bytes(syn.view_of())
+                    if frame_end < acc.len() { combined.push_bytes(acc[frame_end..acc.len()]) }
+                    let c5: BufRead = c4.prepend(combined.view_of())
+                    handle_h2_connection(c5, ctx, host, port, false)
+                    break
+                }
                 let fast: bool = store_fast_path_enabled(ctx.store)
                 let upgrade: bool = header_lookup(headers, "upgrade") is Option.Some { .. }
                 if fast && !upgrade {

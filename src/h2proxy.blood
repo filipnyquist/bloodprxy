@@ -1530,7 +1530,7 @@ priv fn h2_up_request_headers(method: str, scheme: str, authority: str, target: 
         if colon == 0u64 { continue }
         let raw_name: str = trimmed[0..colon].trim()
         let name: str = std.text.lower(raw_name)
-        if name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "proxy-authorization" || name == "transfer-encoding" || name == "upgrade" || name == "te" || name == "trailer" || name == "host" || name == "content-length" { continue }
+        if name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "proxy-authorization" || name == "transfer-encoding" || name == "upgrade" || name == "http2-settings" || name == "te" || name == "trailer" || name == "host" || name == "content-length" { continue }
         let value: str = trimmed[colon + 1u64..trimmed.len()].trim()
         fields.push(h2_field(name, value))
     }
@@ -1538,6 +1538,27 @@ priv fn h2_up_request_headers(method: str, scheme: str, authority: str, target: 
         fields.push(h2_field("content-length", "${body_len}"))
     }
     fields
+}
+
+/// Builds the synthetic HTTP/2 HEADERS frame (stream 1, END_HEADERS|END_STREAM) for an
+/// HTTP/1.1 `Upgrade: h2c` request bodyless upgrade.
+pub fn h2c_upgrade_request_frame(method: str, scheme: str, authority: str, target: str, headers: str) -> Vec<u8> {
+    let fields: Vec<http.H2Field> = h2_up_request_headers(method, scheme, authority, target, headers, 0u64)
+    let block: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.hpack_encode_stateless(fields, mut block)
+    let len: u64 = block.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len + 9u64)
+    out.push_byte(((len >> 16u64) & 255u64).to_u8())
+    out.push_byte(((len >> 8u64) & 255u64).to_u8())
+    out.push_byte((len & 255u64).to_u8())
+    out.push_byte(1u8)
+    out.push_byte(0x5u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_bytes(block.view_of())
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn h2_up_send_request(

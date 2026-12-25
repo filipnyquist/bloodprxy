@@ -468,3 +468,38 @@ test "H2 client shim scans extended CONNECT setting and rewrites marked upstream
     }
     assert method == "CONNECT" && proto == "websocket" && path == "/ws" && marker == "" && wsver == "13"
 }
+
+test "h2c upgrade frame encodes the initial request as stream 1" {
+    let headers: str = "Host: example.test:8080\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\nX-Test: yes\r\n"
+    let frame: Vec<u8> = h2c_upgrade_request_frame("GET", "http", "example.test:8080", "/hello?x=1", headers)
+    assert frame.len() > 9u64
+    assert frame[3u64] == 1u8
+    assert frame[4u64] == 0x5u8
+    assert frame[5u64] == 0u8 && frame[6u64] == 0u8 && frame[7u64] == 0u8 && frame[8u64] == 1u8
+    let blen: u64 = (frame[0u64].to_u64() << 16u64) | (frame[1u64].to_u64() << 8u64) | frame[2u64].to_u64()
+    assert blen == frame.len() - 9u64
+    let hp: http.Hpack = http.Hpack.new()
+    let dec: Vec<http.H2Field> = hp.decode(frame[9u64..frame.len()]) ?? fail H2TestError.Msg { text: "decode upgrade frame" }
+    let method: str = ""
+    let scheme: str = ""
+    let authority: str = ""
+    let path: str = ""
+    let extra: str = ""
+    let saw_upgrade: bool = false
+    let saw_settings: bool = false
+    let saw_connection: bool = false
+    for i in 0..dec.len() {
+        let n: str = std.text.from_utf8_lossy(dec[i].name.view_of())
+        let v: str = std.text.from_utf8_lossy(dec[i].value.view_of())
+        if n == ":method" { method = v.clone() }
+        else if n == ":scheme" { scheme = v.clone() }
+        else if n == ":authority" { authority = v.clone() }
+        else if n == ":path" { path = v.clone() }
+        else if n == "x-test" { extra = v.clone() }
+        else if n == "upgrade" { saw_upgrade = true }
+        else if n == "http2-settings" { saw_settings = true }
+        else if n == "connection" { saw_connection = true }
+    }
+    assert method == "GET" && scheme == "http" && authority == "example.test:8080" && path == "/hello?x=1"
+    assert extra == "yes" && !saw_upgrade && !saw_settings && !saw_connection
+}
