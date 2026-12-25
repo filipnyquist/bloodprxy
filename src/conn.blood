@@ -500,6 +500,17 @@ pub fn BufRead.fd(r: BufRead) -> i32 {
     r.conn.fd()
 }
 
+pub fn Conn.has_buffered(c: Conn) -> bool {
+    match c.chan {
+        Chan.Plain { fd: _, .. } => false,
+        Chan.Tls { fd: _, session: _, rx, tx: _, peer_closed: _ } => rx.len() > 0u64,
+    }
+}
+
+pub fn BufRead.has_buffered(r: BufRead) -> bool {
+    br_unread_len(r.rx, r.at) > 0u64 || Conn.has_buffered(r.conn)
+}
+
 pub fn BufRead.close(move r: BufRead) needs { std.sys.Net } {
     let BufRead { conn, .. } = move r
     conn.close()

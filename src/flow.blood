@@ -1196,3 +1196,10 @@ pub fn ensure_chunked_header(headers: str) -> str {
         Option.None => "${headers}Transfer-Encoding: chunked\r\n",
     }
 }
+
+
+pub fn store_fast_path_enabled(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        st.rules.len() == 0u64 && !st.intercept.enabled
+    })
+}
