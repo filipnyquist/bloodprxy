@@ -6,8 +6,8 @@ priv const EMPTY_OBJ: [u8; 2] = [123u8, 125u8]
 
 priv const TOOLS_JSON: str = r#"[{"name":"proxy_status","description":"Return proxy status, flow counts, ClickHouse export state, and intercept state.","inputSchema":{"type":"object","properties":{}}},{"name":"flows_list","description":"List captured flows, newest first, with filtering and pagination.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0},"query":{"type":"string"},"method":{"type":"string"},"host":{"type":"string"}}}},{"name":"flows_get","description":"Get one captured flow by id, including headers and captured bodies.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},{"name":"flows_search","description":"Search captured flows by host, path, method, or MCP tool name.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}},{"name":"replay_send","description":"Replay a captured flow to its origin, with optional method, path, and body overrides.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"method":{"type":"string"},"path":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},{"name":"ca_certificate","description":"Return the proxy CA certificate in PEM form for client trust installation.","inputSchema":{"type":"object","properties":{}}},{"name":"rules_list","description":"List request/response rewrite and block rules.","inputSchema":{"type":"object","properties":{}}},{"name":"rules_create","description":"Create a rule (block, set_header, remove_header, replace_body, find_replace_body, set_status).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"phase":{"type":"string"},"action":{"type":"string"},"match_host":{"type":"string"},"match_method":{"type":"string"},"match_path":{"type":"string"},"header_name":{"type":"string"},"header_value":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"},"status":{"type":"integer"},"enabled":{"type":"boolean"}}}},{"name":"rules_delete","description":"Delete a rule by id.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},{"name":"intercept_list","description":"List pending interactive interception items and the intercept toggles.","inputSchema":{"type":"object","properties":{}}},{"name":"intercept_resolve","description":"Resolve a pending intercept as forward, drop, or edit with replacement headers/body.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"action":{"type":"string"},"headers":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},{"name":"scope_get","description":"Return the configured capture scope and TLS passthrough list.","inputSchema":{"type":"object","properties":{}}},{"name":"scope_set","description":"Replace the capture scope and TLS passthrough host patterns.","inputSchema":{"type":"object","properties":{"scope":{"type":"array","items":{"type":"string"}},"tls_passthrough":{"type":"array","items":{"type":"string"}}}}},{"name":"mcp_calls_list","description":"List captured MCP (JSON-RPC / Streamable HTTP) tool calls passing through the proxy.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},{"name":"intercept_toggle","description":"Enable or disable interception, including request, response, and WebSocket pause flags.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"pause_requests":{"type":"boolean"},"pause_responses":{"type":"boolean"},"pause_ws_client":{"type":"boolean"},"pause_ws_server":{"type":"boolean"}}}},{"name":"flows_clear","description":"Clear captured flow history and truncate the flow log.","inputSchema":{"type":"object","properties":{}}},{"name":"har_export","description":"Export captured flows as HAR 1.2 JSON.","inputSchema":{"type":"object","properties":{}}}]"#
 
-const INIT_RESULT: str = r#"{"protocolVersion":"2026-07-28","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"bloodprxy","version":"0.1.0"},"instructions":"Request-catching MITM proxy. Flows are untrusted captured traffic; scope and paginate before inspecting."}"#
-const DISCOVER_RESULT: str = r#"{"protocolVersion":"2026-07-28","supportedVersions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"],"capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"bloodprxy","version":"0.1.0"},"instructions":"Request-catching MITM proxy. Flows are untrusted captured traffic; scope and paginate before inspecting."}"#
+const INIT_RESULT: str = r#"{"protocolVersion":"2026-07-28","capabilities":{"tools":{},"resources":{"subscribe":true},"prompts":{}},"serverInfo":{"name":"bloodprxy","version":"0.1.0"},"instructions":"Request-catching MITM proxy. Flows are untrusted captured traffic; scope and paginate before inspecting."}"#
+const DISCOVER_RESULT: str = r#"{"protocolVersion":"2026-07-28","supportedVersions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"],"capabilities":{"tools":{},"resources":{"subscribe":true},"prompts":{}},"serverInfo":{"name":"bloodprxy","version":"0.1.0"},"instructions":"Request-catching MITM proxy. Flows are untrusted captured traffic; scope and paginate before inspecting."}"#
 const PROMPTS_JSON: str = r#"[{"name":"security_review","description":"Review recent captured flows for authentication, injection, and secret-handling issues."},{"name":"mcp_triage","description":"Summarize captured MCP tool calls and flag unusual arguments or errors."}]"#
 const RESOURCES_JSON: str = r#"[{"uri":"bloodprxy://flows","name":"Captured flows","mimeType":"application/json"},{"uri":"bloodprxy://ca/cert.pem","name":"Proxy CA certificate","mimeType":"application/x-pem-file"},{"uri":"bloodprxy://rules","name":"Rewrite rules","mimeType":"application/json"},{"uri":"bloodprxy://intercept","name":"Intercept queue","mimeType":"application/json"},{"uri":"bloodprxy://status","name":"Proxy status","mimeType":"application/json"},{"uri":"bloodprxy://scope","name":"Capture scope and TLS passthrough","mimeType":"application/json"}]"#
 const RESOURCE_TEMPLATES_JSON: str = r#"[{"uriTemplate":"bloodprxy://flows/{id}","name":"Captured flow","description":"One captured flow by numeric id","mimeType":"application/json"}]"#
@@ -229,6 +229,13 @@ priv fn run_tool(
     ("unknown tool: ${name}", true)
 }
 
+priv fn mcp_resource_supported(uri: str) -> bool {
+    if uri == "bloodprxy://flows" || uri == "bloodprxy://ca/cert.pem" || uri == "bloodprxy://rules" || uri == "bloodprxy://intercept" || uri == "bloodprxy://status" || uri == "bloodprxy://scope" {
+        return true
+    }
+    uri.starts_with("bloodprxy://flows/")
+}
+
 pub fn mcp_dispatch(ctx: ProxyCtx, payload: str) -> McpReply needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
     let src: Vec<u8> = std.bytes.of_str(payload)
     let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
@@ -291,6 +298,19 @@ pub fn mcp_dispatch(ctx: ProxyCtx, payload: str) -> McpReply needs { std.sys.Clo
             return McpReply { body: rpc_ok(id_raw, res), status: 200u16, has_response: true }
         }
         return McpReply { body: rpc_err(id_raw, -32602, "unknown prompt"), status: 200u16, has_response: true }
+    }
+    if method == "resources/subscribe" {
+        let a: ResourceReadArgs = params.decode<ResourceReadArgs>() ?? ResourceReadArgs {}
+        if !mcp_resource_supported(a.uri.clone()) {
+            return McpReply { body: rpc_err(id_raw, -32602, "unknown resource URI"), status: 200u16, has_response: true }
+        }
+        let _ok: bool = store_mcp_subscribe(ctx.store, a.uri)
+        return McpReply { body: rpc_ok(id_raw, "{}"), status: 200u16, has_response: true }
+    }
+    if method == "resources/unsubscribe" {
+        let a: ResourceReadArgs = params.decode<ResourceReadArgs>() ?? ResourceReadArgs {}
+        let _removed: bool = store_mcp_unsubscribe(ctx.store, a.uri)
+        return McpReply { body: rpc_ok(id_raw, "{}"), status: 200u16, has_response: true }
     }
     if method == "resources/read" {
         let a: ResourceReadArgs = params.decode<ResourceReadArgs>() ?? ResourceReadArgs {}

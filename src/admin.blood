@@ -150,6 +150,59 @@ priv fn admin_sse(move c: BufRead, store: std.sync.Shared<std.sync.Mutex<FlowSto
     }
 }
 
+priv fn admin_mcp_sse(move c: BufRead, store: std.sync.Shared<std.sync.Mutex<FlowStore>>) needs { std.sys.Clock, std.sys.Net } {
+    let head: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
+    let (c1, wf) = c.write(std.bytes.of_str(head).view_of())
+    match wf {
+        IoFlow.Error { .. } => {
+            c1.close_graceful()
+            return
+        }
+        IoFlow.Eof => {
+            c1.close_graceful()
+            return
+        }
+        _ => (),
+    }
+    let _done: () = loop (cur: BufRead = c1, last: u64 = store_version(store), beats: u64 = 0u64) {
+        std.sys.Clock.sleep(std.time.millis(350))
+        let ver: u64 = store_version(store)
+        let msg: str = if ver != last {
+            let subs: Vec<str> = store_mcp_subscriptions(store)
+            if subs.len() > 0u64 {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                for uri in subs {
+                    out.push_str("event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":")
+                    out.push_str(std.json.encode<str>(uri.clone()))
+                    out.push_str("}}\n\n")
+                }
+                std.bytes.Bytes.into_str_lossy(move out)
+            } else {
+                ""
+            }
+        } else if beats >= 30u64 {
+            ": keepalive\n\n"
+        } else {
+            ""
+        }
+        if msg.len() == 0u64 {
+            continue(cur, last, beats + 1u64)
+        }
+        let (next, wf2) = cur.write(std.bytes.of_str(msg).view_of())
+        match wf2 {
+            IoFlow.Error { .. } => {
+                next.close_graceful()
+                break
+            }
+            IoFlow.Eof => {
+                next.close_graceful()
+                break
+            }
+            _ => continue(next, if ver != last { ver } else { last }, 0u64),
+        }
+    }
+}
+
 pub fn admin_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
     let serving: bool = true
     loop {
@@ -187,6 +240,10 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
             }
             if path == "/events" && method == "GET" {
                 admin_sse(c2, ctx.store)
+                return
+            }
+            if path == "/mcp" && method == "GET" {
+                admin_mcp_sse(c2, ctx.store)
                 return
             }
             let status: u16 = 200u16
@@ -341,7 +398,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                     status = 405u16
                     ctype = "application/json"
                     out_body = "{\"error\":\"POST required for Streamable HTTP MCP\"}"
-                    extra = "Allow: POST\r\n"
+                    extra = "Allow: GET, POST\r\n"
                 }
             } else {
                 status = 404u16

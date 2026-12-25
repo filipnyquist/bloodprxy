@@ -233,6 +233,7 @@ pub struct FlowStore {
     pub state_path: str = ""
     pub proxy_auth: str = ""
     pub admin_auth: str = ""
+    pub mcp_subscriptions: Vec<str> = []
 }
 
 pub fn store_new(proxy_addr: str, admin_addr: str, ca_dir: str, log_path: str, started_ms: u64) -> std.sync.Shared<std.sync.Mutex<FlowStore>> {
@@ -255,6 +256,36 @@ pub fn store_add_flow(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, flow: Flow)
         st.flows.push(move f)
         st.version += 1u64
         id
+    })
+}
+
+pub fn store_mcp_subscribe(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, uri: str) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        for x in st.mcp_subscriptions {
+            if x == uri { return true }
+        }
+        st.mcp_subscriptions.push(uri.clone())
+        true
+    })
+}
+
+pub fn store_mcp_unsubscribe(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, uri: str) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        let next: Vec<str> = []
+        let removed: bool = false
+        for x in st.mcp_subscriptions {
+            if x == uri { removed = true } else { next.push(x.clone()) }
+        }
+        st.mcp_subscriptions = next
+        removed
+    })
+}
+
+pub fn store_mcp_subscriptions(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<FlowStore, Vec<str>>(s, |mut st: FlowStore| -> Vec<str> {
+        let out: Vec<str> = []
+        for x in st.mcp_subscriptions { out.push(x.clone()) }
+        out
     })
 }
 
