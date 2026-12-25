@@ -363,7 +363,7 @@ priv fn h2c_test_server(listener: std.os.Fd) -> str needs { std.sys.Net } fails 
     let (br, rr) = read_request_head(br)
     br.close()
     match rr {
-        ReqRead.Ok { method: _, raw: _, target, chunked: _, content_length: _ } => target,
+        ReqRead.Ok { method: _, raw: _, target, chunked: _, content_length: _, keep_alive: _ } => target,
         ReqRead.Eof => fail H2TestError.Msg { text: "eof before H1 head" },
         ReqRead.Error { message } => fail H2TestError.Msg { text: message },
     }

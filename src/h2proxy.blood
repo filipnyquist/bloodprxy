@@ -1298,7 +1298,18 @@ pub fn handle_h2_connection(
             Option.None => (),
         }
         let (d2, acts2, rets, work1, acount) = h2_step_actives(ds, mut pending, mut ready, BUFFER_BODY_CAP, move acts, ctx)
-        let hp2: Vec<H1PoolConn> = h1_pool_merge(h1pl, rets)
+        let cur_rets: Vec<H1PoolConn> = rets
+        loop {
+            match std.Vec.try_pop<H1PoolConn>(mut cur_rets) {
+                Option.Some { value: rc } => {
+                    h1_pool_give(ctx.h1_pool, rc)
+                    continue
+                }
+                Option.None => break,
+            }
+        }
+        h1_cleanup_pool(move cur_rets)
+        let hp2: Vec<H1PoolConn> = h1pl
         let (d3, pl2, work2, scount) = h2_step_pool(d2, mut pending, mut ready, BUFFER_BODY_CAP, ctx, move pl)
         if !(work1 || work2) {
             if acount > 0u64 || scount > 0u64 {
@@ -3009,18 +3020,6 @@ pub linear enum H2UpLink {
     H2 { up: H2Session, uid: u32 },
 }
 
-pub linear struct H1PoolConn {
-    priv br: BufRead,
-    priv host: str,
-    priv port: u16,
-    priv scheme: str,
-}
-
-pub linear enum H1PoolTake {
-    Empty,
-    Conn { conn: H1PoolConn },
-}
-
 pub linear struct H2Active {
     priv did: u32,
     priv flow: Flow,
@@ -3074,18 +3073,6 @@ priv fn h2_cleanup_actives(move v: Vec<H2Active>, ctx: ProxyCtx) -> () needs { s
         }
     }
     h2_free_active_vec(move cur)
-}
-
-priv fn h1_response_reusable(raw_head: str, headers: str, framing: Framing, status: u16) -> bool {
-    if status == 101u16 { return false }
-    if framing is Framing.UntilClose { return false }
-    let line_end: u64 = raw_head.find("\r\n") ?? raw_head.find("\n") ?? raw_head.len
-    let first: str = raw_head[0..line_end].trim()
-    if !first.starts_with("HTTP/1.1") { return false }
-    match header_lookup(headers, "connection") {
-        Option.Some { value: v } => !std.text.lower(v).contains("close"),
-        Option.None => true,
-    }
 }
 
 priv fn h2_active_step(
@@ -3142,7 +3129,7 @@ priv fn h2_active_step(
                         (s1, H2StepOut.Done)
                     }
                     RespRead.Ok { head: rh, raw: resp_raw } => {
-                        let reuse_ok: bool = h1_response_reusable(resp_raw, rh.headers.clone(), rh.framing, rh.status)
+                        let reuse_ok: bool = response_reusable(resp_raw, rh.headers.clone(), rh.framing, rh.status)
                         flow.status = rh.status
                         flow.resp_headers = rh.headers.clone()
                         flow.resp_content_type = header_lookup(rh.headers, "content-type") ?? ""
@@ -3865,7 +3852,8 @@ priv fn h2_start_fast(
         return (s1, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: pump.stop })
     }
     let body: Vec<u8> = move item.body
-    let (h1pool1, h1take) = h1_pool_take(move h1pool, host.clone(), port, scheme.clone())
+    let h1pool1: Vec<H1PoolConn> = h1pool
+    let h1take: H1PoolTake = h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone())
     match h1take {
         H1PoolTake.Conn { conn } => {
             let H1PoolConn { br: pbr, host: _, port: _, scheme: _ } = move conn
@@ -3985,91 +3973,4 @@ priv fn h2_start_fast(
             }
         }
     }
-}
-
-priv fn h1_pool_merge(move pool: Vec<H1PoolConn>, move extra: Vec<H1PoolConn>) -> Vec<H1PoolConn> needs { std.sys.Net } {
-    let p: Vec<H1PoolConn> = pool
-    let cur: Vec<H1PoolConn> = extra
-    loop {
-        match std.Vec.try_pop<H1PoolConn>(mut cur) {
-            Option.Some { value: c } => {
-                std.Vec.push_linear<H1PoolConn>(mut p, move c)
-                continue
-            }
-            Option.None => break,
-        }
-    }
-    h1_free_pool_empty(move cur)
-    p
-}
-
-priv fn h1_free_pool_empty(move v: Vec<H1PoolConn>) needs { std.sys.Net } {
-    match std.Vec.into_empty<H1PoolConn>(move v) {
-        Result.Ok { value: _ } => (),
-        Result.Err { error: bad } => {
-            std.Vec.drain_with<H1PoolConn>(move bad, |move c: H1PoolConn| {
-                let H1PoolConn { br, host: _, port: _, scheme: _ } = move c
-                br.close()
-            })
-        },
-    }
-}
-
-priv fn h1_cleanup_pool(move v: Vec<H1PoolConn>) needs { std.sys.Net } {
-    let cur: Vec<H1PoolConn> = v
-    loop {
-        match std.Vec.try_pop<H1PoolConn>(mut cur) {
-            Option.Some { value: c } => {
-                let H1PoolConn { br, host: _, port: _, scheme: _ } = move c
-                br.close()
-            }
-            Option.None => break,
-        }
-    }
-    h1_free_pool_empty(move cur)
-}
-
-priv fn h1_pool_take(move pool: Vec<H1PoolConn>, host: str, port: u16, scheme: str) -> (Vec<H1PoolConn>, H1PoolTake) needs { std.sys.Net } {
-    let kept0: Vec<H1PoolConn> = std.Vec.new_linear<H1PoolConn>()
-    let found0: Vec<H1PoolConn> = std.Vec.new_linear<H1PoolConn>()
-    let result: (Vec<H1PoolConn>, Vec<H1PoolConn>, Vec<H1PoolConn>, bool) = loop (
-        rem: Vec<H1PoolConn> = pool,
-        kept: Vec<H1PoolConn> = kept0,
-        found: Vec<H1PoolConn> = found0,
-        got: bool = false,
-    ) {
-        match std.Vec.try_pop<H1PoolConn>(mut rem) {
-            Option.Some { value: conn } => {
-                let matches: bool = conn.host == host && conn.port == port && conn.scheme == scheme && !(conn.br.has_buffered() || raw_fd_readable(conn.br.fd()))
-                if matches && !got {
-                    let f2: Vec<H1PoolConn> = found
-                    std.Vec.push_linear<H1PoolConn>(mut f2, move conn)
-                    continue(rem, kept, f2, true)
-                }
-                let k2: Vec<H1PoolConn> = kept
-                std.Vec.push_linear<H1PoolConn>(mut k2, move conn)
-                continue(rem, k2, found, got)
-            }
-            Option.None => break (kept, found, rem, got),
-        }
-    }
-    let (kept_end, found_end, rem_empty, got) = result
-    h1_free_pool_empty(move rem_empty)
-    match std.Vec.try_pop<H1PoolConn>(mut found_end) {
-        Option.Some { value: c } => {
-            h1_free_pool_empty(move found_end)
-            (kept_end, H1PoolTake.Conn { conn: c })
-        }
-        Option.None => {
-            h1_free_pool_empty(move found_end)
-            (kept_end, H1PoolTake.Empty)
-        }
-    }
-}
-
-priv fn h1_pool_put(move pool: Vec<H1PoolConn>, host: str, port: u16, scheme: str, move br: BufRead) -> Vec<H1PoolConn> {
-    let p: Vec<H1PoolConn> = pool
-    let conn: H1PoolConn = H1PoolConn { br: br, host: host.clone(), port: port, scheme: scheme.clone() }
-    std.Vec.push_linear<H1PoolConn>(mut p, move conn)
-    p
 }

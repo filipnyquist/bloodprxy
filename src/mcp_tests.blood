@@ -3,7 +3,10 @@ namespace bloodprxy
 test "MCP dispatch answers initialize, tools, rules, and errors" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
         let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/nonexistent-ca", "/tmp/nonexistent.log", 0u64)
-        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: "/tmp/nonexistent-ca", log_path: "/tmp/nonexistent.log", upstream_ca_path: "", upstream_proxy: "" }
+        let inert_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let inert_sink: std.sync.Sink<H1PoolReq> = inert_ch.sink()
+        std.sync.Channel.close_drain<H1PoolReq>(move inert_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: "/tmp/nonexistent-ca", log_path: "/tmp/nonexistent.log", upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool_client_new(move inert_sink) }
         let init: McpReply = mcp_dispatch(ctx, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
         assert init.status == 200u16 && init.body.contains("\"protocolVersion\":\"2026-07-28\"")
         let tools: McpReply = mcp_dispatch(ctx, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")
@@ -20,7 +23,8 @@ test "MCP dispatch answers initialize, tools, rules, and errors" {
         assert bad.body.contains("-32601")
         let parse: McpReply = mcp_dispatch(ctx, "not json")
         assert parse.status == 400u16 && parse.body.contains("-32700")
-        let ProxyCtx { store: st, .. } = ctx
+        let ProxyCtx { store: st, h1_pool: hp, .. } = ctx
+        h1_pool_release_client(move hp)
         let _ = std.sync.Shared.release_mutex<FlowStore>(st)
     }
 }

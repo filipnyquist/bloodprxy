@@ -7,11 +7,12 @@ pub struct ProxyCtx {
     pub log_path: str,
     pub upstream_ca_path: str,
     pub upstream_proxy: str = "",
+    pub h1_pool: std.sync.Shared<std.sync.Mutex<H1PoolClient>>,
 }
 
 @derive(Eq, Show)
 pub enum ReqRead {
-    Ok { method: str, raw: str, target: str, chunked: bool, content_length: u64 },
+    Ok { method: str, raw: str, target: str, chunked: bool, content_length: u64, keep_alive: bool },
     Eof,
     Error { message: str },
 }
@@ -22,6 +23,7 @@ pub struct LenientHeadInfo {
     pub target: str,
     pub chunked: bool,
     pub content_length: u64,
+    pub keep_alive: bool,
 }
 
 priv fn lenient_u64(value: str) -> Option<u64> {
@@ -54,6 +56,10 @@ pub fn parse_head_lenient(raw: str) -> Option<LenientHeadInfo> {
     let sp2: u64 = line.find_from(" ", after) ?? line.len
     if sp2 <= after { return Option.None }
     let target: str = line[after..sp2].clone()
+    let ver_text: str = if sp2 < line.len { line[sp2 + 1u64..line.len].trim().clone() } else { "HTTP/1.1" }
+    let is_http11: bool = ver_text.contains("1.1")
+    let conn_close: bool = false
+    let conn_keep: bool = false
     let head_end: u64 = if raw.len >= 4u64 { raw.len - 4u64 } else { raw.len }
     let start: u64 = if le + 2u64 > head_end { head_end } else { le + 2u64 }
     let chunked: bool = false
@@ -77,9 +83,14 @@ pub fn parse_head_lenient(raw: str) -> Option<LenientHeadInfo> {
                     Option.None => (),
                 }
             }
+        } else if name == "connection" {
+            let lv: str = std.text.lower(value)
+            if lv.contains("close") { conn_close = true }
+            if lv.contains("keep-alive") { conn_keep = true }
         }
     }
-    Option.Some { value: LenientHeadInfo { method: method, target: target, chunked: chunked, content_length: cl } }
+    let keep_alive: bool = if conn_close { false } else if is_http11 { true } else { conn_keep }
+    Option.Some { value: LenientHeadInfo { method: method, target: target, chunked: chunked, content_length: cl, keep_alive: keep_alive } }
 }
 
 pub linear enum UpstreamResult {
@@ -109,12 +120,12 @@ pub fn read_request_head(move c: BufRead) -> (BufRead, ReqRead) needs { std.sys.
                     let len: u64 = head.target.len.to_u64()
                     let target: str = std.text.from_utf8_lossy(bytes[off..off + len])
                     let method: str = http.method_name(head.method).clone()
-                    (next, ReqRead.Ok { method: method, raw: raw, target: target, chunked: head.chunked, content_length: head.content_length })
+                    (next, ReqRead.Ok { method: method, raw: raw, target: target, chunked: head.chunked, content_length: head.content_length, keep_alive: head.keep_alive })
                 }
                 Result.Err(_) => {
                     match parse_head_lenient(raw.clone()) {
                         Option.Some { value: info } => {
-                            (next, ReqRead.Ok { method: info.method, raw: raw, target: info.target, chunked: info.chunked, content_length: info.content_length })
+                            (next, ReqRead.Ok { method: info.method, raw: raw, target: info.target, chunked: info.chunked, content_length: info.content_length, keep_alive: info.keep_alive })
                         }
                         Option.None => (next, ReqRead.Error { message: "malformed request head" }),
                     }
@@ -780,6 +791,41 @@ pub fn exchange_http(
     }
 }
 
+priv fn serve_h1_mitm_loop(
+    move client: BufRead,
+    ctx: ProxyCtx,
+    auth: Authority,
+    alpn: str,
+) -> () needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let _done: () = loop (cur: BufRead = client) {
+        let (cur2, rr) = read_request_head(cur)
+        match rr {
+            ReqRead.Eof => {
+                cur2.close_graceful()
+                break
+            }
+            ReqRead.Error { message: _ } => {
+                cur2.close_graceful()
+                break
+            }
+            ReqRead.Ok { method: method, raw, target, chunked, content_length, keep_alive } => {
+                let hdrs: str = header_block_of_head(raw)
+                let fast: bool = store_fast_path_enabled(ctx.store)
+                let upgrade: bool = header_lookup(hdrs, "upgrade") is Option.Some { .. }
+                if fast && !upgrade && method != "CONNECT" {
+                    match exchange_transparent_keep(cur2, ctx, auth.host, auth.port, "https", target, raw, method, true, chunked, content_length, keep_alive) {
+                        H1KeepOut.Keep { client: next } => continue(next),
+                        H1KeepOut.Closed => break,
+                    }
+                } else {
+                    let _ = exchange_http(cur2, ctx, "https", auth.host, auth.port, target, raw, method, alpn, true, 0u64, "proxy", chunked, content_length)
+                    break
+                }
+            }
+        }
+    }
+}
+
 priv fn handle_connect(
     move client: BufRead,
     ctx: ProxyCtx,
@@ -879,22 +925,8 @@ priv fn handle_connect(
                         return flow
                     }
                     let alpn: str = "http/1.1"
-                    let (tls_client, rr) = read_request_head(tls_client)
-                    match rr {
-                        ReqRead.Eof => {
-                            tls_client.close_graceful()
-                            flow.error = "client closed after CONNECT"
-                            finish_flow(ctx, flow)
-                        }
-                        ReqRead.Error { message } => {
-                            tls_client.close_graceful()
-                            flow.error = message
-                            finish_flow(ctx, flow)
-                        }
-                        ReqRead.Ok { method: method, raw, target, chunked, content_length } => {
-                            exchange_http(tls_client, ctx, "https", auth.host, auth.port, target, raw, method, alpn, true, 0u64, "proxy", chunked, content_length)
-                        }
-                    }
+                    serve_h1_mitm_loop(tls_client, ctx, auth, alpn)
+                    flow
                 }
             }
         }
@@ -948,75 +980,98 @@ pub fn sniff_h2c_preface(move c: BufRead) -> (BufRead, bool) needs { std.sys.Net
     result
 }
 
+priv fn serve_h1_client_loop(
+    move client: BufRead,
+    ctx: ProxyCtx,
+) -> () needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let _done: () = loop (cur: BufRead = client) {
+        let (cur2, rr) = read_request_head(cur)
+        match rr {
+            ReqRead.Eof => {
+                cur2.close()
+                break
+            }
+            ReqRead.Error { message } => {
+                let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad request: ${message}\n")
+                reply_then_close(cur2, resp)
+                break
+            }
+            ReqRead.Ok { method: method, raw, target, chunked, content_length, keep_alive } => {
+                let h1_hdrs: str = header_block_of_head(raw)
+                if !auth_proxy_ok(ctx.store, h1_hdrs) {
+                    reply_then_close(cur2, proxy_auth_challenge())
+                    break
+                }
+                if method == "CONNECT" {
+                    let auth_opt: Option<Authority> = parse_authority(target, 443u16)
+                    match auth_opt {
+                        Option.None => {
+                            let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad CONNECT authority\n")
+                            reply_then_close(cur2, resp)
+                        }
+                        Option.Some { value: auth } => {
+                            let _ = handle_connect(cur2, ctx, auth, raw, "")
+                        }
+                    }
+                    break
+                }
+                let headers: str = header_block_of_head(raw)
+                let scheme: str = "http"
+                let host: str = ""
+                let port: u16 = 80u16
+                let up_target: str = target.clone()
+                if parse_absolute_target(target) is Option.Some { value: abs } {
+                    scheme = abs.scheme
+                    host = abs.host
+                    port = abs.port
+                    up_target = abs.path
+                } else {
+                    let host_hdr: Option<str> = header_lookup(headers, "host")
+                    match host_hdr {
+                        Option.None => {
+                            let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "missing Host header\n")
+                            reply_then_close(cur2, resp)
+                            break
+                        }
+                        Option.Some { value: hh } => {
+                            match parse_authority(hh, 80u16) {
+                                Option.None => {
+                                    let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad Host header\n")
+                                    reply_then_close(cur2, resp)
+                                    break
+                                }
+                                Option.Some { value: a } => {
+                                    host = a.host
+                                    port = a.port
+                                }
+                            }
+                        }
+                    }
+                }
+                let secured: bool = scheme == "https"
+                let fast: bool = store_fast_path_enabled(ctx.store)
+                let upgrade: bool = header_lookup(headers, "upgrade") is Option.Some { .. }
+                if fast && !upgrade {
+                    match exchange_transparent_keep(cur2, ctx, host, port, scheme, up_target, raw, method, secured, chunked, content_length, keep_alive) {
+                        H1KeepOut.Keep { client: next } => continue(next),
+                        H1KeepOut.Closed => break,
+                    }
+                } else {
+                    let _ = exchange_http(cur2, ctx, scheme, host, port, up_target, raw, method, "", secured, 0u64, "proxy", chunked, content_length)
+                    break
+                }
+            }
+        }
+    }
+}
+
 pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let (sniffed, is_h2c) = sniff_h2c_preface(client)
     if is_h2c {
         handle_h2_connection(sniffed, ctx, "", 0u16, false)
         return
     }
-    let (c, rr) = read_request_head(sniffed)
-    match rr {
-        ReqRead.Eof => c.close(),
-        ReqRead.Error { message } => {
-            let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad request: ${message}\n")
-            reply_then_close(c, resp)
-        }
-        ReqRead.Ok { method: method, raw, target, chunked, content_length } => {
-            let h1_hdrs: str = header_block_of_head(raw)
-            if !auth_proxy_ok(ctx.store, h1_hdrs) {
-                reply_then_close(c, proxy_auth_challenge())
-                return
-            }
-            if method == "CONNECT" {
-                let auth_opt: Option<Authority> = parse_authority(target, 443u16)
-                match auth_opt {
-                    Option.None => {
-                        let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad CONNECT authority\n")
-                        reply_then_close(c, resp)
-                    }
-                    Option.Some { value: auth } => {
-                        let _ = handle_connect(c, ctx, auth, raw, "")
-                    }
-                }
-                return
-            }
-            let headers: str = header_block_of_head(raw)
-            let scheme: str = "http"
-            let host: str = ""
-            let port: u16 = 80u16
-            let up_target: str = target.clone()
-            if parse_absolute_target(target) is Option.Some { value: abs } {
-                scheme = abs.scheme
-                host = abs.host
-                port = abs.port
-                up_target = abs.path
-            } else {
-                let host_hdr: Option<str> = header_lookup(headers, "host")
-                match host_hdr {
-                    Option.None => {
-                        let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "missing Host header\n")
-                        reply_then_close(c, resp)
-                        return
-                    }
-                    Option.Some { value: hh } => {
-                        match parse_authority(hh, 80u16) {
-                            Option.None => {
-                                let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad Host header\n")
-                                reply_then_close(c, resp)
-                                return
-                            }
-                            Option.Some { value: a } => {
-                                host = a.host
-                                port = a.port
-                            }
-                        }
-                    }
-                }
-            }
-            let secured: bool = scheme == "https"
-            let _ = exchange_http(c, ctx, scheme, host, port, up_target, raw, method, "", secured, 0u64, "proxy", chunked, content_length)
-        }
-    }
+    serve_h1_client_loop(sniffed, ctx)
 }
 
 pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
@@ -1125,6 +1180,187 @@ pub fn replay_flow(
                     }
                 }
             }
+        }
+    }
+}
+
+// ── HTTP/1.1 client keep-alive and transparent pooled pass-through ───────────
+
+pub linear enum H1KeepOut {
+    Keep { client: BufRead },
+    Closed,
+}
+
+priv fn h1_request_reusable(raw_head: str, headers: str) -> bool {
+    let line_end: u64 = raw_head.find("\r\n") ?? raw_head.find("\n") ?? raw_head.len
+    let first: str = raw_head[0..line_end].trim()
+    if !first.contains("HTTP/1.1") { return false }
+    match header_lookup(headers, "connection") {
+        Option.Some { value: v } => !std.text.lower(v).contains("close"),
+        Option.None => true,
+    }
+}
+
+priv fn h1_transparent_fail(move client: BufRead, ctx: ProxyCtx, flow: Flow, status: u16, msg: str) -> H1KeepOut needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let f: Flow = flow_clone(flow)
+    let resp: Vec<u8> = build_synthetic_response(status, "text/plain", "${msg}\n")
+    reply_then_close(client, resp)
+    f.status = status
+    f.resp_headers = "Content-Type: text/plain"
+    f.resp_body = "${msg}\n"
+    f.resp_body_len = f.resp_body.len
+    f.error = msg.clone()
+    let _ = finish_flow(ctx, f)
+    H1KeepOut.Closed
+}
+
+pub linear enum H1Attempt {
+    Ok { upstream: BufRead, head: RespHead, raw: str },
+    Failed { message: str },
+}
+
+priv fn h1_attempt(move upstream: BufRead, bytes: Vec<u8>, is_head: bool) -> H1Attempt needs { std.sys.Net } {
+    let (up, wf) = upstream.write(bytes.view_of())
+    match wf {
+        IoFlow.Error { message } => {
+            up.close()
+            return H1Attempt.Failed { message: "upstream write failed: ${message}" }
+        }
+        _ => (),
+    }
+    let (up, rr) = read_response_head(up, is_head)
+    match rr {
+        RespRead.Ok { head, raw } => H1Attempt.Ok { upstream: up, head: head, raw: raw },
+        RespRead.Eof => {
+            up.close()
+            H1Attempt.Failed { message: "upstream closed without response" }
+        }
+        RespRead.Error { message } => {
+            up.close()
+            H1Attempt.Failed { message: "upstream response error: ${message}" }
+        }
+    }
+}
+
+priv fn exchange_transparent_keep(
+    move client: BufRead,
+    ctx: ProxyCtx,
+    host: str,
+    port: u16,
+    scheme: str,
+    target: str,
+    raw_head: str,
+    method: str,
+    secured: bool,
+    chunked: bool,
+    content_length: u64,
+    client_keep_alive: bool,
+) -> H1KeepOut needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    let started: u64 = now_ms()
+    let req_line_end: u64 = find_request_line_end(raw_head)
+    let request_line: str = raw_head[0..req_line_end].trim().clone()
+    let headers: str = header_block_of_head(raw_head)
+    let flow: Flow = Flow {
+        started_ms: started,
+        method: method.clone(),
+        scheme: scheme.clone(),
+        host: host.clone(),
+        port: port,
+        path: target.clone(),
+        protocol: "http/1.1",
+        tls: secured,
+        alpn: "",
+        req_headers: headers.clone(),
+        request_line: request_line,
+        req_content_type: header_lookup(headers, "content-type") ?? "",
+        source: "proxy",
+    }
+    let (client, body_out) = read_raw_request_body(client, chunked, content_length, CAPTURE_CAP)
+    let raw_body: Vec<u8> = match body_out {
+        RawBodyOutcome.Error { message } => {
+            return h1_transparent_fail(client, ctx, flow, 400u16, "bad request body: ${message}")
+        }
+        RawBodyOutcome.Ok { raw, decoded, total, truncated } => {
+            flow.req_body = std.text.from_utf8_lossy(decoded)
+            flow.req_body_len = total
+            flow.req_truncated = truncated
+            raw
+        }
+    }
+    let host_present: bool = header_lookup(headers, "host") is Option.Some { .. }
+    let host_header: str = header_lookup(headers, "host") ?? host_for_header(host, port)
+    let upstream_bytes: Vec<u8> = build_raw_upstream_request(raw_head, method, target, host_header, host_present, raw_body.view_of())
+    let take: H1PoolTake = h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone())
+    let from_pool: bool = take is H1PoolTake.Conn { .. }
+    let opened: UpstreamResult = match take {
+        H1PoolTake.Conn { conn } => {
+            let H1PoolConn { br, host: _, port: _, scheme: _ } = move conn
+            UpstreamResult.Open { br: br }
+        }
+        H1PoolTake.Empty => open_upstream(host.clone(), port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy),
+    }
+    let upstream: BufRead = match opened {
+        UpstreamResult.Failed { message } => {
+            return h1_transparent_fail(client, ctx, flow, 502u16, "upstream error: ${message}")
+        }
+        UpstreamResult.Open { br: br } => br,
+    }
+    let is_head: bool = method == "HEAD"
+    let att1: H1Attempt = h1_attempt(upstream, upstream_bytes.clone(), is_head)
+    let outcome: H1Attempt = match att1 {
+        H1Attempt.Ok { upstream: up, head: h, raw: r } => H1Attempt.Ok { upstream: up, head: h, raw: r },
+        H1Attempt.Failed { message } => {
+            if from_pool {
+                let opened2: UpstreamResult = open_upstream(host.clone(), port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy)
+                match opened2 {
+                    UpstreamResult.Failed { message: m2 } => H1Attempt.Failed { message: "upstream error: ${m2}" },
+                    UpstreamResult.Open { br: br2 } => h1_attempt(br2, upstream_bytes, is_head),
+                }
+            } else {
+                H1Attempt.Failed { message: message }
+            }
+        }
+    }
+    match outcome {
+        H1Attempt.Failed { message } => {
+            return h1_transparent_fail(client, ctx, flow, 502u16, message)
+        }
+        H1Attempt.Ok { upstream: upstream, head: resp_head, raw: resp_raw } => {
+            flow.status = resp_head.status
+            flow.resp_headers = resp_head.headers.clone()
+            flow.resp_content_type = header_lookup(resp_head.headers, "content-type") ?? ""
+            let resp_reuse: bool = response_reusable(resp_raw.clone(), resp_head.headers.clone(), resp_head.framing, resp_head.status)
+            let req_reuse: bool = h1_request_reusable(raw_head, headers)
+            let (client, wf2) = client.write(std.bytes.of_str(resp_raw).view_of())
+            match wf2 {
+                IoFlow.Error { message } => {
+                    upstream.close()
+                    client.close()
+                    flow.error = message
+                    let _ = finish_flow(ctx, flow)
+                    return H1KeepOut.Closed
+                }
+                _ => (),
+            }
+            let (client, upstream, relay) = relay_body_keep(client, upstream, resp_head.framing, CAPTURE_CAP)
+            flow.resp_body = std.text.from_utf8_lossy(relay.body.view_of())
+            flow.resp_body_len = relay.total
+            flow.resp_truncated = relay.truncated
+            flow.error = relay.error.clone()
+            let is_sse: bool = headers_contain_type(flow.resp_headers, "text/event-stream")
+            flow.kind = if is_sse { "sse" } else { "http" }
+            let _ = finish_flow(ctx, flow)
+            if resp_reuse && req_reuse {
+                h1_pool_give(ctx.h1_pool, H1PoolConn { br: upstream, host: host.clone(), port: port, scheme: scheme.clone() })
+            } else {
+                upstream.close()
+            }
+            let keep_client: bool = client_keep_alive && resp_reuse && relay.error.len == 0u64
+            if keep_client {
+                return H1KeepOut.Keep { client: client }
+            }
+            client.close_graceful()
+            H1KeepOut.Closed
         }
     }
 }

@@ -169,7 +169,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
         ReqRead.Error { message } => {
             admin_reply(c, 400u16, "text/plain", "bad request: ${message}\n", "")
         }
-        ReqRead.Ok { method: method, raw, target, chunked, content_length } => {
+        ReqRead.Ok { method: method, raw, target, chunked, content_length, keep_alive: _ } => {
             let path: str = path_of(target)
             let (c2, body_out) = read_request_body(c, chunked, content_length, 2_097_152u64)
             let body_text: str = match body_out {

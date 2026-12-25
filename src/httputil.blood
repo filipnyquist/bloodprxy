@@ -318,3 +318,17 @@ pub fn now_ms() -> u64 needs { std.sys.Clock } {
     if ns <= 0i64 { return 0u64 }
     (ns / 1_000_000i64).to_u64()
 }
+
+
+/// True when an upstream HTTP/1.1 response framing and Connection header allow reusing its socket.
+pub fn response_reusable(raw_head: str, headers: str, framing: Framing, status: u16) -> bool {
+    if status == 101u16 { return false }
+    if framing is Framing.UntilClose { return false }
+    let line_end: u64 = raw_head.find("\r\n") ?? raw_head.find("\n") ?? raw_head.len
+    let first: str = raw_head[0..line_end].trim()
+    if !first.starts_with("HTTP/1.1") { return false }
+    match header_lookup(headers, "connection") {
+        Option.Some { value: v } => !std.text.lower(v).contains("close"),
+        Option.None => true,
+    }
+}

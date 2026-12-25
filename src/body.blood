@@ -255,6 +255,16 @@ pub fn relay_body_and_close(
     res
 }
 
+/// Relays a framed response body without closing either side (for HTTP/1.1 keep-alive reuse).
+pub fn relay_body_keep(move client: BufRead, move upstream: BufRead, framing: Framing, cap: u64) -> (BufRead, BufRead, RelayResult) needs { std.sys.Net } {
+    match framing {
+        Framing.Empty => (client, upstream, RelayResult { body: Vec.new(), total: 0u64, truncated: false, error: "" }),
+        Framing.Sized { len } => relay_sized(client, upstream, len, cap),
+        Framing.Chunked => relay_chunked(client, upstream, cap),
+        Framing.UntilClose => relay_until_close(client, upstream, cap),
+    }
+}
+
 /// Buffered body reader for response rules and interactive response interception.
 pub fn read_full_body(move u: BufRead, framing: Framing, cap: u64) -> (BufRead, BodyOutcome) needs { std.sys.Net } {
     match framing {

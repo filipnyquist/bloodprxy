@@ -270,12 +270,21 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
         store_clickhouse_status(store, "connecting")
     }
     store_set_upstream_proxy(store, redact_upstream_proxy(upstream_proxy))
-    let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: data_dir.clone(), log_path: log_path, upstream_ca_path: upstream_ca.clone(), upstream_proxy: upstream_proxy.clone() }
-    std.tasks.parallel_for(workers, |wi: u64| -> () {
-        cli_worker(wi, admin_raw, proxy_raw, ctx, ch_url, admin_workers)
-    })
-    let ProxyCtx { store: st, .. } = ctx
-    std.sync.Shared.release_mutex<FlowStore>(st)
+    let h1_req_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+    let h1_pool_sink: std.sync.Sink<H1PoolReq> = h1_req_ch.sink()
+    let h1_pool_sh: std.sync.Shared<std.sync.Mutex<H1PoolClient>> = h1_pool_client_new(move h1_pool_sink)
+    let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: data_dir.clone(), log_path: log_path, upstream_ca_path: upstream_ca.clone(), upstream_proxy: upstream_proxy.clone(), h1_pool: h1_pool_sh }
+    scope {
+        let pool_task = fork { h1_pool_task(h1_req_ch) }
+        std.tasks.parallel_for(workers, |wi: u64| -> () {
+            cli_worker(wi, admin_raw, proxy_raw, ctx, ch_url, admin_workers)
+        })
+        let ProxyCtx { store: st, h1_pool: hp, .. } = ctx
+        h1_pool_release_client(move hp)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move pool_task)
+        std.sync.Channel.close_drain<H1PoolReq>(move h1_req_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+        std.sync.Shared.release_mutex<FlowStore>(st)
+    }
     0u8
 }
 

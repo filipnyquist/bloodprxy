@@ -1,0 +1,253 @@
+/// Global HTTP/1.1 upstream keep-alive connection pool shared across proxy workers.
+namespace bloodprxy
+
+pub linear struct H1PoolConn {
+    pub br: BufRead,
+    pub host: str,
+    pub port: u16,
+    pub scheme: str,
+}
+
+pub linear enum H1PoolTake {
+    Empty,
+    Conn { conn: H1PoolConn },
+}
+
+pub linear enum H1PoolReply {
+    Conn { conn: H1PoolConn },
+    Empty,
+}
+
+pub linear enum H1PoolReq {
+    Acquire { host: str, port: u16, scheme: str, reply: std.sync.Sink<H1PoolReply> },
+    Give { conn: H1PoolConn },
+}
+
+pub linear struct H1PoolClient {
+    priv sink: std.sync.Sink<H1PoolReq>,
+}
+
+priv fn h1_fd_readable(raw: i32) -> bool needs { std.sys.Net } {
+    let fd: std.os.Fd = std.os.from_raw(raw)
+    let n: u64 = try { std.sys.Net.readable(fd) ? } catch { std.sys.IoError { .. } => 0u64 }
+    let _ = std.os.into_raw(move fd)
+    n > 0u64
+}
+
+priv fn h1_pool_free_empty(move v: Vec<H1PoolConn>) needs { std.sys.Net } {
+    match std.Vec.into_empty<H1PoolConn>(move v) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: bad } => {
+            std.Vec.drain_with<H1PoolConn>(move bad, |move c: H1PoolConn| {
+                let H1PoolConn { br, host: _, port: _, scheme: _ } = move c
+                br.close()
+            })
+        },
+    }
+}
+
+pub fn h1_cleanup_pool(move v: Vec<H1PoolConn>) needs { std.sys.Net } {
+    let cur: Vec<H1PoolConn> = v
+    loop {
+        match std.Vec.try_pop<H1PoolConn>(mut cur) {
+            Option.Some { value: c } => {
+                let H1PoolConn { br, host: _, port: _, scheme: _ } = move c
+                br.close()
+            }
+            Option.None => break,
+        }
+    }
+    h1_pool_free_empty(move cur)
+}
+
+pub fn h1_pool_take(move pool: Vec<H1PoolConn>, host: str, port: u16, scheme: str) -> (Vec<H1PoolConn>, H1PoolTake) needs { std.sys.Net } {
+    let kept0: Vec<H1PoolConn> = std.Vec.new_linear<H1PoolConn>()
+    let found0: Vec<H1PoolConn> = std.Vec.new_linear<H1PoolConn>()
+    let result: (Vec<H1PoolConn>, Vec<H1PoolConn>, Vec<H1PoolConn>, bool) = loop (
+        rem: Vec<H1PoolConn> = pool,
+        kept: Vec<H1PoolConn> = kept0,
+        found: Vec<H1PoolConn> = found0,
+        got: bool = false,
+    ) {
+        match std.Vec.try_pop<H1PoolConn>(mut rem) {
+            Option.Some { value: conn } => {
+                let matches: bool = conn.host == host && conn.port == port && conn.scheme == scheme && !(conn.br.has_buffered() || h1_fd_readable(conn.br.fd()))
+                if matches && !got {
+                    let f2: Vec<H1PoolConn> = found
+                    std.Vec.push_linear<H1PoolConn>(mut f2, move conn)
+                    continue(rem, kept, f2, true)
+                }
+                let k2: Vec<H1PoolConn> = kept
+                std.Vec.push_linear<H1PoolConn>(mut k2, move conn)
+                continue(rem, k2, found, got)
+            }
+            Option.None => break (kept, found, rem, got),
+        }
+    }
+    let (kept_end, found_end, rem_empty, _got) = result
+    h1_pool_free_empty(move rem_empty)
+    match std.Vec.try_pop<H1PoolConn>(mut found_end) {
+        Option.Some { value: c } => {
+            h1_pool_free_empty(move found_end)
+            (kept_end, H1PoolTake.Conn { conn: c })
+        }
+        Option.None => {
+            h1_pool_free_empty(move found_end)
+            (kept_end, H1PoolTake.Empty)
+        }
+    }
+}
+
+pub fn h1_pool_merge(move pool: Vec<H1PoolConn>, move extra: Vec<H1PoolConn>) -> Vec<H1PoolConn> needs { std.sys.Net } {
+    let p: Vec<H1PoolConn> = pool
+    let cur: Vec<H1PoolConn> = extra
+    loop {
+        match std.Vec.try_pop<H1PoolConn>(mut cur) {
+            Option.Some { value: c } => {
+                std.Vec.push_linear<H1PoolConn>(mut p, move c)
+                continue
+            }
+            Option.None => break,
+        }
+    }
+    h1_pool_free_empty(move cur)
+    p
+}
+
+priv fn h1_drop_reply(move rep: H1PoolReply) needs { std.sys.Net } {
+    match move rep {
+        H1PoolReply.Conn { conn } => {
+            let H1PoolConn { br, host: _, port: _, scheme: _ } = move conn
+            br.close()
+        }
+        H1PoolReply.Empty => (),
+    }
+}
+
+pub fn h1_pool_drop_req_public(move req: H1PoolReq) needs { std.sys.Net } {
+    match move req {
+        H1PoolReq.Acquire { host: _, port: _, scheme: _, reply } => {
+            std.sync.Sink.release(move reply)
+        }
+        H1PoolReq.Give { conn } => {
+            let H1PoolConn { br, host: _, port: _, scheme: _ } = move conn
+            br.close()
+        }
+    }
+}
+
+priv fn h1_reply_send(move sink: std.sync.Sink<H1PoolReply>, move rep: H1PoolReply) needs { std.sys.Net } {
+    match sink.send(move rep) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: err } => match err {
+            std.sync.SendError.Full { item } => h1_drop_reply(move item),
+            std.sync.SendError.Closed { item } => h1_drop_reply(move item),
+        },
+    }
+    std.sync.Sink.release(move sink)
+}
+
+pub fn h1_pool_task(reqs: std.sync.Channel<H1PoolReq>) needs { std.sys.Net } {
+    let idle0: Vec<H1PoolConn> = std.Vec.new_linear<H1PoolConn>()
+    let idle_end: Vec<H1PoolConn> = loop (idle: Vec<H1PoolConn> = idle0) {
+        let rec: Result<H1PoolReq, std.sync.ChannelClosed> = try {
+            Result.Ok(reqs.recv()?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match rec {
+            Result.Err(_) => break idle,
+            Result.Ok { value: m } => {
+                match move m {
+                    H1PoolReq.Acquire { host, port, scheme, reply } => {
+                        let (idle2, take) = h1_pool_take(move idle, host, port, scheme)
+                        match take {
+                            H1PoolTake.Conn { conn } => h1_reply_send(move reply, H1PoolReply.Conn { conn: conn }),
+                            H1PoolTake.Empty => h1_reply_send(move reply, H1PoolReply.Empty),
+                        }
+                        continue(idle2)
+                    }
+                    H1PoolReq.Give { conn } => {
+                        let stale: bool = conn.br.has_buffered() || h1_fd_readable(conn.br.fd())
+                        if stale {
+                            let H1PoolConn { br, host: _, port: _, scheme: _ } = move conn
+                            br.close()
+                            continue(idle)
+                        }
+                        let idle2: Vec<H1PoolConn> = idle
+                        std.Vec.push_linear<H1PoolConn>(mut idle2, move conn)
+                        continue(idle2)
+                    }
+                }
+            }
+        }
+    }
+    h1_cleanup_pool(move idle_end)
+}
+
+pub fn h1_pool_client_new(move sink: std.sync.Sink<H1PoolReq>) -> std.sync.Shared<std.sync.Mutex<H1PoolClient>> {
+    std.sync.Shared.new_mutex<H1PoolClient>(H1PoolClient { sink: sink })
+}
+
+pub fn h1_pool_acquire(
+    pool: std.sync.Shared<std.sync.Mutex<H1PoolClient>>,
+    host: str,
+    port: u16,
+    scheme: str,
+) -> H1PoolTake needs { std.sys.Net } {
+    let rep_ch = std.sync.Channel.new<H1PoolReply>(1u64)
+    let rep_sink = rep_ch.sink()
+    let sent: bool = std.sync.Shared.with_mutex<H1PoolClient, bool>(pool, |mut c: H1PoolClient| -> bool {
+        let rs: std.sync.Sink<H1PoolReply> = move rep_sink
+        let req: H1PoolReq = H1PoolReq.Acquire { host: host.clone(), port: port, scheme: scheme.clone(), reply: rs }
+        match c.sink.send(move req) {
+            Result.Ok { value: _ } => true,
+            Result.Err { error: err } => match err {
+                std.sync.SendError.Full { item } => { h1_pool_drop_req_public(move item); false }
+                std.sync.SendError.Closed { item } => { h1_pool_drop_req_public(move item); false }
+            },
+        }
+    })
+    if !sent {
+        std.sync.Channel.close_drain<H1PoolReply>(move rep_ch, |move r: H1PoolReply| {
+            h1_drop_reply(move r)
+        })
+        return H1PoolTake.Empty
+    }
+    let rec: Result<H1PoolReply, std.sync.ChannelClosed> = try {
+        Result.Ok(rep_ch.recv()?)
+    } catch {
+        e => Result.Err(e)
+    }
+    std.sync.Channel.close_drain<H1PoolReply>(move rep_ch, |move r: H1PoolReply| {
+        h1_drop_reply(move r)
+    })
+    match rec {
+        Result.Ok { value: rep } => match rep {
+            H1PoolReply.Conn { conn } => H1PoolTake.Conn { conn: conn },
+            H1PoolReply.Empty => H1PoolTake.Empty,
+        },
+        Result.Err(_) => H1PoolTake.Empty,
+    }
+}
+
+pub fn h1_pool_give(pool: std.sync.Shared<std.sync.Mutex<H1PoolClient>>, move conn: H1PoolConn) needs { std.sys.Net } {
+    let ignored: bool = std.sync.Shared.with_mutex<H1PoolClient, bool>(pool, |mut c: H1PoolClient| -> bool {
+        let gc: H1PoolConn = move conn
+        match c.sink.send(H1PoolReq.Give { conn: gc }) {
+            Result.Ok { value: _ } => true,
+            Result.Err { error: err } => match err {
+                std.sync.SendError.Full { item } => { h1_pool_drop_req_public(move item); false }
+                std.sync.SendError.Closed { item } => { h1_pool_drop_req_public(move item); false }
+            },
+        }
+    })
+    let _ = ignored
+}
+
+pub fn h1_pool_release_client(move pool: std.sync.Shared<std.sync.Mutex<H1PoolClient>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with<H1PoolClient>(pool, |move c: H1PoolClient| {
+        let H1PoolClient { sink } = move c
+        std.sync.Sink.release(move sink)
+    })
+}
