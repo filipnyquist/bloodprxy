@@ -1203,3 +1203,11 @@ pub fn store_fast_path_enabled(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) ->
         st.rules.len() == 0u64 && !st.intercept.enabled
     })
 }
+
+
+pub fn ensure_content_length_header(headers: str, len: u64) -> str {
+    match header_lookup(headers, "content-length") {
+        Option.Some { value: _ } => headers.clone(),
+        Option.None => "${headers}Content-Length: ${len}\r\n",
+    }
+}

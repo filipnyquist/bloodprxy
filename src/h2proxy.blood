@@ -237,7 +237,7 @@ pub fn H2Session.read_event(move s: H2Session) -> (H2Session, H2EventOut) needs 
             break (c, h, rx, cursor, tx, sh, "", true, H2EventOut.Eof)
         }
         if cursor >= rx.len() {
-            let (nc, flow) = c.read_some(16_384u64)
+            let (nc, flow) = c.read_some(65_536u64)
             match flow {
                 IoFlow.Data { bytes } => {
                     let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 64u64)
@@ -283,7 +283,7 @@ pub fn H2Session.read_event(move s: H2Session) -> (H2Session, H2EventOut) needs 
                         if cursor == before && cursor < rx.len() {
                             // Partial frame remains at the tail of rx: compact consumed bytes and append.
                             if cursor > 0u64 { rx.consume(cursor) }
-                            let (nc, flow) = c2.read_some(16_384u64)
+                            let (nc, flow) = c2.read_some(65_536u64)
                             match flow {
                                 IoFlow.Data { bytes } => {
                                     let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 64u64)
@@ -1116,8 +1116,7 @@ priv fn h2_process_stream(
                             let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
                             let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
                             let body_rules: bool = rules_need_body(resp_rules.clone())
-                            let streaming_framing: bool = resp_head.framing is Framing.Chunked || resp_head.framing is Framing.UntilClose
-                            if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules && streaming_framing {
+                            if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules {
                                 return h2_streaming_intercept_h1(s, mut pending, mut ready, cap, stream, ctx, upstream, resp_head, is_head, method, host, target, resp_rules, intercept_resp, is_sse, mut flow)
                             }
                             if resp_rules.len() > 0u64 || intercept_resp {
@@ -1208,6 +1207,30 @@ priv fn h2_process_stream(
     }
 }
 
+priv fn h2_wait_fd(raw: i32, timeout_ns: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let pol_res: Result<std.sys.Poller, std.sys.IoError> = try { Result.Ok(std.sys.Poll.open()?) } catch { e => Result.Err(e) }
+    match pol_res {
+        Result.Err(_) => std.sys.Clock.sleep(std.time.millis(1)),
+        Result.Ok { value: poler } => {
+            let reg_ok: bool = try {
+                std.sys.Poll.register(mut poler, raw, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if reg_ok {
+                let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+                let _n: u64 = try {
+                    std.sys.Poll.wait(mut poler, mut evs, Option.Some { value: timeout_ns })?
+                } catch {
+                    std.sys.IoError { .. } => 0u64
+                }
+            }
+            let _ = try { std.sys.Poll.close(mut poler)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
 pub fn handle_h2_connection(
     move client: BufRead,
     ctx: ProxyCtx,
@@ -1272,9 +1295,15 @@ pub fn handle_h2_connection(
             }
             Option.None => (),
         }
-        let (d2, acts2) = h2_step_actives(ds, mut pending, mut ready, BUFFER_BODY_CAP, move acts, ctx)
-        let (d3, pl2) = h2_step_pool(d2, mut pending, mut ready, BUFFER_BODY_CAP, ctx, move pl)
-        std.sys.Clock.sleep(std.time.millis(1))
+        let (d2, acts2, work1, acount) = h2_step_actives(ds, mut pending, mut ready, BUFFER_BODY_CAP, move acts, ctx)
+        let (d3, pl2, work2, scount) = h2_step_pool(d2, mut pending, mut ready, BUFFER_BODY_CAP, ctx, move pl)
+        if !(work1 || work2) {
+            if acount > 0u64 || scount > 0u64 {
+                std.sys.Clock.sleep(std.time.nanos(100_000u64))
+            } else {
+                h2_wait_fd(d3.fd(), 100_000_000u64)
+            }
+        }
         continue(d3, acts2, pl2, false)
     }
     let (ds_end, acts_end, pl_end) = result
@@ -3307,6 +3336,13 @@ priv fn h2_active_step(
     }
 }
 
+priv fn h2_active_readable(a: H2Active) -> bool needs { std.sys.Net } {
+    match a.upstream {
+        H2UpLink.H1 { br } => br.has_buffered() || raw_fd_readable(br.fd()),
+        H2UpLink.H2 { up, uid: _ } => up.has_buffered() || raw_fd_readable(up.fd()),
+    }
+}
+
 priv fn h2_step_actives(
     move s: H2Session,
     mut pending: Vec<H2Pending>,
@@ -3314,27 +3350,32 @@ priv fn h2_step_actives(
     cap: u64,
     move acts: Vec<H2Active>,
     ctx: ProxyCtx,
-) -> (H2Session, Vec<H2Active>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> (H2Session, Vec<H2Active>, bool, u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     let kept0: Vec<H2Active> = std.Vec.new_linear<H2Active>()
-    let result: (H2Session, Vec<H2Active>, Vec<H2Active>) = loop (ds: H2Session = s, rem: Vec<H2Active> = acts, kept: Vec<H2Active> = kept0) {
+    let result: (H2Session, Vec<H2Active>, Vec<H2Active>, bool, u64) = loop (ds: H2Session = s, rem: Vec<H2Active> = acts, kept: Vec<H2Active> = kept0, worked: bool = false, count: u64 = 0u64) {
         match std.Vec.try_pop<H2Active>(mut rem) {
             Option.Some { value: item } => {
+                if !h2_active_readable(item) {
+                    let k0: Vec<H2Active> = kept
+                    std.Vec.push_linear<H2Active>(mut k0, move item)
+                    continue(ds, rem, k0, worked, count + 1u64)
+                }
                 let (ds2, out) = h2_active_step(ds, mut pending, mut ready, cap, ctx, move item)
                 match out {
                     H2StepOut.Continue { active: a2 } => {
                         let k2: Vec<H2Active> = kept
                         std.Vec.push_linear<H2Active>(mut k2, move a2)
-                        continue(ds2, rem, k2)
+                        continue(ds2, rem, k2, true, count + 1u64)
                     }
-                    H2StepOut.Done => continue(ds2, rem, kept),
+                    H2StepOut.Done => continue(ds2, rem, kept, true, count),
                 }
             }
-            Option.None => break (ds, kept, rem),
+            Option.None => break (ds, kept, rem, worked, count),
         }
     }
-    let (ds_end, kept_end, rem_empty) = result
+    let (ds_end, kept_end, rem_empty, worked_end, count_end) = result
     h2_free_active_vec(move rem_empty)
-    (ds_end, kept_end)
+    (ds_end, kept_end, worked_end, count_end)
 }
 
 pub struct H2PoolStream {
@@ -3613,15 +3654,17 @@ priv fn h2_step_pool(
     cap: u64,
     ctx: ProxyCtx,
     move pool0: Vec<H2PoolConn>,
-) -> (H2Session, Vec<H2PoolConn>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> (H2Session, Vec<H2PoolConn>, bool, u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     let _ = pending
     let _ = ready
     let _ = cap
     let kept0: Vec<H2PoolConn> = std.Vec.new_linear<H2PoolConn>()
-    let result: (H2Session, Vec<H2PoolConn>, Vec<H2PoolConn>) = loop (
+    let result: (H2Session, Vec<H2PoolConn>, Vec<H2PoolConn>, bool, u64) = loop (
         ds: H2Session = ds0,
         rem: Vec<H2PoolConn> = pool0,
         kept: Vec<H2PoolConn> = kept0,
+        worked: bool = false,
+        scount: u64 = 0u64,
     ) {
         match std.Vec.try_pop<H2PoolConn>(mut rem) {
             Option.Some { value: conn } => {
@@ -3629,7 +3672,8 @@ priv fn h2_step_pool(
                 let sess: H2Session = session
                 let sts: Vec<H2PoolStream> = streams
                 let alive: bool = true
-                if sess.has_buffered() || raw_fd_readable(sess.fd()) {
+                let did_read: bool = sess.has_buffered() || raw_fd_readable(sess.fd())
+                if did_read {
                     let (sess2, out) = sess.read_event()
                     sess = sess2
                     match out {
@@ -3655,19 +3699,20 @@ priv fn h2_step_pool(
                 }
                 if !alive || sess.broken().len > 0u64 || sess.is_eof() {
                     sess.close()
-                    continue(ds, rem, kept)
+                    continue(ds, rem, kept, worked || did_read, scount)
                 }
+                let nstreams: u64 = sts.len()
                 let rebuilt: H2PoolConn = H2PoolConn { session: sess, host: host, port: port, scheme: scheme, streams: sts }
                 let k2: Vec<H2PoolConn> = kept
                 std.Vec.push_linear<H2PoolConn>(mut k2, move rebuilt)
-                continue(ds, rem, k2)
+                continue(ds, rem, k2, worked || did_read, scount + nstreams)
             }
-            Option.None => break (ds, kept, rem),
+            Option.None => break (ds, kept, rem, worked, scount)
         }
     }
-    let (ds_end, kept_end, rem_empty) = result
+    let (ds_end, kept_end, rem_empty, worked_end, scount_end) = result
     h2_free_pool_empty(move rem_empty)
-    (ds_end, kept_end)
+    (ds_end, kept_end, worked_end, scount_end)
 }
 
 priv fn h2_fast_error(

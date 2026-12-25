@@ -533,7 +533,11 @@ priv fn respond_streaming_intercept(
             _ => (),
         }
     }
-    if resp_head.framing is Framing.Chunked { mut_headers = ensure_chunked_header(mut_headers) }
+    match resp_head.framing {
+        Framing.Chunked => { mut_headers = ensure_chunked_header(mut_headers) }
+        Framing.Sized { len } => { mut_headers = ensure_content_length_header(mut_headers, len) }
+        _ => (),
+    }
     let head_str: str = build_client_response_head(final_status, mut_headers.clone(), 0u64)
     let (c2, wf) = client.write(std.bytes.of_str(head_str).view_of())
     match wf {
@@ -760,8 +764,7 @@ pub fn exchange_http(
                                 let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
                                 let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
                                 let body_rules: bool = rules_need_body(resp_rules.clone())
-                                let streaming_framing: bool = resp_head.framing is Framing.Chunked || resp_head.framing is Framing.UntilClose
-                                if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules && streaming_framing {
+                                if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules {
                                     respond_streaming_intercept(client, upstream, ctx, flow, resp_head, method, host, target, resp_rules, intercept_resp, is_sse)
                                 } else if resp_rules.len() > 0u64 || intercept_resp {
                                     respond_buffered(client, upstream, ctx, flow, resp_head, method, host, target)

@@ -48,6 +48,8 @@ test "rules apply block header and body rewrites and store round-trips" {
     assert rules_need_body([Rule { name: "r", action: "replace_body" }])
     assert ensure_chunked_header("X: 1\r\n").contains("Transfer-Encoding: chunked")
     assert ensure_chunked_header("Transfer-Encoding: chunked\r\n").contains("Transfer-Encoding: chunked")
+    assert ensure_content_length_header("X: 1\r\n", 5u64).contains("Content-Length: 5")
+    assert ensure_content_length_header("Content-Length: 7\r\n", 5u64).contains("Content-Length: 7")
     let store = store_new("", "", "", "", 0u64)
     let id: u64 = store_add_rule(store, Rule { name: "r", action: "block" })
     assert id == 1u64
