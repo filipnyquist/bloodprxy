@@ -12,7 +12,7 @@ A request-catching HTTP(S) / `CONNECT` intercepting proxy written in [Blood](htt
 
 - **Forward proxy:** HTTP/1.1 absolute-form requests and `CONNECT` tunnels, with bidirectional streaming relay.
 - **HTTPS MITM:** P-256 CA and per-host leaf certificates minted on demand (`cert_ca_p256` / `cert_leaf_p256`), TLS 1.3 termination and upstream verification, ALPN `http/2` and `http/1.1`. TLS passthrough host patterns skip decryption for pinned clients.
-- **Native HTTP/2:** ALPN `h2` termination with multiplexed request streams, streaming request/response bodies, flow-control windows and `WINDOW_UPDATE` pumping, trailers, and upstream `h2` negotiation (with automatic `http/1.1` fallback). Rules, interception, capture, MCP detection, replay-compatible flow records, logging, and ClickHouse export apply to HTTP/2 flows (`protocol=h2`, `alpn=h2`).
+- **Native HTTP/2:** ALPN `h2` termination and cleartext `h2c` prior-knowledge clients, multiplexed request streams, streaming request/response bodies, flow-control windows and `WINDOW_UPDATE` pumping, trailers, and upstream `h2` negotiation (with automatic `http/1.1` fallback). HTTP/2 `CONNECT` tunnels and RFC 8441 extended `CONNECT` WebSocket streams are accepted (WebSocket is bridged to the origin over an HTTP/1.1 `Upgrade`). Rules, interception, capture, MCP detection, replay-compatible flow records, logging, and ClickHouse export apply to HTTP/2 flows (`protocol=h2`, `alpn=h2`).
 - **Streaming protocols:** SSE pass-through with capture (`kind=sse`), WebSocket upgrade relay with frame-level capture (`kind=ws`), chunked request and response bodies, large responses relayed incrementally with bounded capture.
 - **Rules:** block (`451`/custom status), add/override request or response headers (`set_header`), replace a body (`replace_body`), substring body rewrite (`find_replace_body`), with host/method/path matching.
 - **Interactive interception:** pause requests and/or responses, edit headers and bodies, forward, drop, or edit-then-forward from the UI, REST API, or MCP. Works for request and response phases.
@@ -58,6 +58,9 @@ curl --proxy http://127.0.0.1:8080 --cacert ~/.bloodproxy/ca.pem https://example
 
 # HTTPS over native HTTP/2 (ALPN h2 downstream and upstream when offered)
 curl --http2 --proxy http://127.0.0.1:8080 --cacert ~/.bloodproxy/ca.pem https://example.test/
+
+# Cleartext h2c prior-knowledge client: connect straight to the proxy port with HTTP/2,
+# using :authority / :path to address the target origin (e.g. Node http2.connect('http://127.0.0.1:8080'))
 
 # WebSocket over an HTTP proxy
 # GET http://host/path HTTP/1.1 + Upgrade: websocket (relayed and captured)
@@ -116,7 +119,7 @@ The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints,
 
 ## Known limits / roadmap
 
-- **HTTP/2 scope:** HTTP/2 is negotiated over TLS (`h2`); cleartext prior-knowledge `h2c` is not intercepted. Ordinary request/response streams are multiplexed and streamed; RFC 8441 WebSocket-over-H2 and HTTP/2 `CONNECT`/extended `CONNECT` streams are not implemented (classic CONNECT over HTTP/2 is reset). Streams on one client connection are processed in arrival order, and each upstream HTTP/2 stream uses its own upstream connection (no upstream H2 connection reuse yet). HTTP/1.1 clients to HTTPS origins still use `http/1.1` upstream; HTTP/2 clients negotiate `h2` upstream when the origin offers it.
+- **HTTP/2 scope:** HTTP/2 is accepted over TLS (`h2`, ALPN) and as cleartext prior knowledge (`h2c`) on the proxy listener; HTTP/1.1 `Upgrade: h2c` is not implemented, and plain HTTP upstreams still use HTTP/1.1. Classic HTTP/2 `CONNECT` is a raw TCP tunnel (`kind=connect`, no inner TLS MITM). RFC 8441 extended `CONNECT` for `:protocol websocket` is accepted and bridged to the origin over an HTTP/1.1 WebSocket `Upgrade` (`kind=ws`, frames captured); origins that only accept WebSocket over HTTP/2 are not reached yet. Other extended CONNECT protocols tunnel raw bytes to `:authority`. Streams on one client connection (including tunnels) are processed in arrival order, each upstream HTTP/2 stream uses its own upstream connection (no upstream H2 pooling yet), and HTTP/1.1 clients to HTTPS origins still use `http/1.1` upstream. `bloodprxy` works around `http.H2Conn` lacking CONNECT/`:protocol` with a frame-level shim (`src/h2wire.blood`); see the upstream candidate notes.
 - **HTTP/3 / QUIC:** not intercepted; standard HTTP/1.1 `CONNECT` proxies operate over TCP. MASQUE/CONNECT-UDP support is future work.
 - **TLS:** Blood TLS is **TLS 1.3 only**, early pre-alpha and unaudited — no TLS 1.2, client-certificate auth, resumption, or OCSP/CRL. Use TLS passthrough for TLS-1.2-only or pinned origins.
 - **Response interception buffers** the complete response (up to 16 MiB) before forwarding so rules/intercept can rewrite it; SSE/streaming responses with response interception enabled are therefore held until they finish. Request interception already has the full request body buffered.
@@ -145,7 +148,8 @@ src/body.blood              # request/response body reading, streaming relay, tu
 src/alpn_tests.blood        # TLS ALPN h2 / http/1.1 loopback tests
 src/flow.blood              # flow model, shared store, rules, intercept queue, MCP metadata
 src/proxy.blood             # forward proxy, CONNECT MITM, replay, rules/intercept integration
-src/h2proxy.blood           # native HTTP/2 downstream sessions, multiplexing, upstream H2 client
+src/h2proxy.blood           # native HTTP/2 downstream sessions, multiplexing, upstream H2 client, CONNECT/WS tunnels
+src/h2wire.blood            # HPACK/HEADERS shim for HTTP/2 CONNECT and extended CONNECT
 src/admin.blood             # built-in web UI/API/SSE/MCP HTTP server
 src/mcp.blood               # MCP dispatch, tools/resources/prompts, stdio bridge
 src/export.blood            # bloodhouse ClickHouse exporter

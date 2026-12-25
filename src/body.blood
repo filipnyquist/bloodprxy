@@ -371,7 +371,7 @@ pub struct WsFrameLog {
     pub preview: str,
 }
 
-priv fn ws_feed(
+pub fn ws_feed(
     direction: str,
     mut buf: std.bytes.Bytes,
     bytes: [u8],

@@ -613,7 +613,7 @@ priv fn handle_connect(
 }
 
 /// Peeks the HTTP/2 connection preface on a cleartext connection without losing bytes.
-priv fn sniff_h2c_preface(move c: BufRead) -> (BufRead, bool) needs { std.sys.Net } {
+pub fn sniff_h2c_preface(move c: BufRead) -> (BufRead, bool) needs { std.sys.Net } {
     let pref: Vec<u8> = std.bytes.of_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
     let acc: std.bytes.Bytes = std.bytes.Bytes.new()
     let result: (BufRead, bool) = loop (cur: BufRead = c, a: std.bytes.Bytes = acc) {
@@ -660,12 +660,12 @@ priv fn sniff_h2c_preface(move c: BufRead) -> (BufRead, bool) needs { std.sys.Ne
 }
 
 pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    let (client, is_h2c) = sniff_h2c_preface(client)
+    let (sniffed, is_h2c) = sniff_h2c_preface(client)
     if is_h2c {
-        handle_h2_connection(client, ctx, "", 0u16, false)
+        handle_h2_connection(sniffed, ctx, "", 0u16, false)
         return
     }
-    let (c, rr) = read_request_head(client)
+    let (c, rr) = read_request_head(sniffed)
     match rr {
         ReqRead.Eof => c.close(),
         ReqRead.Error { message } => {

@@ -69,7 +69,10 @@ serialize CONNECT; `H2Socket` has no tunnel stream mode).
 **Problem:** HTTP/2 forward-proxy semantics need stream-scoped CONNECT (RFC 9113 §8.5) and
 WebSocket over HTTP/2 needs Extended CONNECT with `:protocol websocket` (RFC 8441). Ordinary
 request/response H2 streams already work, so this is specifically for CONNECT streams and
-h2-tunneled WebSockets.
+h2-tunneled WebSockets. `bloodprxy` currently accepts these on the downstream connection by
+rewriting HEADERS blocks through a stateless HPACK shim (`src/h2wire.blood`) before `H2Conn`
+sees them; native support would remove the extra decode/re-encode pass and also let upstream
+H2 clients open extended CONNECT streams directly.
 
 **Suggested API:** allow the H2 server and client to open a CONNECT stream with a validated
 `:authority` (and optional `:protocol`, `:scheme`, `:path`), expose the stream as a bidirectional

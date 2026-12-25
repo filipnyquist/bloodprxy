@@ -543,6 +543,14 @@ pub fn BufRead.read_some(move r: BufRead, max: u64) -> (BufRead, IoFlow) needs {
     (BufRead { conn: next_conn, rx: move next_rx, at: next_at, alpn: alpn }, move flow)
 }
 
+/// Reads from the underlying connection without draining already-buffered bytes in `rx`.
+pub fn BufRead.read_socket(move r: BufRead, max: u64) -> (BufRead, IoFlow) needs { std.sys.Net } {
+    let BufRead { conn, rx, at, alpn } = move r
+    let (next_rx, next_at) = br_compact(move rx, at)
+    let (next_conn, flow) = conn.read(max)
+    (BufRead { conn: next_conn, rx: move next_rx, at: next_at, alpn: alpn }, move flow)
+}
+
 /// Appends bytes already read from the connection ahead of future reads.
 pub fn BufRead.prepend(move r: BufRead, data: [u8]) -> BufRead {
     let BufRead { conn, rx, at, alpn } = move r
@@ -597,7 +605,7 @@ pub fn BufRead.read_head(move r: BufRead, max_head: u64) -> (BufRead, HeadFlow) 
             return (BufRead { conn: conn, rx: move next_rx, at: next_at, alpn: alpn }, HeadFlow.Head { bytes: head_bytes })
         }
         if avail > max_head { return (b, HeadFlow.TooLarge) }
-        let (next, flow) = b.read_some(16_384u64)
+        let (next, flow) = b.read_socket(16_384u64)
         match flow {
             IoFlow.Data { bytes } => {
                 let BufRead { conn, rx, at, alpn } = move next

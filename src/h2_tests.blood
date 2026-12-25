@@ -214,3 +214,197 @@ test "H2Session streams a large response with flow-control progress" {
         }
     }
 }
+
+priv fn h2_test_build_headers_frame(mut out: std.bytes.Bytes, block: [u8], end_stream: bool, stream: u32) {
+    let len: u64 = block.len
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(len.to_u8())
+    out.push_byte(1u8)
+    out.push_byte(0x4u8 | (if end_stream { 0x1u8 } else { 0u8 }))
+    out.push_byte(((stream >> 24u32) & 255u32).to_u8())
+    out.push_byte(((stream >> 16u32) & 255u32).to_u8())
+    out.push_byte(((stream >> 8u32) & 255u32).to_u8())
+    out.push_byte((stream & 255u32).to_u8())
+    out.push_bytes(block)
+}
+
+test "H2 wire shim rewrites CONNECT, advertises extended CONNECT, and preserves regular requests" {
+    let pref: Vec<u8> = std.bytes.of_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    let shim: H2Shim = H2Shim.new(true)
+    // Classic CONNECT
+    let f1: Vec<http.H2Field> = [
+        h2_field(":method", "CONNECT"),
+        h2_field(":authority", "example.test:443"),
+        h2_field("x-test", "1"),
+    ]
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.hpack_encode_stateless(f1, mut b1)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_bytes(pref)
+    h2_test_build_headers_frame(mut raw, b1.view_of(), false, 1u32)
+    let clean: std.bytes.Bytes = std.bytes.Bytes.new()
+    h2_shim_inbound(mut shim, raw.view_of(), mut clean)
+    assert clean.len() > 33u64
+    assert clean.byte(0u64) == 80u8
+    assert clean.byte(24u64 + 3u64) == 1u8
+    assert (clean.byte(24u64 + 4u64) & 0x4u8) != 0u8
+    let b1len: u64 = clean.byte(24u64 + 2u64).to_u64()
+    let blk1: [u8] = clean.view_range(24u64 + 9u64, 24u64 + 9u64 + b1len)
+    let hp1: http.Hpack = http.Hpack.new()
+    let dec1: Vec<http.H2Field> = hp1.decode(blk1) ?? fail H2TestError.Msg { text: "decode classic" }
+    let method1: str = ""
+    let marker1: str = ""
+    let path1: str = ""
+    let extra1: str = ""
+    for i in 0..dec1.len() {
+        let n: str = std.text.from_utf8_lossy(dec1[i].name.view_of())
+        let v: str = std.text.from_utf8_lossy(dec1[i].value.view_of())
+        if n == ":method" { method1 = v.clone() }
+        if n == ":path" { path1 = v.clone() }
+        if n == H2_CONNECT_MARKER { marker1 = v.clone() }
+        if n == "x-test" { extra1 = v.clone() }
+    }
+    assert method1 == "GET" && marker1 == "classic" && path1 == "/" && extra1 == "1"
+
+    // Extended CONNECT (RFC 8441)
+    let f2: Vec<http.H2Field> = [
+        h2_field(":method", "CONNECT"),
+        h2_field(":protocol", "websocket"),
+        h2_field(":scheme", "https"),
+        h2_field(":authority", "example.test"),
+        h2_field(":path", "/ws?q=1"),
+        h2_field("sec-websocket-version", "13"),
+    ]
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.hpack_encode_stateless(f2, mut b2)
+    let raw2: std.bytes.Bytes = std.bytes.Bytes.new()
+    h2_test_build_headers_frame(mut raw2, b2.view_of(), false, 3u32)
+    let clean2: std.bytes.Bytes = std.bytes.Bytes.new()
+    h2_shim_inbound(mut shim, raw2.view_of(), mut clean2)
+    let b2len: u64 = clean2.byte(2u64).to_u64()
+    let blk2: [u8] = clean2.view_range(9u64, 9u64 + b2len)
+    let hp2: http.Hpack = http.Hpack.new()
+    let dec2: Vec<http.H2Field> = hp2.decode(blk2) ?? fail H2TestError.Msg { text: "decode extended" }
+    let marker2: str = ""
+    let path2: str = ""
+    let scheme2: str = ""
+    let wsver2: str = ""
+    for i in 0..dec2.len() {
+        let n: str = std.text.from_utf8_lossy(dec2[i].name.view_of())
+        let v: str = std.text.from_utf8_lossy(dec2[i].value.view_of())
+        if n == H2_CONNECT_MARKER { marker2 = v.clone() }
+        if n == ":path" { path2 = v.clone() }
+        if n == ":scheme" { scheme2 = v.clone() }
+        if n == "sec-websocket-version" { wsver2 = v.clone() }
+    }
+    assert marker2 == "websocket" && path2 == "/ws?q=1" && scheme2 == "https" && wsver2 == "13"
+
+    // Regular request is preserved (still re-encoded statelessly for H2Conn's empty table).
+    let f3: Vec<http.H2Field> = [
+        h2_field(":method", "GET"),
+        h2_field(":scheme", "https"),
+        h2_field(":authority", "example.test"),
+        h2_field(":path", "/hello"),
+    ]
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.hpack_encode_stateless(f3, mut b3)
+    let raw3: std.bytes.Bytes = std.bytes.Bytes.new()
+    h2_test_build_headers_frame(mut raw3, b3.view_of(), true, 5u32)
+    let clean3: std.bytes.Bytes = std.bytes.Bytes.new()
+    h2_shim_inbound(mut shim, raw3.view_of(), mut clean3)
+    let b3len: u64 = clean3.byte(2u64).to_u64()
+    let hp3: http.Hpack = http.Hpack.new()
+    let dec3: Vec<http.H2Field> = hp3.decode(clean3.view_range(9u64, 9u64 + b3len)) ?? fail H2TestError.Msg { text: "decode regular" }
+    let marker3: str = ""
+    let method3: str = ""
+    for i in 0..dec3.len() {
+        let n: str = std.text.from_utf8_lossy(dec3[i].name.view_of())
+        let v: str = std.text.from_utf8_lossy(dec3[i].value.view_of())
+        if n == ":method" { method3 = v.clone() }
+        if n == H2_CONNECT_MARKER { marker3 = v.clone() }
+    }
+    assert method3 == "GET" && marker3 == ""
+
+    // Server SETTINGS advertises SETTINGS_ENABLE_CONNECT_PROTOCOL (8 = 1).
+    let shim_out: H2Shim = H2Shim.new(true)
+    let settings: std.bytes.Bytes = std.bytes.Bytes.new()
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(6u8)
+    settings.push_byte(4u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(3u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(0u8)
+    settings.push_byte(100u8)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    h2_shim_outbound(mut shim_out, settings.view_of(), mut wire)
+    assert wire.len() == 21u64
+    assert wire.byte(2u64) == 12u8 && wire.byte(3u64) == 4u8
+    assert wire.byte(15u64) == 0u8 && wire.byte(16u64) == 8u8
+    assert wire.byte(17u64) == 0u8 && wire.byte(18u64) == 0u8 && wire.byte(19u64) == 0u8 && wire.byte(20u64) == 1u8
+}
+
+priv fn h2c_test_server(listener: std.os.Fd) -> str needs { std.sys.Net } fails { H2TestError } {
+    let fd: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail h2_test_err(e) }
+    let br: BufRead = BufRead.plain(move fd)
+    let (br, is_h2c) = sniff_h2c_preface(br)
+    if is_h2c {
+        br.close()
+        return "h2c"
+    }
+    let (br, rr) = read_request_head(br)
+    br.close()
+    match rr {
+        ReqRead.Ok { head: _, raw: _, target } => target,
+        ReqRead.Eof => fail H2TestError.Msg { text: "eof before H1 head" },
+        ReqRead.Error { message } => fail H2TestError.Msg { text: message },
+    }
+}
+
+priv fn h2c_test_send_h2(port: u16) -> () needs { std.sys.Clock, std.sys.Net } fails { H2TestError } {
+    let fd: std.os.Fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)? } catch { e => fail h2_test_err(e) }
+    let c: BufRead = BufRead.plain(move fd)
+    let (c, _w1) = c.write(std.bytes.of_str("PRI * HTTP/2.0").view_of())
+    std.sys.Clock.sleep(std.time.millis(20))
+    let (c, _w2) = c.write(std.bytes.of_str("\r\n\r\nSM\r\n\r\n").view_of())
+    c.close()
+}
+
+priv fn h2c_test_send_h1(port: u16) -> () needs { std.sys.Clock, std.sys.Net } fails { H2TestError } {
+    let fd: std.os.Fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)? } catch { e => fail h2_test_err(e) }
+    let c: BufRead = BufRead.plain(move fd)
+    let (c, _w1) = c.write(std.bytes.of_str("GET http://exa").view_of())
+    std.sys.Clock.sleep(std.time.millis(20))
+    let (c, _w2) = c.write(std.bytes.of_str("mple.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n").view_of())
+    c.close()
+}
+
+test "h2c preface sniffing classifies split H1 and h2c connections without losing bytes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { h2c_test_server(listener)? }
+            let client_res: Result<(), H2TestError> = try { Result.Ok(h2c_test_send_h2(port)?) } catch { e => Result.Err(e) }
+            let srv: str = match server.join() { Result.Ok(v) => v, Result.Err(e) => fail e }
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            assert srv == "h2c"
+        }
+        scope {
+            let server = fork { h2c_test_server(listener)? }
+            let client_res: Result<(), H2TestError> = try { Result.Ok(h2c_test_send_h1(port)?) } catch { e => Result.Err(e) }
+            let srv: str = match server.join() { Result.Ok(v) => v, Result.Err(e) => fail e }
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            assert srv == "http://example.test/"
+        }
+    }
+}
