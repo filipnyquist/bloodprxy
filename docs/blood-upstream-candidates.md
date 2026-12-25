@@ -97,3 +97,22 @@ close, reset, and connection flow-control accounting for tunnel streams.
 **Where:** `pkg/tls/io/stream.blood` (`Handshake` / `Stream`).
 
 **Problem:** `Handshake.advance` returns `Drive.Open { stream }` and a separate `Stream.alpn()` accessor, while `TlsEstablished`-style wrappers in downstream code must either keep the `tls.io.Stream` wrapper or manually unpack fields. A tiny `Stream.alpn()`-preserving convenience constructor (or keeping `alpn` accessible while destructuring) would simplify custom connection wrappers; `Stream.from_session` currently requires manually threading the ALPN value. Low priority, but it removes boilerplate for every custom TLS transport consumer.
+
+## Candidate 7 — `std.sys.Net`: readiness probe that includes peer EOF
+
+**Where:** `std/sys/net.blood` (`Net.readable`), `std/os/net.blood` (`bytes_readable`).
+
+**Problem:** `Net.readable` is implemented with `FIONREAD` and documented as the queued byte count,
+so it returns `0` both for an idle socket and for a peer that sent FIN/RST with no unread payload.
+Connection pools and multiplexed event loops that use it as a non-blocking readiness check cannot
+notice a closed idle peer; `bloodprxy` had to add a zero-timeout `std.sys.Poll` probe
+(`fd_readable` in `src/conn.blood`) to detect hangup/EOF before reading. Adding the poll fallback
+also means opening a short-lived poller on each check.
+
+**Suggested API:** a `std.sys.Net.ready(fd: std.os.Fd) -> u64` or `poll_ready(fd)` op whose contract
+covers data, EOF/hangup, and error readiness (with a `Net.Live` default using existing poll
+primitives), or a documented note plus a reusable helper for zero-timeout readiness checks. Keep
+`readable` as the queued-byte query or rename it `queued_bytes` so callers pick the right one.
+
+**Tests:** loopback socket pair tests covering ready bytes, idle socket, graceful FIN, abrupt RST,
+and already-closed descriptor.

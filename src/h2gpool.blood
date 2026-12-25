@@ -1,0 +1,235 @@
+/// Global idle pool of upstream HTTP/2 connections shared across downstream connections.
+namespace bloodprxy
+
+priv const H2_POOL_MAX_IDLE: u64 = 128u64
+
+pub linear struct H2IdleConn {
+    pub session: H2Session,
+    pub host: str,
+    pub port: u16,
+    pub scheme: str,
+}
+
+pub linear enum H2IdleTake {
+    Empty,
+    Conn { conn: H2IdleConn },
+}
+
+pub linear enum H2GPoolReply {
+    Conn { conn: H2IdleConn },
+    Empty,
+}
+
+pub linear enum H2GPoolReq {
+    Acquire { host: str, port: u16, scheme: str, reply: std.sync.Sink<H2GPoolReply> },
+    Give { conn: H2IdleConn },
+}
+
+pub linear struct H2GPoolClient {
+    priv sink: std.sync.Sink<H2GPoolReq>,
+}
+
+priv fn h2_idle_stale(conn: H2IdleConn) -> bool needs { std.sys.Net, std.sys.Poll } {
+    if conn.session.broken().len > 0u64 || conn.session.is_eof() || conn.session.draining() { return true }
+    conn.session.has_buffered() || fd_readable(conn.session.fd())
+}
+
+priv fn h2_idle_close(move conn: H2IdleConn) needs { std.sys.Net } {
+    let H2IdleConn { session, host: _, port: _, scheme: _ } = move conn
+    session.close()
+}
+
+priv fn h2_drop_reply(move rep: H2GPoolReply) needs { std.sys.Net } {
+    match move rep {
+        H2GPoolReply.Conn { conn } => h2_idle_close(move conn),
+        H2GPoolReply.Empty => (),
+    }
+}
+
+pub fn h2_gpool_drop_req_public(move req: H2GPoolReq) needs { std.sys.Net } {
+    match move req {
+        H2GPoolReq.Acquire { host: _, port: _, scheme: _, reply } => {
+            std.sync.Sink.release(move reply)
+        }
+        H2GPoolReq.Give { conn } => h2_idle_close(move conn),
+    }
+}
+
+priv fn h2_idle_take(move pool: Vec<H2IdleConn>, host: str, port: u16, scheme: str) -> (Vec<H2IdleConn>, H2IdleTake) needs { std.sys.Net, std.sys.Poll } {
+    let kept0: Vec<H2IdleConn> = std.Vec.new_linear<H2IdleConn>()
+    let found0: Vec<H2IdleConn> = std.Vec.new_linear<H2IdleConn>()
+    let result: (Vec<H2IdleConn>, Vec<H2IdleConn>, Vec<H2IdleConn>, bool, u64) = loop (
+        rem: Vec<H2IdleConn> = pool,
+        kept: Vec<H2IdleConn> = kept0,
+        found: Vec<H2IdleConn> = found0,
+        got: bool = false,
+        closed: u64 = 0u64,
+    ) {
+        match std.Vec.try_pop<H2IdleConn>(mut rem) {
+            Option.Some { value: conn } => {
+                if h2_idle_stale(conn) {
+                    h2_idle_close(move conn)
+                    continue(rem, kept, found, got, closed + 1u64)
+                }
+                let matches: bool = conn.host == host && conn.port == port && conn.scheme == scheme
+                if matches && !got {
+                    let f2: Vec<H2IdleConn> = found
+                    std.Vec.push_linear<H2IdleConn>(mut f2, move conn)
+                    continue(rem, kept, f2, true, closed)
+                }
+                let k2: Vec<H2IdleConn> = kept
+                std.Vec.push_linear<H2IdleConn>(mut k2, move conn)
+                continue(rem, k2, found, got, closed)
+            }
+            Option.None => break (kept, found, rem, got, closed),
+        }
+    }
+    let (kept_end, found_end, rem_empty, _got, _closed) = result
+    h2_idle_free_extra(move rem_empty)
+    match std.Vec.try_pop<H2IdleConn>(mut found_end) {
+        Option.Some { value: c } => {
+            h2_idle_free_extra(move found_end)
+            (kept_end, H2IdleTake.Conn { conn: c })
+        }
+        Option.None => {
+            h2_idle_free_extra(move found_end)
+            (kept_end, H2IdleTake.Empty)
+        }
+    }
+}
+
+priv fn h2_idle_free_extra(move v: Vec<H2IdleConn>) needs { std.sys.Net } {
+    match std.Vec.into_empty<H2IdleConn>(move v) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: bad } => {
+            std.Vec.drain_with<H2IdleConn>(move bad, |move c: H2IdleConn| {
+                h2_idle_close(move c)
+            })
+        },
+    }
+}
+
+pub fn h2_gpool_cleanup(move v: Vec<H2IdleConn>) needs { std.sys.Net } {
+    let cur: Vec<H2IdleConn> = v
+    loop {
+        match std.Vec.try_pop<H2IdleConn>(mut cur) {
+            Option.Some { value: c } => h2_idle_close(move c),
+            Option.None => break,
+        }
+    }
+    h2_idle_free_extra(move cur)
+}
+
+priv fn h2_idle_reply(move sink: std.sync.Sink<H2GPoolReply>, move rep: H2GPoolReply) needs { std.sys.Net } {
+    match sink.send(move rep) {
+        Result.Ok { value: _ } => (),
+        Result.Err { error: err } => match err {
+            std.sync.SendError.Full { item } => h2_drop_reply(move item),
+            std.sync.SendError.Closed { item } => h2_drop_reply(move item),
+        },
+    }
+    std.sync.Sink.release(move sink)
+}
+
+pub fn h2_gpool_task(reqs: std.sync.Channel<H2GPoolReq>) needs { std.sys.Net, std.sys.Poll } {
+    let idle0: Vec<H2IdleConn> = std.Vec.new_linear<H2IdleConn>()
+    let idle_end: Vec<H2IdleConn> = loop (idle: Vec<H2IdleConn> = idle0) {
+        let rec: Result<H2GPoolReq, std.sync.ChannelClosed> = try {
+            Result.Ok(reqs.recv()?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match rec {
+            Result.Err(_) => break idle,
+            Result.Ok { value: m } => {
+                match move m {
+                    H2GPoolReq.Acquire { host, port, scheme, reply } => {
+                        let (idle2, take) = h2_idle_take(move idle, host, port, scheme)
+                        match take {
+                            H2IdleTake.Conn { conn } => h2_idle_reply(move reply, H2GPoolReply.Conn { conn: conn }),
+                            H2IdleTake.Empty => h2_idle_reply(move reply, H2GPoolReply.Empty),
+                        }
+                        continue(idle2)
+                    }
+                    H2GPoolReq.Give { conn } => {
+                        if h2_idle_stale(conn) || idle.len() >= H2_POOL_MAX_IDLE {
+                            h2_idle_close(move conn)
+                            continue(idle)
+                        }
+                        let idle2: Vec<H2IdleConn> = idle
+                        std.Vec.push_linear<H2IdleConn>(mut idle2, move conn)
+                        continue(idle2)
+                    }
+                }
+            }
+        }
+    }
+    h2_gpool_cleanup(move idle_end)
+}
+
+pub fn h2_gpool_client_new(move sink: std.sync.Sink<H2GPoolReq>) -> std.sync.Shared<std.sync.Mutex<H2GPoolClient>> {
+    std.sync.Shared.new_mutex<H2GPoolClient>(H2GPoolClient { sink: sink })
+}
+
+pub fn h2_gpool_acquire(
+    pool: std.sync.Shared<std.sync.Mutex<H2GPoolClient>>,
+    host: str,
+    port: u16,
+    scheme: str,
+) -> H2IdleTake needs { std.sys.Net } {
+    let rep_ch = std.sync.Channel.new<H2GPoolReply>(1u64)
+    let rep_sink = rep_ch.sink()
+    let sent: bool = std.sync.Shared.with_mutex<H2GPoolClient, bool>(pool, |mut c: H2GPoolClient| -> bool {
+        let rs: std.sync.Sink<H2GPoolReply> = move rep_sink
+        let req: H2GPoolReq = H2GPoolReq.Acquire { host: host.clone(), port: port, scheme: scheme.clone(), reply: rs }
+        match c.sink.send(move req) {
+            Result.Ok { value: _ } => true,
+            Result.Err { error: err } => match err {
+                std.sync.SendError.Full { item } => { h2_gpool_drop_req_public(move item); false }
+                std.sync.SendError.Closed { item } => { h2_gpool_drop_req_public(move item); false }
+            },
+        }
+    })
+    if !sent {
+        std.sync.Channel.close_drain<H2GPoolReply>(move rep_ch, |move r: H2GPoolReply| {
+            h2_drop_reply(move r)
+        })
+        return H2IdleTake.Empty
+    }
+    let rec: Result<H2GPoolReply, std.sync.ChannelClosed> = try {
+        Result.Ok(rep_ch.recv()?)
+    } catch {
+        e => Result.Err(e)
+    }
+    std.sync.Channel.close_drain<H2GPoolReply>(move rep_ch, |move r: H2GPoolReply| {
+        h2_drop_reply(move r)
+    })
+    match rec {
+        Result.Ok { value: rep } => match rep {
+            H2GPoolReply.Conn { conn } => H2IdleTake.Conn { conn: conn },
+            H2GPoolReply.Empty => H2IdleTake.Empty,
+        },
+        Result.Err(_) => H2IdleTake.Empty,
+    }
+}
+
+pub fn h2_gpool_give(pool: std.sync.Shared<std.sync.Mutex<H2GPoolClient>>, move conn: H2IdleConn) needs { std.sys.Net } {
+    let ignored: bool = std.sync.Shared.with_mutex<H2GPoolClient, bool>(pool, |mut c: H2GPoolClient| -> bool {
+        let gc: H2IdleConn = move conn
+        match c.sink.send(H2GPoolReq.Give { conn: gc }) {
+            Result.Ok { value: _ } => true,
+            Result.Err { error: err } => match err {
+                std.sync.SendError.Full { item } => { h2_gpool_drop_req_public(move item); false }
+                std.sync.SendError.Closed { item } => { h2_gpool_drop_req_public(move item); false }
+            },
+        }
+    })
+    let _ = ignored
+}
+
+pub fn h2_gpool_release_client(move pool: std.sync.Shared<std.sync.Mutex<H2GPoolClient>>) needs { std.sys.Net } {
+    std.sync.Shared.release_mutex_with<H2GPoolClient>(pool, |move c: H2GPoolClient| {
+        let H2GPoolClient { sink } = move c
+        std.sync.Sink.release(move sink)
+    })
+}

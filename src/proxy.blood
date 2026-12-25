@@ -8,6 +8,7 @@ pub struct ProxyCtx {
     pub upstream_ca_path: str,
     pub upstream_proxy: str = "",
     pub h1_pool: std.sync.Shared<std.sync.Mutex<H1PoolClient>>,
+    pub h2_pool: std.sync.Shared<std.sync.Mutex<H2GPoolClient>>,
 }
 
 @derive(Eq, Show)

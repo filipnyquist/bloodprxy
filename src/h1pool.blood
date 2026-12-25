@@ -1,6 +1,8 @@
 /// Global HTTP/1.1 upstream keep-alive connection pool shared across proxy workers.
 namespace bloodprxy
 
+priv const H1_POOL_MAX_IDLE: u64 = 128u64
+
 pub linear struct H1PoolConn {
     pub br: BufRead,
     pub host: str,
@@ -25,13 +27,6 @@ pub linear enum H1PoolReq {
 
 pub linear struct H1PoolClient {
     priv sink: std.sync.Sink<H1PoolReq>,
-}
-
-priv fn h1_fd_readable(raw: i32) -> bool needs { std.sys.Net } {
-    let fd: std.os.Fd = std.os.from_raw(raw)
-    let n: u64 = try { std.sys.Net.readable(fd) ? } catch { std.sys.IoError { .. } => 0u64 }
-    let _ = std.os.into_raw(move fd)
-    n > 0u64
 }
 
 priv fn h1_pool_free_empty(move v: Vec<H1PoolConn>) needs { std.sys.Net } {
@@ -60,7 +55,7 @@ pub fn h1_cleanup_pool(move v: Vec<H1PoolConn>) needs { std.sys.Net } {
     h1_pool_free_empty(move cur)
 }
 
-pub fn h1_pool_take(move pool: Vec<H1PoolConn>, host: str, port: u16, scheme: str) -> (Vec<H1PoolConn>, H1PoolTake) needs { std.sys.Net } {
+pub fn h1_pool_take(move pool: Vec<H1PoolConn>, host: str, port: u16, scheme: str) -> (Vec<H1PoolConn>, H1PoolTake) needs { std.sys.Net, std.sys.Poll } {
     let kept0: Vec<H1PoolConn> = std.Vec.new_linear<H1PoolConn>()
     let found0: Vec<H1PoolConn> = std.Vec.new_linear<H1PoolConn>()
     let result: (Vec<H1PoolConn>, Vec<H1PoolConn>, Vec<H1PoolConn>, bool) = loop (
@@ -71,7 +66,7 @@ pub fn h1_pool_take(move pool: Vec<H1PoolConn>, host: str, port: u16, scheme: st
     ) {
         match std.Vec.try_pop<H1PoolConn>(mut rem) {
             Option.Some { value: conn } => {
-                let matches: bool = conn.host == host && conn.port == port && conn.scheme == scheme && !(conn.br.has_buffered() || h1_fd_readable(conn.br.fd()))
+                let matches: bool = conn.host == host && conn.port == port && conn.scheme == scheme && !(conn.br.has_buffered() || fd_readable(conn.br.fd()))
                 if matches && !got {
                     let f2: Vec<H1PoolConn> = found
                     std.Vec.push_linear<H1PoolConn>(mut f2, move conn)
@@ -147,7 +142,7 @@ priv fn h1_reply_send(move sink: std.sync.Sink<H1PoolReply>, move rep: H1PoolRep
     std.sync.Sink.release(move sink)
 }
 
-pub fn h1_pool_task(reqs: std.sync.Channel<H1PoolReq>) needs { std.sys.Net } {
+pub fn h1_pool_task(reqs: std.sync.Channel<H1PoolReq>) needs { std.sys.Net, std.sys.Poll } {
     let idle0: Vec<H1PoolConn> = std.Vec.new_linear<H1PoolConn>()
     let idle_end: Vec<H1PoolConn> = loop (idle: Vec<H1PoolConn> = idle0) {
         let rec: Result<H1PoolReq, std.sync.ChannelClosed> = try {
@@ -168,8 +163,8 @@ pub fn h1_pool_task(reqs: std.sync.Channel<H1PoolReq>) needs { std.sys.Net } {
                         continue(idle2)
                     }
                     H1PoolReq.Give { conn } => {
-                        let stale: bool = conn.br.has_buffered() || h1_fd_readable(conn.br.fd())
-                        if stale {
+                        let stale: bool = conn.br.has_buffered() || fd_readable(conn.br.fd())
+                        if stale || idle.len() >= H1_POOL_MAX_IDLE {
                             let H1PoolConn { br, host: _, port: _, scheme: _ } = move conn
                             br.close()
                             continue(idle)

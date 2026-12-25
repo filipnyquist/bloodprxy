@@ -1,0 +1,44 @@
+namespace bloodprxy
+
+test "fd_readable detects queued data, idle sockets, and peer EOF" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks,
+    } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let cfd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+        let cbr: BufRead = BufRead.plain(move cfd)
+        let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.accept(listener)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let sfd: std.os.Fd = match acc_res {
+            Result.Ok { value: fd } => fd,
+            Result.Err { error: e } => { cbr.close(); fail e },
+        }
+        assert !fd_readable(cbr.fd())
+        let send_res: Result<(), std.sys.IoError> = try {
+            std.sys.Net.send(sfd, b"x")?
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e)
+        }
+        match send_res {
+            Result.Ok(_) => (),
+            Result.Err { error: e } => { cbr.close(); std.sys.Net.close_quiet(move sfd); fail e },
+        }
+        assert fd_readable(cbr.fd())
+        let (cbr2, rf) = cbr.read_some(8u64)
+        match rf {
+            IoFlow.Data { bytes } => assert bytes.len() == 1u64 && bytes[0u64] == 120u8,
+            _ => assert false,
+        }
+        assert !fd_readable(cbr2.fd())
+        std.sys.Net.close_quiet(move sfd)
+        assert fd_readable(cbr2.fd())
+        cbr2.close()
+    }
+}
