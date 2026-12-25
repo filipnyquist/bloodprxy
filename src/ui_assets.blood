@@ -526,8 +526,8 @@ async function renderRules(view, top) {
     el('div', { class: 'form-grid' },
       el('label', {}, 'Name', el('input', { id: 'r-name', placeholder: 'block analytics' })),
       el('label', {}, 'Phase', el('select', { id: 'r-phase' }, el('option', { value: 'request' }, 'request'), el('option', { value: 'response' }, 'response'))),
-      el('label', {}, 'Action', el('select', { id: 'r-action' }, ...['block', 'set_header', 'replace_body', 'find_replace_body'].map(a => el('option', { value: a }, a)))),
-      el('label', {}, 'Status (for block)', el('input', { id: 'r-status', type: 'number', placeholder: '403' })),
+      el('label', {}, 'Action', el('select', { id: 'r-action' }, ...['block', 'set_header', 'remove_header', 'replace_body', 'find_replace_body', 'set_status'].map(a => el('option', { value: a }, a)))),
+      el('label', {}, 'Status (block / set_status)', el('input', { id: 'r-status', type: 'number', placeholder: '403' })),
       el('label', {}, 'Match host contains', el('input', { id: 'r-host', placeholder: 'example.test' })),
       el('label', {}, 'Match method', el('input', { id: 'r-method', placeholder: 'GET' })),
       el('label', {}, 'Match path contains', el('input', { id: 'r-path', placeholder: '/api/' })),
@@ -546,7 +546,7 @@ async function renderRules(view, top) {
       el('div', { class: 'item-top' },
         el('div', { class: 'row' }, badge(r.phase), el('strong', {}, r.name || ('rule #' + r.id)), el('span', { class: 'mono muted' }, r.action), el('span', { class: 'mono faint' }, [r.match_host, r.match_method, r.match_path].filter(Boolean).join(' · ') || 'all traffic')),
         el('button', { class: 'btn danger sm', on: { click: async () => { try { await send('/api/rules/' + r.id, 'DELETE'); toast('Rule deleted'); render(); } catch (e) { toast(e.message, true); } } } }, 'Delete')),
-      el('div', { class: 'mono faint' }, r.action === 'set_header' ? r.header_name + ': ' + r.header_value : r.action === 'block' ? 'status ' + (r.status || 403) : (r.find ? r.find + ' → ' + r.replace : JSON.stringify(r.replace).slice(0, 120))),
+      el('div', { class: 'mono faint' }, r.action === 'set_header' ? r.header_name + ': ' + r.header_value : r.action === 'remove_header' ? 'remove ' + r.header_name : r.action === 'block' ? 'status ' + (r.status || 403) : r.action === 'set_status' ? 'status ' + r.status : (r.find ? r.find + ' → ' + r.replace : JSON.stringify(r.replace).slice(0, 120))),
     ));
   }
   view.append(list);
@@ -612,6 +612,7 @@ async function renderSettings(view, top) {
     kv('Proxy listener', s.proxy_addr), kv('Admin / UI / MCP', 'http://' + (s.admin_addr || '127.0.0.1:8081')), kv('CA directory', s.ca_dir),
     kv('Flow log', s.log_path), kv('ClickHouse export', s.clickhouse + (s.export_rows ? ' · ' + s.export_rows + ' rows' : '')), kv('Flows captured', s.flows),
     kv('Proxy auth', s.proxy_auth ? 'enabled (HTTP Basic)' : 'disabled'), kv('Admin auth', s.admin_auth ? 'enabled (HTTP Basic)' : 'disabled'),
+    kv('Upstream proxy', s.upstream_proxy || 'none'),
   );
   const ca = el('div', { class: 'card pad', style: { marginBottom: '14px' } },
     el('h2', {}, 'HTTPS interception'),

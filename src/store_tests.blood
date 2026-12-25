@@ -36,6 +36,14 @@ test "rules apply block header and body rewrites and store round-trips" {
         Rule { name: "rep", action: "find_replace_body", find: "cat", replace: "dog" },
     ], "", "a cat sat", 0u16)
     assert rep.body == "a dog sat"
+    let rh = apply_rules([
+        Rule { name: "rm", action: "remove_header", header_name: "x-drop" },
+    ], "X-Drop: yes\r\nX-Keep: ok\r\n", "", 0u16)
+    assert !rh.headers.contains("X-Drop") && rh.headers.contains("X-Keep: ok")
+    let st = apply_rules([
+        Rule { name: "status", action: "set_status", status: 418u16 },
+    ], "", "", 200u16)
+    assert st.status == 418u16
     let store = store_new("", "", "", "", 0u64)
     let id: u64 = store_add_rule(store, Rule { name: "r", action: "block" })
     assert id == 1u64
@@ -148,6 +156,32 @@ test "history persists to flows.jsonl, reloads with ids, clears, and exports HAR
         assert store_load_flow_log(store2, path.clone()) == 0u64
         let _ = std.sync.Shared.release_mutex<FlowStore>(store)
         let _ = std.sync.Shared.release_mutex<FlowStore>(wstore)
+        let _ = std.sync.Shared.release_mutex<FlowStore>(store2)
+    }
+}
+
+test "rules, scope, and intercept toggles persist through state.json" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-state")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "state.json")
+        let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", td.path(), std.path.join(td.path(), "flows.jsonl"), 10u64)
+        store_set_state_path(store, path.clone())
+        let rid: u64 = store_add_rule(store, Rule { name: "hdr", phase: "request", action: "set_header", header_name: "X-P", header_value: "1", match_host: "h.test" })
+        assert rid == 1u64
+        store_set_scope(store, ["h.test"], ["pin.test"])
+        store_flags_set_ex(store, true, false, true, true, false)
+        assert store_save_state_default(store)
+        let store2 = store_new("127.0.0.1:8080", "127.0.0.1:8081", td.path(), std.path.join(td.path(), "flows.jsonl"), 20u64)
+        store_set_state_path(store2, path.clone())
+        assert store_load_state(store2, path.clone())
+        assert store_rules_json(store2).contains("\"name\":\"hdr\"")
+        assert store_scope_json(store2).contains("h.test") && store_scope_json(store2).contains("pin.test")
+        let il: str = store_intercept_list_json(store2)
+        assert il.contains("\"enabled\":true") && il.contains("\"pause_responses\":true") && il.contains("\"pause_ws_client\":true") && il.contains("\"pause_ws_server\":false")
+        let rid2: u64 = store_add_rule(store2, Rule { name: "next", action: "block" })
+        assert rid2 == 2u64
+        let _ = std.sync.Shared.release_mutex<FlowStore>(store)
         let _ = std.sync.Shared.release_mutex<FlowStore>(store2)
     }
 }

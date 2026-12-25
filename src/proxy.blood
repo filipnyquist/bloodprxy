@@ -6,6 +6,7 @@ pub struct ProxyCtx {
     pub ca_dir: str,
     pub log_path: str,
     pub upstream_ca_path: str,
+    pub upstream_proxy: str = "",
 }
 
 @derive(Eq, Show)
@@ -173,20 +174,104 @@ pub fn load_roots(path: str) -> Result<tls.TrustStore, str> needs { std.sys.Fs, 
     sys_res
 }
 
-pub fn open_upstream(host: str, port: u16, use_tls: bool, upstream_ca_path: str) -> UpstreamResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Clock } {
-    open_upstream_alpn(host, port, use_tls, upstream_ca_path, ["http/1.1"])
+pub struct UpstreamProxy {
+    pub host: str
+    pub port: u16
+    pub auth: str
 }
 
-pub fn open_upstream_h2_capable(host: str, port: u16, use_tls: bool, upstream_ca_path: str) -> UpstreamResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Clock } {
-    open_upstream_alpn(host, port, use_tls, upstream_ca_path, ["h2", "http/1.1"])
-}
-
-priv fn open_upstream_alpn(host: str, port: u16, use_tls: bool, upstream_ca_path: str, move alpn: Vec<str>) -> UpstreamResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Clock } {
-    let fd: std.os.Fd = match connect_tcp(host, port) {
-        ConnectResult.Ok { fd } => fd,
-        ConnectResult.Err { message } => return UpstreamResult.Failed { message: message },
+/// Parses `[http://][user:pass@]host[:port]` for an upstream HTTP proxy. Default port 8080.
+pub fn parse_upstream_proxy(raw: str) -> Option<UpstreamProxy> {
+    let s: str = raw.trim()
+    if s.len == 0u64 { return Option.None }
+    let after_scheme: str = if std.text.lower(s).starts_with("http://") { s[7u64..s.len].clone() } else if std.text.lower(s).starts_with("https://") { s[8u64..s.len].clone() } else { s.clone() }
+    let slash: u64 = after_scheme.find("/") ?? after_scheme.len
+    let hostport_auth: str = after_scheme[0..slash]
+    if hostport_auth.len == 0u64 { return Option.None }
+    let auth: str = ""
+    let hostport: str = hostport_auth.clone()
+    let at: u64 = hostport_auth.find("@") ?? hostport_auth.len
+    if at > 0u64 && at < hostport_auth.len {
+        auth = hostport_auth[0..at].clone()
+        hostport = hostport_auth[at + 1u64..hostport_auth.len].clone()
     }
-    if !use_tls { return UpstreamResult.Open { br: BufRead.plain(move fd) } }
+    match parse_authority(hostport, 8080u16) {
+        Option.Some { value: a } => Option.Some { value: UpstreamProxy { host: a.host, port: a.port, auth: auth } },
+        Option.None => Option.None,
+    }
+}
+
+pub fn redact_upstream_proxy(raw: str) -> str {
+    let at: u64 = raw.find("@") ?? return raw.clone()
+    "***@${raw[at + 1u64..raw.len]}"
+}
+
+priv fn connect_target(host: str, port: u16, upstream_proxy: str) -> UpstreamResult needs { std.sys.Dns, std.sys.Net } {
+    if upstream_proxy.len == 0u64 {
+        return match connect_tcp(host, port) {
+            ConnectResult.Ok { fd } => UpstreamResult.Open { br: BufRead.plain(move fd) },
+            ConnectResult.Err { message } => UpstreamResult.Failed { message: message },
+        }
+    }
+    let parsed: UpstreamProxy = parse_upstream_proxy(upstream_proxy) ?? return UpstreamResult.Failed { message: "bad upstream proxy address" }
+    let pfd: std.os.Fd = match connect_tcp(parsed.host, parsed.port) {
+        ConnectResult.Ok { fd } => fd,
+        ConnectResult.Err { message } => return UpstreamResult.Failed { message: "upstream proxy: ${message}" },
+    }
+    let pbr: BufRead = BufRead.plain(move pfd)
+    let authority: str = host_for_header(host, port)
+    let req: std.bytes.Bytes = std.bytes.Bytes.new()
+    req.push_str("CONNECT ")
+    req.push_str(authority)
+    req.push_str(" HTTP/1.1\r\nHost: ")
+    req.push_str(authority)
+    if parsed.auth.len > 0u64 {
+        req.push_str("\r\nProxy-Authorization: Basic ")
+        req.push_str(auth_token(parsed.auth))
+    }
+    req.push_str("\r\nProxy-Connection: keep-alive\r\n\r\n")
+    let (pbr, wf) = pbr.write(req.view_of())
+    match wf {
+        IoFlow.Error { message } => {
+            pbr.close()
+            return UpstreamResult.Failed { message: "upstream proxy write: ${message}" }
+        }
+        _ => (),
+    }
+    let (pbr, rr) = read_response_head(pbr, false)
+    match rr {
+        RespRead.Ok { head: h, raw: _ } => {
+            if h.status == 200u16 { return UpstreamResult.Open { br: pbr } }
+            pbr.close()
+            UpstreamResult.Failed { message: "upstream proxy CONNECT returned ${h.status}" }
+        }
+        RespRead.Eof => {
+            pbr.close()
+            UpstreamResult.Failed { message: "upstream proxy closed before CONNECT response" }
+        }
+        RespRead.Error { message } => {
+            pbr.close()
+            UpstreamResult.Failed { message: "upstream proxy CONNECT: ${message}" }
+        }
+    }
+}
+
+pub fn open_upstream(host: str, port: u16, use_tls: bool, upstream_ca_path: str, upstream_proxy: str) -> UpstreamResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Clock } {
+    open_upstream_alpn(host, port, use_tls, upstream_ca_path, upstream_proxy, ["http/1.1"])
+}
+
+pub fn open_upstream_h2_capable(host: str, port: u16, use_tls: bool, upstream_ca_path: str, upstream_proxy: str) -> UpstreamResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Clock } {
+    open_upstream_alpn(host, port, use_tls, upstream_ca_path, upstream_proxy, ["h2", "http/1.1"])
+}
+
+priv fn open_upstream_alpn(host: str, port: u16, use_tls: bool, upstream_ca_path: str, upstream_proxy: str, move alpn: Vec<str>) -> UpstreamResult needs { std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots, std.sys.Clock } {
+    let link: UpstreamResult = connect_target(host, port, upstream_proxy)
+    let br: BufRead = match link {
+        UpstreamResult.Failed { message } => return UpstreamResult.Failed { message: message },
+        UpstreamResult.Open { br } => br,
+    }
+    if !use_tls { return UpstreamResult.Open { br: br } }
+    let (fd, leftover) = br.into_plain_parts()
     let roots_res: Result<tls.TrustStore, str> = load_roots(upstream_ca_path)
     match roots_res {
         Result.Err(msg) => {
@@ -195,7 +280,7 @@ priv fn open_upstream_alpn(host: str, port: u16, use_tls: bool, upstream_ca_path
         }
         Result.Ok(roots) => {
             let est_res: Result<TlsEstablished, ConnError> = try {
-                Result.Ok(tls_connect(move fd, unbracket_host(host), roots, std.bytes.Bytes.new(), std.sys.Clock.wall(), move alpn)?)
+                Result.Ok(tls_connect(move fd, unbracket_host(host), roots, leftover, std.sys.Clock.wall(), move alpn)?)
             } catch {
                 e => Result.Err(e)
             }
@@ -420,7 +505,7 @@ pub fn exchange_http(
     let host_header: str = header_lookup(hdrs, "host") ?? host_for_header(host, port)
     let upgrade_req: bool = header_lookup(hdrs, "upgrade") is Option.Some { .. }
     let upstream_bytes: Vec<u8> = build_upstream_request(method, target, host_header, hdrs, body.view_of())
-    let opened: UpstreamResult = open_upstream(host, port, scheme == "https", ctx.upstream_ca_path)
+    let opened: UpstreamResult = open_upstream(host, port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy)
     match opened {
         UpstreamResult.Failed { message } => {
             fail_with_response(client, ctx, flow, 502u16, "upstream error: ${message}")
@@ -513,7 +598,7 @@ priv fn handle_connect(
         kind: "connect",
     }
     if store_tls_passthrough(ctx.store, auth.host) {
-        let opened: UpstreamResult = open_upstream(auth.host, auth.port, false, ctx.upstream_ca_path)
+        let opened: UpstreamResult = open_upstream(auth.host, auth.port, false, ctx.upstream_ca_path, ctx.upstream_proxy)
         match opened {
             UpstreamResult.Failed { message } => {
                 return fail_with_response(client, ctx, flow, 502u16, "CONNECT upstream error: ${message}")
@@ -785,7 +870,7 @@ pub fn replay_flow(
         request_line: "${method} ${target} HTTP/1.1",
     }
     let use_tls: bool = src.scheme == "https" || src.tls
-    let opened: UpstreamResult = open_upstream(src.host, src.port, use_tls, ctx.upstream_ca_path)
+    let opened: UpstreamResult = open_upstream(src.host, src.port, use_tls, ctx.upstream_ca_path, ctx.upstream_proxy)
     match opened {
         UpstreamResult.Failed { message } => {
             flow.status = 502u16

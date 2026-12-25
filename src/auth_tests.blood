@@ -23,3 +23,15 @@ test "proxy and admin Basic auth check headers and query tokens" {
     assert stats.contains("\"proxy_auth\":true") && stats.contains("\"admin_auth\":true")
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
+
+test "upstream proxy parser accepts host, scheme, auth, and redacts credentials" {
+    let p1: UpstreamProxy = parse_upstream_proxy("proxy.internal:3128") ?? fail std.NotFound {}
+    assert p1.host == "proxy.internal" && p1.port == 3128u16 && p1.auth == ""
+    let p2: UpstreamProxy = parse_upstream_proxy("http://user:pass@proxy.internal:8888/") ?? fail std.NotFound {}
+    assert p2.host == "proxy.internal" && p2.port == 8888u16 && p2.auth == "user:pass"
+    let p3: UpstreamProxy = parse_upstream_proxy("proxy.internal") ?? fail std.NotFound {}
+    assert p3.port == 8080u16
+    assert parse_upstream_proxy("http://") is Option.None
+    assert redact_upstream_proxy("http://user:pass@proxy.internal:8888") == "***@proxy.internal:8888"
+    assert redact_upstream_proxy("proxy.internal:3128") == "proxy.internal:3128"
+}

@@ -252,6 +252,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                         replace: r.replace, status: r.status,
                     }
                     let id: u64 = store_add_rule(ctx.store, rule)
+                    let _saved: bool = store_save_state_default(ctx.store)
                     out_body = "{\"id\":${id},\"ok\":true}"
                 } else {
                     out_body = store_rules_json(ctx.store)
@@ -261,11 +262,13 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
             } else if path == "/api/intercept/toggle" && method == "POST" {
                 let t: ToggleReq = std.json.decode<ToggleReq>(body_text) ?? ToggleReq {}
                 store_flags_set_ex(ctx.store, t.enabled, t.pause_requests, t.pause_responses, t.pause_ws_client, t.pause_ws_server)
+                let _saved: bool = store_save_state_default(ctx.store)
                 out_body = "{\"ok\":true}"
             } else if path == "/api/scope" {
                 if method == "POST" {
                     let s: ScopeArgs = std.json.decode<ScopeArgs>(body_text) ?? ScopeArgs {}
                     store_set_scope(ctx.store, s.scope, s.tls_passthrough)
+                    let _saved: bool = store_save_state_default(ctx.store)
                     out_body = "{\"ok\":true}"
                 } else {
                     out_body = store_scope_json(ctx.store)
@@ -303,6 +306,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                 let parts: Vec<str> = path.split("/")
                 let id: u64 = if parts.len() > 3u64 { std.num.parse_u64(parts[3]) ?? 0u64 } else { 0u64 }
                 let ok: bool = store_delete_rule(ctx.store, id)
+                if ok { let _saved: bool = store_save_state_default(ctx.store) }
                 let ok_s: str = if ok { "true" } else { "false" }
                 out_body = "{\"ok\":${ok_s}}"
             } else if path.starts_with("/api/intercept/") && method == "POST" {

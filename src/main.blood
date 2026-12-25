@@ -174,6 +174,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let ch_url: str = std.sys.Env.var_non_empty("BLOODPROXY_CLICKHOUSE_URL") ?? ""
     let proxy_auth: str = std.sys.Env.var_non_empty("BLOODPROXY_AUTH") ?? ""
     let admin_auth: str = std.sys.Env.var_non_empty("BLOODPROXY_ADMIN_AUTH") ?? ""
+    let upstream_proxy: str = std.sys.Env.var_non_empty("BLOODPROXY_UPSTREAM_PROXY") ?? ""
     let workers: u64 = 20u64
     let i: u64 = 1u64
     while i < args.len() {
@@ -199,6 +200,9 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
         } else if flag == "--admin-auth" && i + 1u64 < args.len() {
             admin_auth = args[i + 1u64].clone()
             i += 2u64
+        } else if flag == "--upstream-proxy" && i + 1u64 < args.len() {
+            upstream_proxy = args[i + 1u64].clone()
+            i += 2u64
         } else if flag == "--workers" && i + 1u64 < args.len() {
             let n: u64 = try {
                 std.num.parse_u64(args[i + 1u64])?
@@ -214,6 +218,9 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     }
     if proxy_auth.len > 0u64 && !proxy_auth.contains(":") { fail cli_msg("--proxy-auth must be USER:PASS") }
     if admin_auth.len > 0u64 && !admin_auth.contains(":") { fail cli_msg("--admin-auth must be USER:PASS") }
+    if upstream_proxy.len > 0u64 && parse_upstream_proxy(upstream_proxy) is Option.None {
+        fail cli_msg("bad --upstream-proxy '${redact_upstream_proxy(upstream_proxy)}' (expected [http://][USER:PASS@]HOST:PORT)")
+    }
     cli_ensure_ca(cfg, data_dir)?
     let proxy_sock: std.sys.SocketAddr = try {
         std.sys.SocketAddr.parse(proxy_addr)?
@@ -250,13 +257,20 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let ch_note: str = if ch_url.len() > 0u64 { " (1 exporter)" } else { "" }
     cli_write("workers: admin=${admin_workers} proxy=${workers - admin_workers}${ch_note}\n")?
     let started: u64 = now_ms()
+    if upstream_proxy.len > 0u64 {
+        cli_write("Upstream proxy: ${redact_upstream_proxy(upstream_proxy)}\n")?
+    }
     let store: std.sync.Shared<std.sync.Mutex<FlowStore>> = store_new(proxy_addr.clone(), admin_addr.clone(), data_dir.clone(), log_path.clone(), started)
     store_set_auth(store, proxy_auth.clone(), admin_auth.clone())
     let _restored: u64 = store_load_flow_log(store, log_path.clone())
+    let state_path: str = std.path.join(data_dir, "state.json")
+    store_set_state_path(store, state_path.clone())
+    let _state_loaded: bool = store_load_state(store, state_path)
     if ch_url.len() > 0u64 {
         store_clickhouse_status(store, "connecting")
     }
-    let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: data_dir.clone(), log_path: log_path, upstream_ca_path: upstream_ca.clone() }
+    store_set_upstream_proxy(store, redact_upstream_proxy(upstream_proxy))
+    let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: data_dir.clone(), log_path: log_path, upstream_ca_path: upstream_ca.clone(), upstream_proxy: upstream_proxy.clone() }
     std.tasks.parallel_for(workers, |wi: u64| -> () {
         cli_worker(wi, admin_raw, proxy_raw, ctx, ch_url, admin_workers)
     })

@@ -14,7 +14,7 @@ A request-catching HTTP(S) / `CONNECT` intercepting proxy written in [Blood](htt
 - **HTTPS MITM:** P-256 CA and per-host leaf certificates minted on demand (`cert_ca_p256` / `cert_leaf_p256`), TLS 1.3 termination and upstream verification, ALPN `http/2` and `http/1.1`. TLS passthrough host patterns skip decryption for pinned clients.
 - **Native HTTP/2:** ALPN `h2` termination and cleartext `h2c` prior-knowledge clients, multiplexed request streams, streaming request/response bodies, flow-control windows and `WINDOW_UPDATE` pumping, trailers, and upstream `h2` negotiation (with automatic `http/1.1` fallback). HTTP/2 `CONNECT` tunnels and RFC 8441 extended `CONNECT` WebSocket streams are accepted (WebSocket is bridged to the origin over an HTTP/1.1 `Upgrade`). Rules, interception, capture, MCP detection, replay-compatible flow records, logging, and ClickHouse export apply to HTTP/2 flows (`protocol=h2`, `alpn=h2`).
 - **Streaming protocols:** SSE pass-through with capture (`kind=sse`), WebSocket upgrade relay with frame-level capture (`kind=ws`), chunked request and response bodies, large responses relayed incrementally with bounded capture.
-- **Rules:** block (`451`/custom status), add/override request or response headers (`set_header`), replace a body (`replace_body`), substring body rewrite (`find_replace_body`), with host/method/path matching.
+- **Rules:** block (`451`/custom status), add/override headers (`set_header`), remove headers (`remove_header`), change response status (`set_status`), replace a body (`replace_body`), substring body rewrite (`find_replace_body`), with host/method/path matching. Rules, scope, TLS passthrough patterns, and intercept toggles persist in `<data-dir>/state.json` across restarts.
 - **Interactive interception:** pause requests, responses, and client/server WebSocket frames, edit headers/body/frame payloads, forward, drop, or edit-then-forward from the UI, REST API, or MCP. WebSocket frame interception and capture work for both HTTP/1.1 and HTTP/2 WebSocket tunnels.
 - **Replay / Repeater:** resend any captured flow with overridden method, path, or body; replays are recorded as linked flows (`source=replay`, `parent_id`).
 - **MCP-aware capture:** JSON-RPC bodies and MCP headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Session-Id`, ...) are detected and exposed as MCP tool calls; flows get `mcp`, `mcp_method`, and `mcp_tool`.
@@ -23,6 +23,7 @@ A request-catching HTTP(S) / `CONNECT` intercepting proxy written in [Blood](htt
 - **Web UI:** traffic history with filtering/search and a request/response inspector, Intercept queue, Repeater, Rules, Scope, MCP overview, and Settings/CA download. Live updates use SSE (`/events`).
 - **MCP server:** stateless MCP `2026-07-28` Streamable HTTP `POST /mcp` (plus `initialize` compatibility for older clients) with tools, resources, and prompts; `bloodprxy mcp-stdio` bridges newline-delimited stdio JSON-RPC to the running proxy, including admin Basic auth via `--admin-auth`/`BLOODPROXY_ADMIN_AUTH`.
 - **Access control:** optional HTTP Basic auth on the proxy listener (`--proxy-auth USER:PASS` / `BLOODPROXY_AUTH`, HTTP/2 requests, CONNECT, and h2c) and on the admin UI/REST/SSE/MCP (`--admin-auth USER:PASS` / `BLOODPROXY_ADMIN_AUTH`).
+- **Upstream proxy chaining:** `--upstream-proxy [http://][USER:PASS@]HOST:PORT` / `BLOODPROXY_UPSTREAM_PROXY` tunnels all upstream traffic (HTTP, HTTPS MITM, HTTP/2, WebSocket, replays, and raw CONNECT targets) through an upstream HTTP proxy using CONNECT, with optional Basic proxy authentication (credentials redacted from logs/status).
 - **CA management CLI:** `ca init`, `ca show`, `ca mint`.
 
 ## Build, test, run
@@ -46,6 +47,7 @@ Start the proxy (the CA is created automatically in the data directory if missin
   --admin-addr 127.0.0.1:8081 \
   --upstream-ca /path/to/extra-roots.pem        # optional, replaces system roots
   # --clickhouse 'clickhouse://user:pass@127.0.0.1:9000/default'
+  # --upstream-proxy 'http://user:pass@127.0.0.1:3128'
   # --proxy-auth user:pass --admin-auth admin:secret
 ```
 
@@ -121,13 +123,13 @@ The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints,
 
 ## Known limits / roadmap
 
-- **HTTP/2 scope:** HTTP/2 is accepted over TLS (`h2`, ALPN) and as cleartext prior knowledge (`h2c`) on the proxy listener; HTTP/1.1 `Upgrade: h2c` is not implemented, and plain HTTP upstreams still use HTTP/1.1. Classic HTTP/2 `CONNECT` is a raw TCP tunnel (`kind=connect`, no inner TLS MITM). RFC 8441 extended `CONNECT` for `:protocol websocket` is accepted and bridged to the origin over an HTTP/1.1 WebSocket `Upgrade` (`kind=ws`, frames captured); origins that only accept WebSocket over HTTP/2 are not reached yet. Other extended CONNECT protocols tunnel raw bytes to `:authority`. Streams on one client connection (including tunnels) are processed in arrival order, each upstream HTTP/2 stream uses its own upstream connection (no upstream H2 pooling yet), and HTTP/1.1 clients to HTTPS origins still use `http/1.1` upstream. `bloodprxy` works around `http.H2Conn` lacking CONNECT/`:protocol` with a frame-level shim (`src/h2wire.blood`); see the upstream candidate notes.
+- **HTTP/2 scope:** HTTP/2 is accepted over TLS (`h2`, ALPN) and as cleartext prior knowledge (`h2c`) on the proxy listener; HTTP/1.1 `Upgrade: h2c` is not implemented, and plain HTTP upstreams still use HTTP/1.1. When an upstream proxy is configured, all targets are reached with CONNECT through it (including plain HTTP), so the upstream proxy must permit CONNECT to the target ports. Classic HTTP/2 `CONNECT` is a raw TCP tunnel (`kind=connect`, no inner TLS MITM). RFC 8441 extended `CONNECT` for `:protocol websocket` is accepted and bridged to the origin over an HTTP/1.1 WebSocket `Upgrade` (`kind=ws`, frames captured); origins that only accept WebSocket over HTTP/2 are not reached yet. Other extended CONNECT protocols tunnel raw bytes to `:authority`. Streams on one client connection (including tunnels) are processed in arrival order, each upstream HTTP/2 stream uses its own upstream connection (no upstream H2 pooling yet), and HTTP/1.1 clients to HTTPS origins still use `http/1.1` upstream. `bloodprxy` works around `http.H2Conn` lacking CONNECT/`:protocol` with a frame-level shim (`src/h2wire.blood`); see the upstream candidate notes.
 - **HTTP/3 / QUIC:** not intercepted; standard HTTP/1.1 `CONNECT` proxies operate over TCP. MASQUE/CONNECT-UDP support is future work.
 - **TLS:** Blood TLS is **TLS 1.3 only**, early pre-alpha and unaudited — no TLS 1.2, client-certificate auth, resumption, or OCSP/CRL. Use TLS passthrough for TLS-1.2-only or pinned origins.
 - **Response interception buffers** the complete response (up to 16 MiB) before forwarding so rules/intercept can rewrite it; SSE/streaming responses with response interception enabled are therefore held until they finish. Request interception already has the full request body buffered.
 - **WebSocket interception:** per-frame edit/drop/forward is available for both directions (toggle client/server WS frames in the Intercept tab). Frames are intercepted individually rather than reassembling fragmented messages, and edited payloads are treated as UTF-8 text (binary edits use lossy text).
 - **MCP:** Streamable HTTP responses are JSON (request-scoped SSE streams are served for captured/forwarded traffic but not emitted by the MCP server itself yet); `subscriptions/listen` and `server/discover` are minimal.
-- **Storage:** local flow store is in memory plus `flows.jsonl`; startup restores at most the last 2,000 valid flow lines, and clearing history truncates `flows.jsonl`. Rules, scope, and intercept toggles remain in-memory configuration and reset on restart.
+- **Storage:** local flow store is in memory plus `flows.jsonl`; startup restores at most the last 2,000 valid flow lines, and clearing history truncates `flows.jsonl`. Rules, scope, TLS passthrough, and intercept toggles persist in `state.json`; listen addresses, CA settings, auth credentials, ClickHouse, and upstream-proxy settings come from CLI flags/environment on each start.
 
 ## Safety
 
@@ -135,7 +137,7 @@ The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints,
 
 - The CA private key is stored in `<data-dir>/ca.key` with mode `0600` and is never printed.
 - `ca init` refuses to overwrite an existing CA; `proxy` auto-creates one only when the CA is missing.
-- Admin UI/MCP default to loopback only; optional HTTP Basic auth protects the proxy and admin listeners, but plain HTTP endpoints expose Basic credentials to anyone who can sniff the loopback/network path. Captured HTML is shown as escaped text (never rendered unsandboxed in the UI).
+- Admin UI/MCP default to loopback only; optional HTTP Basic auth protects the proxy and admin listeners, but plain HTTP endpoints expose Basic credentials to anyone who can sniff the loopback/network path. Upstream proxy credentials are redacted from status/startup output. Captured HTML is shown as escaped text (never rendered unsandboxed in the UI).
 
 ## Layout
 

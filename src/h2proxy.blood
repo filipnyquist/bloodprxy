@@ -1039,7 +1039,7 @@ priv fn h2_process_stream(
     }
     let host_header: str = header_lookup(hdrs, "host") ?? authority.clone()
     let upstream_bytes: Vec<u8> = build_upstream_request(method, target, host_header, hdrs, body.view_of())
-    let opened: UpstreamResult = open_upstream_h2_capable(host, port, scheme == "https", ctx.upstream_ca_path)
+    let opened: UpstreamResult = open_upstream_h2_capable(host, port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy)
     match opened {
         UpstreamResult.Failed { message } => {
             let msg: str = "upstream error: ${message}"
@@ -2154,9 +2154,9 @@ priv fn h2_process_connect(
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
 } {
     if marker != "websocket" {
-        let opened: ConnectResult = connect_tcp(host, port)
+        let opened: UpstreamResult = open_upstream(host, port, false, ctx.upstream_ca_path, ctx.upstream_proxy)
         match opened {
-            ConnectResult.Err { message } => {
+            UpstreamResult.Failed { message } => {
                 let msg: str = "CONNECT upstream error: ${message}"
                 let body: Vec<u8> = std.bytes.of_str("${msg}\n")
                 let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
@@ -2165,8 +2165,7 @@ priv fn h2_process_connect(
                 let _ = finish_flow(ctx, flow)
                 (s1, pump.stop)
             }
-            ConnectResult.Ok { fd } => {
-                let upstream: BufRead = BufRead.plain(move fd)
+            UpstreamResult.Open { br: upstream } => {
                 let fields: Vec<http.H2Field> = h2_response_fields(200u16, "", Option.None)
                 let (s1, sent) = s.send_headers(sid, move fields, false)
                 if !sent {
@@ -2181,7 +2180,7 @@ priv fn h2_process_connect(
             }
         }
     } else {
-        let opened: UpstreamResult = open_upstream(host, port, scheme == "https", ctx.upstream_ca_path)
+        let opened: UpstreamResult = open_upstream(host, port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy)
         match opened {
             UpstreamResult.Failed { message } => {
                 let msg: str = "WebSocket upstream error: ${message}"

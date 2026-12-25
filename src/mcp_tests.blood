@@ -3,7 +3,7 @@ namespace bloodprxy
 test "MCP dispatch answers initialize, tools, rules, and errors" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live } {
         let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/nonexistent-ca", "/tmp/nonexistent.log", 0u64)
-        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: "/tmp/nonexistent-ca", log_path: "/tmp/nonexistent.log", upstream_ca_path: "" }
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: "/tmp/nonexistent-ca", log_path: "/tmp/nonexistent.log", upstream_ca_path: "", upstream_proxy: "" }
         let init: McpReply = mcp_dispatch(ctx, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
         assert init.status == 200u16 && init.body.contains("\"protocolVersion\":\"2026-07-28\"")
         let tools: McpReply = mcp_dispatch(ctx, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}")

@@ -132,7 +132,7 @@ pub struct Rule {
     pub match_host: str = ""
     pub match_method: str = ""
     pub match_path: str = ""
-    /// block, set_header, replace_body, find_replace_body
+    /// block, set_header, remove_header, replace_body, find_replace_body, set_status
     pub action: str = "block"
     pub header_name: str = ""
     pub header_value: str = ""
@@ -230,6 +230,7 @@ pub struct FlowStore {
     pub ca_dir: str = ""
     pub log_path: str = ""
     pub upstream_proxy: str = ""
+    pub state_path: str = ""
     pub proxy_auth: str = ""
     pub admin_auth: str = ""
 }
@@ -353,6 +354,8 @@ pub fn store_stats_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
         out.push_str(if st.intercept.enabled { "true" } else { "false" })
         out.push_str(",\"pending_intercepts\":")
         out.push_u64(st.intercept.items.len())
+        out.push_str(",\"upstream_proxy\":")
+        out.push_str(std.json.encode<str>(st.upstream_proxy.clone()))
         out.push_str(",\"proxy_auth\":")
         out.push_str(if st.proxy_auth.len > 0u64 { "true" } else { "false" })
         out.push_str(",\"admin_auth\":")
@@ -779,6 +782,24 @@ pub fn apply_rules(rules: Vec<Rule>, headers: str, body: str, status: u16) -> Ru
                 let _ = combined
                 mut_hdr = mut_hdr2
             }
+            "remove_header" => {
+                matched = r.name.clone()
+                let mut_hdr2: str = ""
+                let lname: str = std.text.lower(r.header_name)
+                for line in mut_hdr.lines() {
+                    let colon: u64 = line.find(":") ?? 0u64
+                    if colon > 0u64 && std.text.lower(line[0..colon].trim()) == lname { continue }
+                    if line.len > 0u64 {
+                        mut_hdr2.push(line)
+                        mut_hdr2.push("\r\n")
+                    }
+                }
+                mut_hdr = mut_hdr2
+            }
+            "set_status" => {
+                matched = r.name.clone()
+                if r.status != 0u16 { mut_status = r.status }
+            }
             "replace_body" => {
                 matched = r.name.clone()
                 mut_body = r.replace.clone()
@@ -1037,4 +1058,126 @@ pub fn store_proxy_auth(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
 
 pub fn store_admin_auth(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
     std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str { st.admin_auth.clone() })
+}
+
+
+pub fn store_set_upstream_proxy(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, display: str) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        st.upstream_proxy = display.clone()
+    })
+}
+
+// ── Persistent proxy state (rules, scope, intercept toggles) ─────────────────
+
+@derive(std.Json)
+pub struct PersistedState {
+    pub rules: Vec<Rule> = [],
+    pub scope: Vec<str> = [],
+    pub tls_passthrough: Vec<str> = [],
+    pub intercept_enabled: bool = false,
+    pub pause_requests: bool = false,
+    pub pause_responses: bool = false,
+    pub pause_ws_client: bool = false,
+    pub pause_ws_server: bool = false,
+    pub next_rule_id: u64 = 1u64,
+}
+
+pub fn store_set_state_path(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, path: str) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        st.state_path = path.clone()
+    })
+}
+
+priv fn write_state_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, bool> = try {
+        Result.Ok(std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err(true)
+    }
+    let fd: std.os.Fd = match fd_res {
+        Result.Ok(f) => f,
+        Result.Err(_) => return false,
+    }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len + 1u64)
+    bytes.push_str(text)
+    let wrote: bool = try {
+        std.sys.Fs.write_all(fd, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    wrote
+}
+
+pub fn store_save_state(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, path: str) -> bool needs { std.sys.Fs } {
+    if path.len == 0u64 { return false }
+    let encoded: str = std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
+        let rules_copy: Vec<Rule> = []
+        for r in st.rules { rules_copy.push(rule_clone(r)) }
+        let snap: PersistedState = PersistedState {
+            rules: rules_copy,
+            scope: st.scope.clone(),
+            tls_passthrough: st.tls_passthrough.clone(),
+            intercept_enabled: st.intercept.enabled,
+            pause_requests: st.intercept.pause_requests,
+            pause_responses: st.intercept.pause_responses,
+            pause_ws_client: st.intercept.pause_ws_client,
+            pause_ws_server: st.intercept.pause_ws_server,
+            next_rule_id: st.next_rule_id,
+        }
+        std.json.encode<PersistedState>(snap)
+    })
+    write_state_file(path, encoded)
+}
+
+pub fn store_save_state_default(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> bool needs { std.sys.Fs } {
+    let path: str = std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str { st.state_path.clone() })
+    store_save_state(s, path)
+}
+
+pub fn store_load_state(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, path: str) -> bool needs { std.sys.Fs } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(path)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let bytes: Vec<u8> = match read_res {
+        Result.Ok(v) => v,
+        Result.Err(_) => return false,
+    }
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let parsed: Result<PersistedState, std.json.Bad> = try {
+        Result.Ok(std.json.decode<PersistedState>(text)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let snap: PersistedState = match parsed {
+        Result.Ok(v) => v,
+        Result.Err(_) => return false,
+    }
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        let rules_copy: Vec<Rule> = []
+        let max_rule: u64 = 0u64
+        for r in snap.rules {
+            let rc: Rule = rule_clone(r)
+            if rc.id > max_rule { max_rule = rc.id }
+            rules_copy.push(move rc)
+        }
+        st.rules = rules_copy
+        st.next_rule_id = if snap.next_rule_id > max_rule + 1u64 { snap.next_rule_id } else { max_rule + 1u64 }
+        let scope_copy: Vec<str> = []
+        for x in snap.scope { scope_copy.push(x.clone()) }
+        st.scope = scope_copy
+        let pass_copy: Vec<str> = []
+        for x in snap.tls_passthrough { pass_copy.push(x.clone()) }
+        st.tls_passthrough = pass_copy
+        st.intercept.enabled = snap.intercept_enabled
+        st.intercept.pause_requests = snap.pause_requests
+        st.intercept.pause_responses = snap.pause_responses
+        st.intercept.pause_ws_client = snap.pause_ws_client
+        st.intercept.pause_ws_server = snap.pause_ws_server
+        st.version += 1u64
+    })
+    true
 }
