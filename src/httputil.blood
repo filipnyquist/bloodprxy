@@ -138,6 +138,29 @@ pub fn build_upstream_request(
     headers_raw: str,
     body: [u8],
 ) -> Vec<u8> {
+    build_upstream_request_impl(method, target, host_header, headers_raw, body, true)
+}
+
+/// Same as [[build_upstream_request]] but leaves HTTP/1.1 keep-alive enabled so the upstream
+/// connection can be returned to a pool after a framed response.
+pub fn build_upstream_request_keepalive(
+    method: str,
+    target: str,
+    host_header: str,
+    headers_raw: str,
+    body: [u8],
+) -> Vec<u8> {
+    build_upstream_request_impl(method, target, host_header, headers_raw, body, false)
+}
+
+priv fn build_upstream_request_impl(
+    method: str,
+    target: str,
+    host_header: str,
+    headers_raw: str,
+    body: [u8],
+    close_conn: bool,
+) -> Vec<u8> {
     let upgrade: bool = std.text.lower(headers_raw).contains("upgrade:")
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     out.push_str(method)
@@ -170,7 +193,7 @@ pub fn build_upstream_request(
         if !std.text.lower(headers_raw).contains("connection:") {
             out.push_str("Connection: Upgrade\r\n")
         }
-    } else {
+    } else if close_conn {
         out.push_str("Connection: close\r\n")
     }
     if body.len > 0u64 || (method == "POST" || method == "PUT" || method == "PATCH") {

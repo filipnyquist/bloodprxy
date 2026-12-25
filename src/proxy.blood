@@ -565,12 +565,12 @@ priv fn respond_streaming(
     ctx: ProxyCtx,
     flow: Flow,
     resp_head: RespHead,
+    raw_head: str,
     is_sse: bool,
     is_ws: bool,
 ) -> Flow needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     let f: Flow = flow_clone(flow)
-    let head_str: str = build_client_response_head(resp_head.status, resp_head.headers.clone(), 0u64)
-    let head_bytes: Vec<u8> = std.bytes.of_str(head_str)
+    let head_bytes: Vec<u8> = std.bytes.of_str(raw_head)
     let (c2, wf) = client.write(head_bytes.view_of())
     match wf {
         IoFlow.Error { message } => {
@@ -769,7 +769,7 @@ pub fn exchange_http(
                                 } else if resp_rules.len() > 0u64 || intercept_resp {
                                     respond_buffered(client, upstream, ctx, flow, resp_head, method, host, target)
                                 } else {
-                                    respond_streaming(client, upstream, ctx, flow, resp_head, is_sse, is_ws)
+                                    respond_streaming(client, upstream, ctx, flow, resp_head, resp_raw, is_sse, is_ws)
                                 }
                             }
                         }
@@ -1104,7 +1104,7 @@ pub fn replay_flow(
                             flow.error = message
                             Option.Some { value: finish_flow(ctx, flow) }
                         }
-                        RespRead.Ok { head: resp_head, raw: _ } => {
+                        RespRead.Ok { head: resp_head, raw: resp_raw } => {
                             flow.status = resp_head.status
                             flow.resp_headers = resp_head.headers.clone()
                             flow.resp_content_type = header_lookup(resp_head.headers, "content-type") ?? ""
