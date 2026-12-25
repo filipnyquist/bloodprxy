@@ -325,7 +325,14 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                     let reply: McpReply = mcp_dispatch(ctx, body_text)
                     status = reply.status
                     if reply.has_response {
-                        out_body = reply.body
+                        let accept_hdr: str = std.text.lower(header_lookup(admin_hdrs, "accept") ?? "")
+                        let wants_sse: bool = accept_hdr.contains("text/event-stream") && !accept_hdr.contains("application/json")
+                        if wants_sse {
+                            ctype = "text/event-stream"
+                            out_body = "event: message\ndata: ${reply.body}\n\n"
+                        } else {
+                            out_body = reply.body
+                        }
                     } else {
                         ctype = "application/json"
                         out_body = ""

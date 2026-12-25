@@ -156,10 +156,10 @@ priv fn cli_ensure_ca(cfg: Config, dir: str) -> () needs { std.sys.Clock, std.sy
     }
 }
 
-priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, admin_workers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    if ch_url.len() > 0u64 && wi == 0u64 {
+priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, exporter_workers: u64, admin_workers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    if wi < exporter_workers {
         run_clickhouse_exporter(ctx.store, ch_url)
-    } else if wi < admin_workers {
+    } else if wi < exporter_workers + admin_workers {
         admin_accept_loop(admin_raw, ctx)
     } else {
         proxy_accept_loop(proxy_raw, ctx)
@@ -175,7 +175,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let proxy_auth: str = std.sys.Env.var_non_empty("BLOODPROXY_AUTH") ?? ""
     let admin_auth: str = std.sys.Env.var_non_empty("BLOODPROXY_ADMIN_AUTH") ?? ""
     let upstream_proxy: str = std.sys.Env.var_non_empty("BLOODPROXY_UPSTREAM_PROXY") ?? ""
-    let workers: u64 = 20u64
+    let workers: u64 = WORKERS_DEFAULT
     let i: u64 = 1u64
     while i < args.len() {
         let flag: str = args[i].clone()
@@ -209,7 +209,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
             } catch {
                 _ => fail cli_msg("--workers must be a decimal number")
             }
-            if n < 4u64 || n > 64u64 { fail cli_msg("--workers must be between 4 and 64") }
+            if n < WORKERS_MIN || n > WORKERS_MAX { fail cli_msg("--workers must be between ${WORKERS_MIN} and ${WORKERS_MAX}") }
             workers = n
             i += 2u64
         } else {
@@ -247,7 +247,10 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let proxy_raw: i32 = proxy_listener.borrow().raw_fd()
     let admin_raw: i32 = admin_listener.borrow().raw_fd()
     let log_path: str = std.path.join(data_dir, "flows.jsonl")
-    let admin_workers: u64 = if ch_url.len() > 0u64 { 4u64 } else { 5u64 }
+    let split: WorkerSplit = worker_split(workers, ch_url.len() > 0u64)
+    let exporter_workers: u64 = split.exporter
+    let admin_workers: u64 = split.admin
+    let proxy_workers: u64 = split.proxy
     cli_write("bloodprxy proxy listening on ${proxy_addr}\nweb ui / mcp: http://${admin_addr}/\nCA certificate: ${data_dir}/ca.pem\n")?
     if ch_url.len() > 0u64 {
         cli_write("ClickHouse export: ${ch_url}\n")?
@@ -255,7 +258,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
         cli_write("ClickHouse export: disabled (set BLOODPROXY_CLICKHOUSE_URL or --clickhouse)\n")?
     }
     let ch_note: str = if ch_url.len() > 0u64 { " (1 exporter)" } else { "" }
-    cli_write("workers: admin=${admin_workers} proxy=${workers - admin_workers}${ch_note}\n")?
+    cli_write("workers: admin=${admin_workers} proxy=${proxy_workers}${ch_note}\n")?
     let started: u64 = now_ms()
     if upstream_proxy.len > 0u64 {
         cli_write("Upstream proxy: ${redact_upstream_proxy(upstream_proxy)}\n")?
@@ -281,7 +284,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
         let h1_pool_task = fork { h1_pool_task(h1_req_ch) }
         let h2_pool_task = fork { h2_gpool_task(h2_req_ch) }
         std.tasks.parallel_for(workers, |wi: u64| -> () {
-            cli_worker(wi, admin_raw, proxy_raw, ctx, ch_url, admin_workers)
+            cli_worker(wi, admin_raw, proxy_raw, ctx, ch_url, exporter_workers, admin_workers)
         })
         let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
         h1_pool_release_client(move hp1)

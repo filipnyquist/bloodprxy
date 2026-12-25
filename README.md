@@ -52,6 +52,8 @@ Start the proxy (the CA is created automatically in the data directory if missin
   # --proxy-auth user:pass --admin-auth admin:secret
 ```
 
+`--workers N` accepts 4–64 (default 20): workers are split between the admin listener (up to 5, or 4 when ClickHouse export is enabled), one ClickHouse exporter when configured, and at least one proxy worker.
+
 Then use it with any client:
 
 ```sh
@@ -82,8 +84,8 @@ Environment variables: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_A
 - Streamable HTTP: `POST http://127.0.0.1:8081/mcp`
 - Stdio bridge: `bloodprxy mcp-stdio [--admin-addr IP:PORT]`
 - Protocol: stateless MCP `2026-07-28` with per-request metadata and initialization fallback.
-- Tools: `proxy_status`, `flows_list`, `flows_get`, `flows_search`, `replay_send`, `ca_certificate`, `rules_list`, `rules_create`, `rules_delete`, `intercept_list`, `intercept_resolve`, `scope_get`, `scope_set`, `mcp_calls_list`.
-- Resources: `bloodprxy://flows`, `bloodprxy://flows/<id>`, `bloodprxy://ca/cert.pem`.
+- Tools: `proxy_status`, `flows_list`, `flows_get`, `flows_search`, `flows_clear`, `har_export`, `replay_send`, `ca_certificate`, `rules_list`, `rules_create`, `rules_delete`, `intercept_list`, `intercept_resolve`, `intercept_toggle`, `scope_get`, `scope_set`, `mcp_calls_list`.
+- Resources: `bloodprxy://flows`, `bloodprxy://flows/<id>` (template), `bloodprxy://ca/cert.pem`, `bloodprxy://rules`, `bloodprxy://intercept`, `bloodprxy://status`, `bloodprxy://scope`.
 - Prompts: `security_review`, `mcp_triage`.
 
 Captured traffic is untrusted input: paginate with `limit`, fetch bodies for specific ids, and avoid feeding unbounded flow dumps into an agent.
@@ -129,7 +131,7 @@ The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints,
 - **TLS:** Blood TLS is **TLS 1.3 only**, early pre-alpha and unaudited — no TLS 1.2, client-certificate auth, resumption, or OCSP/CRL. Use TLS passthrough for TLS-1.2-only or pinned origins.
 - **Response interception:** body-rewriting rules (`replace_body`, `find_replace_body`) buffer the response up to 16 MiB so they can rewrite the complete body. Fixed-length, chunked, close-delimited, and SSE replies without body-rewrite rules pause only the headers (`response-headers`) and then stream their body incrementally; typing a replacement body during header intercept sends it as a complete replacement response. Request interception buffers the full request body; rules/interception also switch request forwarding from raw transparent pass-through to normalized rebuilding.
 - **WebSocket interception:** per-frame edit/drop/forward is available for both directions (toggle client/server WS frames in the Intercept tab). Frames are intercepted individually rather than reassembling fragmented messages, and edited payloads are treated as UTF-8 text (binary edits use lossy text).
-- **MCP:** Streamable HTTP responses are JSON (request-scoped SSE streams are served for captured/forwarded traffic but not emitted by the MCP server itself yet); `subscriptions/listen` and `server/discover` are minimal.
+- **MCP:** `POST /mcp` answers JSON for clients that accept `application/json` and an SSE `event: message` frame when the client only accepts `text/event-stream`; the optional GET SSE stream is not offered (`405`, `Allow: POST`), and `subscriptions/listen` and `server/discover` are minimal.
 - **Storage:** local flow store is in memory plus `flows.jsonl`; startup restores at most the last 2,000 valid flow lines, and clearing history truncates `flows.jsonl`. Rules, scope, TLS passthrough, and intercept toggles persist in `state.json`; listen addresses, CA settings, auth credentials, ClickHouse, and upstream-proxy settings come from CLI flags/environment on each start.
 - **Transparency:** raw request/response head and body-framing pass-through applies to HTTP/1.1 requests without active rules/interception for the relevant direction; edited/rules-intercepted responses and H2/h2c conversions necessarily serialize headers. HTTP/1.1 clients can keep their proxy connection alive across multiple requests on the transparent fast path, and pooled upstream HTTP/1.1 connections are reused globally across client connections and HTTP/2 fast-path streams (including for connection-reuse smuggling chains). Requests with rules/interception, `Upgrade`, or other fallback paths close the client connection after one response. Lenient request parsing still requires CRLFCRLF head termination, and a TE-chunked request body must be decodable by Blood's chunked decoder to be forwarded.
 

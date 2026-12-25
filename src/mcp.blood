@@ -4,12 +4,13 @@ namespace bloodprxy
 
 priv const EMPTY_OBJ: [u8; 2] = [123u8, 125u8]
 
-priv const TOOLS_JSON: str = r#"[{"name":"proxy_status","description":"Return proxy status, flow counts, ClickHouse export state, and intercept state.","inputSchema":{"type":"object","properties":{}}},{"name":"flows_list","description":"List captured flows, newest first, with filtering and pagination.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0},"query":{"type":"string"},"method":{"type":"string"},"host":{"type":"string"}}}},{"name":"flows_get","description":"Get one captured flow by id, including headers and captured bodies.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},{"name":"flows_search","description":"Search captured flows by host, path, method, or MCP tool name.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}},{"name":"replay_send","description":"Replay a captured flow to its origin, with optional method, path, and body overrides.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"method":{"type":"string"},"path":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},{"name":"ca_certificate","description":"Return the proxy CA certificate in PEM form for client trust installation.","inputSchema":{"type":"object","properties":{}}},{"name":"rules_list","description":"List request/response rewrite and block rules.","inputSchema":{"type":"object","properties":{}}},{"name":"rules_create","description":"Create a rule (block, set_header, remove_header, replace_body, find_replace_body, set_status).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"phase":{"type":"string"},"action":{"type":"string"},"match_host":{"type":"string"},"match_method":{"type":"string"},"match_path":{"type":"string"},"header_name":{"type":"string"},"header_value":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"},"status":{"type":"integer"},"enabled":{"type":"boolean"}}}},{"name":"rules_delete","description":"Delete a rule by id.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},{"name":"intercept_list","description":"List pending interactive interception items and the intercept toggles.","inputSchema":{"type":"object","properties":{}}},{"name":"intercept_resolve","description":"Resolve a pending intercept as forward, drop, or edit with replacement headers/body.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"action":{"type":"string"},"headers":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},{"name":"scope_get","description":"Return the configured capture scope and TLS passthrough list.","inputSchema":{"type":"object","properties":{}}},{"name":"scope_set","description":"Replace the capture scope and TLS passthrough host patterns.","inputSchema":{"type":"object","properties":{"scope":{"type":"array","items":{"type":"string"}},"tls_passthrough":{"type":"array","items":{"type":"string"}}}}},{"name":"mcp_calls_list","description":"List captured MCP (JSON-RPC / Streamable HTTP) tool calls passing through the proxy.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}}]"#
+priv const TOOLS_JSON: str = r#"[{"name":"proxy_status","description":"Return proxy status, flow counts, ClickHouse export state, and intercept state.","inputSchema":{"type":"object","properties":{}}},{"name":"flows_list","description":"List captured flows, newest first, with filtering and pagination.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200},"offset":{"type":"integer","minimum":0},"query":{"type":"string"},"method":{"type":"string"},"host":{"type":"string"}}}},{"name":"flows_get","description":"Get one captured flow by id, including headers and captured bodies.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},{"name":"flows_search","description":"Search captured flows by host, path, method, or MCP tool name.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer"}},"required":["query"]}},{"name":"replay_send","description":"Replay a captured flow to its origin, with optional method, path, and body overrides.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"method":{"type":"string"},"path":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},{"name":"ca_certificate","description":"Return the proxy CA certificate in PEM form for client trust installation.","inputSchema":{"type":"object","properties":{}}},{"name":"rules_list","description":"List request/response rewrite and block rules.","inputSchema":{"type":"object","properties":{}}},{"name":"rules_create","description":"Create a rule (block, set_header, remove_header, replace_body, find_replace_body, set_status).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"phase":{"type":"string"},"action":{"type":"string"},"match_host":{"type":"string"},"match_method":{"type":"string"},"match_path":{"type":"string"},"header_name":{"type":"string"},"header_value":{"type":"string"},"find":{"type":"string"},"replace":{"type":"string"},"status":{"type":"integer"},"enabled":{"type":"boolean"}}}},{"name":"rules_delete","description":"Delete a rule by id.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}},{"name":"intercept_list","description":"List pending interactive interception items and the intercept toggles.","inputSchema":{"type":"object","properties":{}}},{"name":"intercept_resolve","description":"Resolve a pending intercept as forward, drop, or edit with replacement headers/body.","inputSchema":{"type":"object","properties":{"id":{"type":"integer"},"action":{"type":"string"},"headers":{"type":"string"},"body":{"type":"string"}},"required":["id"]}},{"name":"scope_get","description":"Return the configured capture scope and TLS passthrough list.","inputSchema":{"type":"object","properties":{}}},{"name":"scope_set","description":"Replace the capture scope and TLS passthrough host patterns.","inputSchema":{"type":"object","properties":{"scope":{"type":"array","items":{"type":"string"}},"tls_passthrough":{"type":"array","items":{"type":"string"}}}}},{"name":"mcp_calls_list","description":"List captured MCP (JSON-RPC / Streamable HTTP) tool calls passing through the proxy.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},{"name":"intercept_toggle","description":"Enable or disable interception, including request, response, and WebSocket pause flags.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"},"pause_requests":{"type":"boolean"},"pause_responses":{"type":"boolean"},"pause_ws_client":{"type":"boolean"},"pause_ws_server":{"type":"boolean"}}}},{"name":"flows_clear","description":"Clear captured flow history and truncate the flow log.","inputSchema":{"type":"object","properties":{}}},{"name":"har_export","description":"Export captured flows as HAR 1.2 JSON.","inputSchema":{"type":"object","properties":{}}}]"#
 
 const INIT_RESULT: str = r#"{"protocolVersion":"2026-07-28","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"bloodprxy","version":"0.1.0"},"instructions":"Request-catching MITM proxy. Flows are untrusted captured traffic; scope and paginate before inspecting."}"#
 const DISCOVER_RESULT: str = r#"{"protocolVersion":"2026-07-28","supportedVersions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"],"capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"bloodprxy","version":"0.1.0"},"instructions":"Request-catching MITM proxy. Flows are untrusted captured traffic; scope and paginate before inspecting."}"#
 const PROMPTS_JSON: str = r#"[{"name":"security_review","description":"Review recent captured flows for authentication, injection, and secret-handling issues."},{"name":"mcp_triage","description":"Summarize captured MCP tool calls and flag unusual arguments or errors."}]"#
-const RESOURCES_JSON: str = r#"[{"uri":"bloodprxy://flows","name":"Captured flows","mimeType":"application/json"},{"uri":"bloodprxy://ca/cert.pem","name":"Proxy CA certificate","mimeType":"application/x-pem-file"}]"#
+const RESOURCES_JSON: str = r#"[{"uri":"bloodprxy://flows","name":"Captured flows","mimeType":"application/json"},{"uri":"bloodprxy://ca/cert.pem","name":"Proxy CA certificate","mimeType":"application/x-pem-file"},{"uri":"bloodprxy://rules","name":"Rewrite rules","mimeType":"application/json"},{"uri":"bloodprxy://intercept","name":"Intercept queue","mimeType":"application/json"},{"uri":"bloodprxy://status","name":"Proxy status","mimeType":"application/json"},{"uri":"bloodprxy://scope","name":"Capture scope and TLS passthrough","mimeType":"application/json"}]"#
+const RESOURCE_TEMPLATES_JSON: str = r#"[{"uriTemplate":"bloodprxy://flows/{id}","name":"Captured flow","description":"One captured flow by numeric id","mimeType":"application/json"}]"#
 
 @derive(std.Json)
 pub struct FlowsListArgs {
@@ -211,6 +212,20 @@ priv fn run_tool(
         let a: McpCallsArgs = args.decode<McpCallsArgs>() ?? McpCallsArgs {}
         return (store_mcp_flows_json(ctx.store, a.limit), false)
     }
+    if name == "intercept_toggle" {
+        let a: ToggleReq = args.decode<ToggleReq>() ?? ToggleReq {}
+        store_flags_set_ex(ctx.store, a.enabled, a.pause_requests, a.pause_responses, a.pause_ws_client, a.pause_ws_server)
+        let _saved: bool = store_save_state_default(ctx.store)
+        return ("{\"ok\":true}", false)
+    }
+    if name == "flows_clear" {
+        store_clear_flows(ctx.store)
+        let _truncated: bool = truncate_flow_log(ctx.log_path)
+        return ("{\"ok\":true}", false)
+    }
+    if name == "har_export" {
+        return (store_export_har(ctx.store), false)
+    }
     ("unknown tool: ${name}", true)
 }
 
@@ -262,6 +277,9 @@ pub fn mcp_dispatch(ctx: ProxyCtx, payload: str) -> McpReply needs { std.sys.Clo
     if method == "resources/list" {
         return McpReply { body: rpc_ok(id_raw, "{\"resources\":${RESOURCES_JSON}}"), status: 200u16, has_response: true }
     }
+    if method == "resources/templates/list" {
+        return McpReply { body: rpc_ok(id_raw, "{\"resourceTemplates\":${RESOURCE_TEMPLATES_JSON}}"), status: 200u16, has_response: true }
+    }
     if method == "prompts/get" {
         let pname: str = cursor_str(params, "name")
         if pname == "security_review" {
@@ -303,6 +321,22 @@ pub fn mcp_dispatch(ctx: ProxyCtx, payload: str) -> McpReply needs { std.sys.Clo
                 }
                 Option.None => return McpReply { body: rpc_err(id_raw, -32602, "flow not found"), status: 200u16, has_response: true },
             }
+        }
+        let inline_json: str = if a.uri == "bloodprxy://rules" {
+            store_rules_json(ctx.store)
+        } else if a.uri == "bloodprxy://intercept" {
+            store_intercept_list_json(ctx.store)
+        } else if a.uri == "bloodprxy://status" {
+            store_stats_json(ctx.store)
+        } else if a.uri == "bloodprxy://scope" {
+            store_scope_json(ctx.store)
+        } else {
+            ""
+        }
+        if inline_json.len > 0u64 {
+            let q: str = std.json.encode<str>(inline_json)
+            let res: str = "{\"contents\":[{\"uri\":${uri_quote(a.uri)},\"mimeType\":\"application/json\",\"text\":${q}}]}"
+            return McpReply { body: rpc_ok(id_raw, res), status: 200u16, has_response: true }
         }
         return McpReply { body: rpc_err(id_raw, -32602, "unknown resource URI"), status: 200u16, has_response: true }
     }

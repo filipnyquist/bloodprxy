@@ -1,4 +1,4 @@
-/// Proxy configuration. Data-only so tests and future config-file loaders share one type.
+/// Proxy configuration and worker allocation shared by tests and future config-file loaders.
 namespace bloodprxy
 
 pub const VERSION: str = "0.1.0"
@@ -8,6 +8,28 @@ pub const DEFAULT_ADMIN_ADDR: str = "127.0.0.1:8081"
 pub const DEFAULT_CA_COMMON_NAME: str = "bloodprxy local CA"
 pub const DEFAULT_CA_VALIDITY_DAYS: u64 = 365u64
 pub const DEFAULT_LEAF_VALIDITY_DAYS: u64 = 30u64
+pub const WORKERS_DEFAULT: u64 = 20u64
+pub const WORKERS_MIN: u64 = 4u64
+pub const WORKERS_MAX: u64 = 64u64
+
+@derive(Eq, Show, Copy)
+pub struct WorkerSplit {
+    pub exporter: u64,
+    pub admin: u64,
+    pub proxy: u64,
+}
+
+/// Splits `workers` (validated to WORKERS_MIN..=WORKERS_MAX) into one optional ClickHouse exporter,
+/// up to five admin workers (four with an exporter), and at least one proxy worker.
+pub fn worker_split(workers: u64, clickhouse: bool) -> WorkerSplit {
+    let exporter: u64 = if clickhouse { 1u64 } else { 0u64 }
+    let admin_cap: u64 = if clickhouse { 4u64 } else { 5u64 }
+    let reserve: u64 = exporter + 1u64
+    let max_admin: u64 = if workers > reserve { workers - reserve } else { 0u64 }
+    let admin: u64 = if admin_cap < max_admin { admin_cap } else { max_admin }
+    let proxy: u64 = if workers > exporter + admin { workers - exporter - admin } else { 0u64 }
+    WorkerSplit { exporter: exporter, admin: admin, proxy: proxy }
+}
 
 @derive(Eq, Show, Copy)
 pub enum ConfigError {

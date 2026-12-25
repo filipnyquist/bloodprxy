@@ -60,3 +60,18 @@ test "config validation refuses empty names and zero validity" {
     } catch { ConfigError.ZeroCaValidity => true, err => fail err }
     assert empty_dir && empty_cn && zero_leaf && zero_ca
 }
+
+test "worker split keeps proxy and admin workers alive at the minimum count" {
+    let four: WorkerSplit = worker_split(4u64, false)
+    assert four.exporter == 0u64 && four.admin == 3u64 && four.proxy == 1u64
+    let four_ch: WorkerSplit = worker_split(4u64, true)
+    assert four_ch.exporter == 1u64 && four_ch.admin == 2u64 && four_ch.proxy == 1u64
+    let five_ch: WorkerSplit = worker_split(5u64, true)
+    assert five_ch.exporter == 1u64 && five_ch.admin == 3u64 && five_ch.proxy == 1u64
+    let twenty: WorkerSplit = worker_split(20u64, false)
+    assert twenty.exporter == 0u64 && twenty.admin == 5u64 && twenty.proxy == 15u64
+    let twenty_ch: WorkerSplit = worker_split(20u64, true)
+    assert twenty_ch.exporter == 1u64 && twenty_ch.admin == 4u64 && twenty_ch.proxy == 15u64
+    let full: WorkerSplit = worker_split(64u64, false)
+    assert full.exporter == 0u64 && full.admin == 5u64 && full.proxy == 59u64
+}
