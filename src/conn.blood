@@ -255,12 +255,13 @@ pub fn tls_accept(
     move fd: std.os.Fd,
     move identity: tls.ServerIdentity,
     move leftover: std.bytes.Bytes,
+    move alpn: Vec<str>,
 ) -> TlsEstablished needs { std.sys.Net, std.sys.Random } fails { ConnError } {
     let server: tls.TlsServer = try {
         tls.TlsServer.from_config(tls.ServerConfig {
             identities: [identity],
             fallback: Option.Some { value: 0u64 },
-            alpn: ["http/1.1"],
+            alpn: alpn,
         })?
     } catch {
         e => {
@@ -356,6 +357,7 @@ pub fn tls_connect(
     move roots: tls.TrustStore,
     move leftover: std.bytes.Bytes,
     now: std.time.Timestamp,
+    move alpn: Vec<str>,
 ) -> TlsEstablished needs { std.sys.Net, std.sys.Random } fails { ConnError } {
     let name: tls.ServerName = try {
         tls.ServerName.parse(host)?
@@ -368,7 +370,7 @@ pub fn tls_connect(
     let cfg: tls.ClientConfig = tls.ClientConfig {
         server_name: name,
         roots: roots,
-        alpn: ["http/1.1"],
+        alpn: alpn,
     }
     let seed: [u8; 32] = try { random32()? } catch {
         e => {
@@ -454,6 +456,7 @@ pub linear struct BufRead {
     priv conn: Conn,
     priv rx: std.bytes.Bytes,
     priv at: u64,
+    priv alpn: Option<str>,
 }
 
 impl std.Show for BufRead {
@@ -463,16 +466,23 @@ impl std.Show for BufRead {
 }
 
 pub fn BufRead.plain(move fd: std.os.Fd) -> BufRead {
-    BufRead { conn: Conn.plain(move fd), rx: std.bytes.Bytes.new(), at: 0u64 }
+    BufRead { conn: Conn.plain(move fd), rx: std.bytes.Bytes.new(), at: 0u64, alpn: Option.None }
 }
 
-pub fn BufRead.from_tls(move fd: std.os.Fd, move session: tls.Session, move leftover: std.bytes.Bytes) -> BufRead {
-    BufRead { conn: Conn.tls(move fd, move session, move leftover), rx: std.bytes.Bytes.new(), at: 0u64 }
+pub fn BufRead.from_tls(move fd: std.os.Fd, move session: tls.Session, move leftover: std.bytes.Bytes, move alpn: Option<str>) -> BufRead {
+    BufRead { conn: Conn.tls(move fd, move session, move leftover), rx: std.bytes.Bytes.new(), at: 0u64, alpn: alpn }
 }
 
 pub fn BufRead.from_established(move est: TlsEstablished) -> BufRead {
-    let TlsEstablished { fd, session, leftover, alpn: _ } = est
-    BufRead.from_tls(move fd, move session, move leftover)
+    let TlsEstablished { fd, session, leftover, alpn } = est
+    BufRead.from_tls(move fd, move session, move leftover, move alpn)
+}
+
+pub fn BufRead.alpn(r: BufRead) -> Option<str> {
+    match r.alpn {
+        Option.Some { value: v } => Option.Some { value: v.clone() },
+        Option.None => Option.None,
+    }
 }
 
 pub fn accept_raw(listener_raw: i32) -> Result<std.os.Fd, std.sys.IoError> needs { std.sys.Net } {
@@ -501,9 +511,9 @@ pub fn BufRead.close_graceful(move r: BufRead) needs { std.sys.Net } {
 }
 
 pub fn BufRead.write(move r: BufRead, data: [u8]) -> (BufRead, IoFlow) needs { std.sys.Net } {
-    let BufRead { conn, rx, at } = move r
+    let BufRead { conn, rx, at, alpn } = move r
     let (next_conn, flow) = conn.write(data)
-    (BufRead { conn: next_conn, rx: rx, at: at }, move flow)
+    (BufRead { conn: next_conn, rx: rx, at: at, alpn: alpn }, move flow)
 }
 
 priv fn br_unread_len(rx: std.bytes.Bytes, at: u64) -> u64 {
@@ -518,7 +528,7 @@ priv fn br_compact(move rx: std.bytes.Bytes, at: u64) -> (std.bytes.Bytes, u64) 
 }
 
 pub fn BufRead.read_some(move r: BufRead, max: u64) -> (BufRead, IoFlow) needs { std.sys.Net } {
-    let BufRead { conn, rx, at } = move r
+    let BufRead { conn, rx, at, alpn } = move r
     let avail: u64 = br_unread_len(rx, at)
     if avail > 0u64 {
         let take: u64 = if max > 0u64 && avail > max { max } else { avail }
@@ -526,26 +536,26 @@ pub fn BufRead.read_some(move r: BufRead, max: u64) -> (BufRead, IoFlow) needs {
         out.push_bytes(rx.view_range(at, at + take))
         let next_at: u64 = at + take
         let (next_rx, next_at2) = br_compact(move rx, next_at)
-        return (BufRead { conn: conn, rx: move next_rx, at: next_at2 }, IoFlow.Data { bytes: std.bytes.Bytes.into_vec(move out) })
+        return (BufRead { conn: conn, rx: move next_rx, at: next_at2, alpn: alpn }, IoFlow.Data { bytes: std.bytes.Bytes.into_vec(move out) })
     }
     let (next_rx, next_at) = br_compact(move rx, at)
     let (next_conn, flow) = conn.read(max)
-    (BufRead { conn: next_conn, rx: move next_rx, at: next_at }, move flow)
+    (BufRead { conn: next_conn, rx: move next_rx, at: next_at, alpn: alpn }, move flow)
 }
 
 /// Appends bytes already read from the connection ahead of future reads.
 pub fn BufRead.prepend(move r: BufRead, data: [u8]) -> BufRead {
-    let BufRead { conn, rx, at } = move r
+    let BufRead { conn, rx, at, alpn } = move r
     let (rx2, at2) = br_compact(move rx, at)
     let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len + rx2.len())
     combined.push_bytes(data)
     combined.push_bytes(rx2.view_of())
-    BufRead { conn: conn, rx: combined, at: 0u64 }
+    BufRead { conn: conn, rx: combined, at: 0u64, alpn: alpn }
 }
 
 /// Moves the underlying plain socket and any unread bytes to the caller (CONNECT upgrade).
 pub fn BufRead.into_plain_parts(move r: BufRead) -> (std.os.Fd, std.bytes.Bytes) {
-    let BufRead { conn, rx, at } = move r
+    let BufRead { conn, rx, at, alpn } = move r
     let avail: u64 = br_unread_len(rx, at)
     let tail: std.bytes.Bytes = std.bytes.Bytes.with_capacity(avail)
     if avail > 0u64 { tail.push_bytes(rx.view_range(at, at + avail)) }
@@ -582,20 +592,20 @@ pub fn BufRead.read_head(move r: BufRead, max_head: u64) -> (BufRead, HeadFlow) 
         let src: [u8] = b.rx.view_range(b.at, b.rx.len())
         if find_crlfcrlf(src, 0u64) is Option.Some { value: end } {
             let head_bytes: Vec<u8> = std.slice.to_vec(src[0..end])
-            let BufRead { conn, rx, at } = move b
+            let BufRead { conn, rx, at, alpn } = move b
             let (next_rx, next_at) = br_compact(move rx, at + end)
-            return (BufRead { conn: conn, rx: move next_rx, at: next_at }, HeadFlow.Head { bytes: head_bytes })
+            return (BufRead { conn: conn, rx: move next_rx, at: next_at, alpn: alpn }, HeadFlow.Head { bytes: head_bytes })
         }
         if avail > max_head { return (b, HeadFlow.TooLarge) }
         let (next, flow) = b.read_some(16_384u64)
         match flow {
             IoFlow.Data { bytes } => {
-                let BufRead { conn, rx, at } = move next
+                let BufRead { conn, rx, at, alpn } = move next
                 let (compacted, compact_at) = br_compact(move rx, at)
                 let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compacted.len() + bytes.len())
                 combined.push_bytes(compacted.view_of())
                 combined.push_bytes(bytes)
-                continue(BufRead { conn: conn, rx: combined, at: 0u64 })
+                continue(BufRead { conn: conn, rx: combined, at: 0u64, alpn: alpn })
             }
             IoFlow.Eof => return (next, HeadFlow.Eof),
             IoFlow.WouldBlock => return (next, HeadFlow.Error { message: "unexpected would-block" }),

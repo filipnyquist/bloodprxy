@@ -47,6 +47,7 @@ pub struct FlowSummary {
     pub host: str
     pub port: u16
     pub path: str
+    pub protocol: str
     pub status: u16
     pub kind: str
     pub tls: bool
@@ -106,6 +107,7 @@ pub fn flow_summary(f: Flow) -> FlowSummary {
         host: f.host.clone(),
         port: f.port,
         path: f.path.clone(),
+        protocol: f.protocol.clone(),
         status: f.status,
         kind: f.kind.clone(),
         tls: f.tls,

@@ -87,7 +87,7 @@ close, reset, and connection flow-control accounting for tunnel streams.
 
 **Problem:** `H2Conn` is sans-I/O and usable, but bridging an already-terminated TLS connection into an HTTP/2 proxy requires replicating how `H2Socket` owns/parses frames, flow-control credit, stream lifetimes, and header/body ordering. A small public helper that drives an `H2Conn` over an arbitrary `BufRead`/`Conn` (or exposes a blocking stream wrapper) would let proxy implementations support HTTP/2 without importing `h2/socket.blood` internals.
 
-**Suggested API:** a `http.H2Conn`-backed transport adapter taking any reader/writer pair (bytes in, bytes out) plus a callback for completed stream requests; or publish the framing/loop portions used by `H2Socket` as reusable functions. Tests: loopback HTTP/2 request/response and streaming SSE over the adapter.
+**Suggested API:** a `http.H2Conn`-backed transport adapter taking any reader/writer pair (bytes in, bytes out) plus a callback for completed stream requests; or publish the framing/loop portions used by `H2Socket` as reusable functions. Also expose whether `receive_stream` consumed bytes or flushed queued outbound DATA (e.g. a `receive_stream_progress` result) so a blocking adapter can return after a `WINDOW_UPDATE` drains its send window instead of waiting for the next higher-level stream event. `bloodprxy` currently detects cursor movement in its own `H2Session` wrapper. Tests: loopback HTTP/2 request/response and streaming SSE over the adapter.
 
 ## Candidate 6 — `std`/`pkg/tls`: `TlsEstablished` should expose negotiated ALPN without field moves
 

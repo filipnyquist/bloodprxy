@@ -1,0 +1,216 @@
+namespace bloodprxy
+
+test "H2 request headers parse pseudo headers and regular fields" {
+    let fields: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "POST"),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "example.test:8443"),
+        http.H2Field.new(":path", "/api/v1?q=1"),
+        http.H2Field.new("content-type", "application/json"),
+        http.H2Field.new("x-custom", "yes"),
+    ]
+    let info: H2RequestInfo = h2_parse_request_headers(fields) ?? fail std.NotFound {}
+    assert info.method == "POST"
+    assert info.scheme == "https"
+    assert info.authority == "example.test:8443"
+    assert info.path == "/api/v1?q=1"
+    assert info.headers.contains("content-type: application/json\r\n")
+    assert info.headers.contains("x-custom: yes\r\n")
+    assert !info.headers.contains(":method")
+    let missing: Vec<http.H2Field> = [http.H2Field.new(":method", "GET"), http.H2Field.new(":scheme", "https")]
+    assert h2_parse_request_headers(missing) is Option.None
+    let bad_scheme: Vec<http.H2Field> = [
+        http.H2Field.new(":method", "GET"),
+        http.H2Field.new(":scheme", "ftp"),
+        http.H2Field.new(":authority", "example.test"),
+        http.H2Field.new(":path", "/"),
+    ]
+    assert h2_parse_request_headers(bad_scheme) is Option.None
+}
+
+test "H2 response fields strip connection headers and manage content length" {
+    let h1: str = "Content-Type: text/plain\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\nContent-Length: 99\r\nX-Test: ok\r\n"
+    let fields: Vec<http.H2Field> = h2_response_fields(200u16, h1, Option.None)
+    let names: Vec<str> = []
+    for f in fields {
+        let n: str = std.text.from_utf8_lossy(f.name.view_of())
+        names.push(n)
+    }
+    assert names.contains(":status")
+    assert names.contains("content-type")
+    assert names.contains("content-length")
+    assert names.contains("x-test")
+    assert !names.contains("connection")
+    assert !names.contains("transfer-encoding")
+    let forced: Vec<http.H2Field> = h2_response_fields(200u16, h1, Option.Some { value: 12u64 })
+    let mut_cl: str = ""
+    for f in forced {
+        if std.bytes.eq(f.name.view_of(), b"content-length") { mut_cl = std.text.from_utf8_lossy(f.value.view_of()) }
+    }
+    assert mut_cl == "12"
+    let empty: Vec<http.H2Field> = h2_response_fields(204u16, "Content-Length: 5\r\nContent-Type: text/plain\r\n", Option.None)
+    for f in empty {
+        assert !std.bytes.eq(f.name.view_of(), b"content-length")
+    }
+}
+
+@derive(Eq, Show)
+priv enum H2TestError { Msg { text: str } }
+
+priv fn h2_test_err<T: std.Show>(e: T) -> H2TestError { H2TestError.Msg { text: std.text.show(e) } }
+
+priv fn h2_loopback_server(listener: std.os.Fd, payload_len: u64) -> u64 needs { std.sys.Net } fails { H2TestError } {
+    let fd: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail h2_test_err(e) }
+    let br: BufRead = BufRead.plain(move fd)
+    let cfg: http.H2Config = http.H2Config.streaming()
+    cfg.max_body = 1_048_576u64
+    let s0: H2Session = H2Session.open(br, cfg)
+    let (s1, sid) = loop (sess: H2Session = s0) {
+        let (s2, out) = sess.read_event()
+        match out {
+            H2EventOut.Event { event: ev } => {
+                match ev {
+                    http.H2StreamEvent.Headers { stream, headers: _, end_stream: _ } => break (s2, stream),
+                    http.H2StreamEvent.Data { stream, bytes, end_stream: _ } => {
+                        let s3: H2Session = s2.release_capacity(stream, bytes.len())
+                        continue(s3)
+                    }
+                    _ => continue(s2),
+                }
+            }
+            H2EventOut.Eof => { s2.close(); fail H2TestError.Msg { text: "server eof before request headers" } },
+            H2EventOut.Error { message } => { s2.close(); fail H2TestError.Msg { text: message } },
+            H2EventOut.Progress => continue(s2),
+        }
+    }
+    let fields: Vec<http.H2Field> = h2_response_fields(200u16, "Content-Type: application/octet-stream\r\n", Option.Some { value: payload_len })
+    let (s2, sent_h) = s1.send_headers(sid, move fields, false)
+    if !sent_h { s2.close(); fail H2TestError.Msg { text: "server send_headers failed" } }
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
+    for i in 0..payload_len {
+        body.push_byte(((i % 251u64) + 1u64).to_u8())
+    }
+    let bytes_all: [u8] = body.view_of()
+    let result: H2Session = loop (ss: H2Session = s2, off: u64 = 0u64) {
+        if off >= payload_len { break ss }
+        let rem: u64 = payload_len - off
+        let n: u64 = if rem > 16_384u64 { 16_384u64 } else { rem }
+        let end: bool = off + n >= payload_len
+        let (s3, ok_send) = ss.send_data(sid, bytes_all[off..off + n], end)
+        if !ok_send { s3.close(); fail H2TestError.Msg { text: "server send_data failed" } }
+        let drained: (H2Session, bool) = loop (sd: H2Session = s3) {
+            if sd.queued_out(sid) == 0u64 { break (sd, true) }
+            let (s4, out2) = sd.read_event()
+            match out2 {
+                H2EventOut.Progress => continue(s4),
+                H2EventOut.Event { event: _ } => continue(s4),
+                H2EventOut.Eof => break (s4, false),
+                H2EventOut.Error { message: _ } => break (s4, false),
+            }
+        }
+        let (s5, ok_drain) = drained
+        if !ok_drain { s5.close(); fail H2TestError.Msg { text: "server drain failed" } }
+        continue(s5, off + n)
+    }
+    let _closed: H2Session = loop (sd: H2Session = result) {
+        let (s4, out2) = sd.read_event()
+        match out2 {
+            H2EventOut.Eof => break s4,
+            H2EventOut.Error { message: _ } => break s4,
+            H2EventOut.Progress => continue(s4),
+            H2EventOut.Event { event: _ } => continue(s4),
+        }
+    }
+    _closed.close()
+    payload_len
+}
+
+priv fn h2_loopback_client(port: u16, payload_len: u64) -> (u16, u64, u64, u64) needs { std.sys.Net } fails { H2TestError } {
+    let fd: std.os.Fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)? } catch { e => fail h2_test_err(e) }
+    let br: BufRead = BufRead.plain(move fd)
+    let cfg: http.H2Config = http.H2Config.streaming()
+    cfg.initial_stream_window = 65_535u32
+    cfg.connection_window = 65_535u32
+    let c0: H2Session = H2Session.open_client(br, cfg)
+    let fields: Vec<http.H2Field> = [
+        h2_field(":method", "GET"),
+        h2_field(":scheme", "https"),
+        h2_field(":authority", "loopback.test"),
+        h2_field(":path", "/big"),
+    ]
+    let (c1, uid, opened) = c0.open_stream(move fields, true)
+    if !opened || uid != 1u32 { c1.close(); fail H2TestError.Msg { text: "client open_stream failed" } }
+    let result: (H2Session, u16, u64, std.bytes.Bytes) = loop (
+        cs: H2Session = c1,
+        status: u16 = 0u16,
+        received: u64 = 0u64,
+        b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len),
+        done: bool = false,
+    ) {
+        if done { break (cs, status, received, b) }
+        let (c2, out) = cs.read_event()
+        match out {
+            H2EventOut.Event { event: ev } => {
+                match ev {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        if stream != uid { continue(c2, status, received, b, done) }
+                        let st: u16 = h2_test_status(headers)
+                        if end_stream { continue(c2, st, received, b, true) }
+                        continue(c2, st, received, b, false)
+                    }
+                    http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        if stream != uid { continue(c2, status, received, b, done) }
+                        let n: u64 = bytes.len()
+                        b.push_bytes(bytes)
+                        let c3: H2Session = c2.release_capacity(uid, n)
+                        continue(c3, status, received + n, b, end_stream)
+                    }
+                    http.H2StreamEvent.Trailers { stream: _, trailers: _ } => continue(c2, status, received, b, true),
+                    http.H2StreamEvent.Reset { stream: _, code: _ } => { c2.close(); fail H2TestError.Msg { text: "client saw reset" } },
+                    http.H2StreamEvent.GoAway { last: _, code: _ } => { c2.close(); fail H2TestError.Msg { text: "client saw goaway" } },
+                    http.H2StreamEvent.Informational { stream: _, headers: _ } => continue(c2, status, received, b, done),
+                }
+            }
+            H2EventOut.Progress => continue(c2, status, received, b, done),
+            H2EventOut.Eof => { c2.close(); fail H2TestError.Msg { text: "client eof before response end" } },
+            H2EventOut.Error { message } => { c2.close(); fail H2TestError.Msg { text: message } },
+        }
+    }
+    let (c_end, status, received, data) = result
+    c_end.close()
+    let first: u8 = if data.len() > 0u64 { data.byte(0u64) } else { 0u8 }
+    let last: u8 = if data.len() > 0u64 { data.byte(data.len() - 1u64) } else { 0u8 }
+    (status, received, first.to_u64(), last.to_u64())
+}
+
+priv fn h2_test_status(headers: Vec<http.H2Field>) -> u16 {
+    let out: u16 = 0u16
+    for f in headers {
+        if std.bytes.eq(f.name.view_of(), b":status") {
+            out = (std.num.parse_u64(std.text.from_utf8_lossy(f.value.view_of())) ?? 0u64).to_u16()
+        }
+    }
+    out
+}
+
+test "H2Session streams a large response with flow-control progress" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let payload_len: u64 = 200_000u64
+        scope {
+            let server = fork { h2_loopback_server(listener, payload_len)? }
+            let client_res: Result<(u16, u64, u64, u64), H2TestError> = try {
+                Result.Ok(h2_loopback_client(port, payload_len)?)
+            } catch { e => Result.Err(e) }
+            let srv: u64 = match server.join() { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let (status, received, first, last) = match client_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == payload_len
+            assert status == 200u16
+            assert received == payload_len
+            assert first == 1u64
+            assert last == ((payload_len - 1u64) % 251u64 + 1u64)
+        }
+    }
+}

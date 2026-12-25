@@ -1,0 +1,59 @@
+namespace bloodprxy
+
+@derive(Eq, Show)
+priv enum AlpnTestError { Msg { text: str } }
+
+priv fn alpn_err<T: std.Show>(e: T) -> AlpnTestError { AlpnTestError.Msg { text: std.text.show(e) } }
+
+priv const ALPN_TEST_NOW: std.time.Timestamp = std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 }
+
+priv fn alpn_server_once(listener: std.os.Fd, dir: str, now: std.time.Timestamp) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { AlpnTestError } {
+    let fd: std.os.Fd = try { std.sys.Net.accept(listener)? } catch { e => fail alpn_err(e) }
+    let authority: CaAuthority = try { load_ca(dir)? } catch { e => { std.sys.Net.close_quiet(move fd); fail alpn_err(e) } }
+    let leaf: LeafCert = try { authority.mint_leaf("localhost", now, 30u64)? } catch { e => { std.sys.Net.close_quiet(move fd); fail alpn_err(e) } }
+    let identity: tls.ServerIdentity = try { leaf.identity()? } catch { e => { std.sys.Net.close_quiet(move fd); fail alpn_err(e) } }
+    let est: TlsEstablished = try { tls_accept(move fd, identity, std.bytes.Bytes.new(), ["h2", "http/1.1"])? } catch { e => fail alpn_err(e) }
+    let alpn: str = match est.alpn { Option.Some { value } => value.clone(), Option.None => "" }
+    let TlsEstablished { fd: efd, session, .. } = est
+    session.abort()
+    std.sys.Net.close_quiet(move efd)
+    alpn
+}
+
+priv fn alpn_client_once(port: u16, ca_pem: [u8], now: std.time.Timestamp, offer_h2: bool) -> str needs { std.sys.Net, std.sys.Random } fails { AlpnTestError } {
+    let roots: tls.TrustStore = try { tls.TrustStore.from_pem(ca_pem)? } catch { e => fail alpn_err(e) }
+    let fd: std.os.Fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)? } catch { e => fail alpn_err(e) }
+    let alpn_offer: Vec<str> = if offer_h2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
+    let est: TlsEstablished = try { tls_connect(move fd, "localhost", roots, std.bytes.Bytes.new(), now, alpn_offer)? } catch { e => fail alpn_err(e) }
+    let alpn: str = match est.alpn { Option.Some { value } => value.clone(), Option.None => "" }
+    let TlsEstablished { fd: efd, session, .. } = est
+    session.abort()
+    std.sys.Net.close_quiet(move efd)
+    alpn
+}
+
+test "tls_accept and tls_connect negotiate h2 or fall back to http/1.1" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-alpn")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.path.join(td.path(), "ca")
+        let a: CaAuthority = init_ca(dir, "bloodprxy alpn CA", ALPN_TEST_NOW, 365u64)?
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        scope {
+            let server = fork { alpn_server_once(listener, dir.clone(), ALPN_TEST_NOW)? }
+            let got_res: Result<str, AlpnTestError> = try { Result.Ok(alpn_client_once(port, a.cert_pem.view_of(), ALPN_TEST_NOW, true)?) } catch { e => Result.Err(e) }
+            let srv: str = match server.join() { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let got: str = match got_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert got == "h2" && srv == "h2"
+        }
+        scope {
+            let server = fork { alpn_server_once(listener, dir.clone(), ALPN_TEST_NOW)? }
+            let got_res: Result<str, AlpnTestError> = try { Result.Ok(alpn_client_once(port, a.cert_pem.view_of(), ALPN_TEST_NOW, false)?) } catch { e => Result.Err(e) }
+            let srv: str = match server.join() { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let got: str = match got_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert got == "http/1.1" && srv == "http/1.1"
+        }
+    }
+}

@@ -1,0 +1,1828 @@
+/// Native HTTP/2 support: downstream ALPN h2 termination, stream multiplexing, flow control,
+/// and upstream HTTP/2 client exchange over Blood's sans-I/O H2Conn.
+namespace bloodprxy
+
+@derive(Eq, Show)
+pub struct H2RequestInfo {
+    pub method: str
+    pub scheme: str
+    pub authority: str
+    pub path: str
+    pub headers: str
+}
+
+pub fn h2_field(name: str, value: str) -> http.H2Field {
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    let vb: Vec<u8> = std.bytes.of_str(value)
+    http.H2Field.new(nb.view_of(), vb.view_of())
+}
+
+priv fn h2_header_name_ok(name: str) -> bool {
+    if name.len() == 0u64 { return false }
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b >= 65u8 && b <= 90u8 { return false }
+        if b <= 32u8 || b >= 127u8 { return false }
+    }
+    true
+}
+
+pub fn h2_parse_request_headers(headers: Vec<http.H2Field>) -> Option<H2RequestInfo> {
+    let method: str = ""
+    let scheme: str = ""
+    let authority: str = ""
+    let path: str = ""
+    let regular: str = ""
+    let saw_method: bool = false
+    let saw_scheme: bool = false
+    let saw_authority: bool = false
+    let saw_path: bool = false
+    for f in headers {
+        let name: str = std.text.from_utf8_lossy(f.name.view_of()).clone()
+        let value: str = std.text.from_utf8_lossy(f.value.view_of()).clone()
+        if name.len() > 0u64 && name.byte(0u64) == 58u8 {
+            if !h2_header_name_ok(name) { return Option.None }
+            if name == ":method" {
+                if saw_method || value.len() == 0u64 { return Option.None }
+                saw_method = true
+                method = value
+            } else if name == ":scheme" {
+                if saw_scheme { return Option.None }
+                saw_scheme = true
+                scheme = std.text.lower(value)
+            } else if name == ":authority" {
+                if saw_authority || value.len() == 0u64 { return Option.None }
+                saw_authority = true
+                authority = value
+            } else if name == ":path" {
+                if saw_path || value.len() == 0u64 { return Option.None }
+                saw_path = true
+                path = value
+            } else {
+                return Option.None
+            }
+        } else {
+            if !h2_header_name_ok(name) { return Option.None }
+            regular.push(name)
+            regular.push(": ")
+            regular.push(value)
+            regular.push("\r\n")
+        }
+    }
+    if method == "CONNECT" {
+        // Classic/extended CONNECT tunnels are not proxied yet; the regular stream path needs :path.
+        return Option.None
+    }
+    if !saw_method || !saw_scheme || !saw_path { return Option.None }
+    if scheme != "http" && scheme != "https" { return Option.None }
+    if !saw_authority {
+        match header_lookup(regular, "host") {
+            Option.Some { value: h } => authority = h,
+            Option.None => return Option.None,
+        }
+    }
+    Option.Some { value: H2RequestInfo { method: method, scheme: scheme, authority: authority, path: path, headers: regular } }
+}
+
+priv fn h2_skip_response_header(name: str) -> bool {
+    name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade" || name == "te" || name == "trailer"
+}
+
+pub fn h2_response_fields(status: u16, headers: str, forced_len: Option<u64>) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = []
+    fields.push(h2_field(":status", "${status}"))
+    let no_body: bool = status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
+    for line in headers.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() == 0u64 { continue }
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name: str = std.text.lower(trimmed[0..colon].trim())
+        let value: str = trimmed[colon + 1u64..trimmed.len()].trim()
+        if h2_skip_response_header(name) { continue }
+        if name == "content-length" {
+            if no_body || forced_len is Option.Some { .. } { continue }
+        }
+        if name == "host" { continue }
+        fields.push(h2_field(name, value))
+    }
+    match forced_len {
+        Option.Some { value: n } => {
+            if !no_body {
+                fields.push(h2_field("content-length", "${n}"))
+            }
+        }
+        Option.None => (),
+    }
+    fields
+}
+
+// ── Blocking streaming HTTP/2 session over BufRead ───────────────────────────
+
+pub struct H2Pending {
+    pub stream: u32 = 0u32
+    pub method: str = ""
+    pub scheme: str = ""
+    pub authority: str = ""
+    pub path: str = ""
+    pub headers: str = ""
+    pub body: Vec<u8> = []
+    pub body_len: u64 = 0u64
+    pub truncated: bool = false
+    pub complete: bool = false
+    pub reset: bool = false
+    pub trailers: str = ""
+}
+
+@derive(Eq, Show, Copy)
+pub struct H2EventFlags {
+    pub reset_stream: u32 = 0u32
+    pub goaway: bool = false
+}
+
+@derive(Eq, Show, Copy)
+pub struct H2Pump {
+    pub reset: bool = false
+    pub stop: bool = false
+}
+
+pub enum H2EventOut {
+    Event { event: http.H2StreamEvent },
+    Progress,
+    Eof,
+    Error { message: str },
+}
+
+pub linear struct H2Session {
+    priv client: BufRead,
+    priv conn: http.H2Conn,
+    priv input: std.bytes.Bytes,
+    priv at: u64,
+    priv out: std.bytes.Bytes,
+    priv broken: str,
+    priv eof: bool,
+}
+
+impl std.Show for H2Session {
+    fn show(_x: Self, mut s: str) { s.push("H2Session") }
+}
+
+pub fn H2Session.open(move client: BufRead, cfg: http.H2Config) -> H2Session {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let conn: http.H2Conn = http.H2Conn.open(http.H2Role.Server, cfg, mut out)
+    H2Session { client: client, conn: conn, input: std.bytes.Bytes.new(), at: 0u64, out: out, broken: "", eof: false }
+}
+
+priv fn h2_flush_block(move c: BufRead, mut tx: std.bytes.Bytes) -> (BufRead, str) needs { std.sys.Net } {
+    if tx.len() == 0u64 { return (c, "") }
+    let (c2, wf) = c.write(tx.view_of())
+    tx.clear()
+    match wf {
+        IoFlow.Error { message } => (c2, message),
+        IoFlow.Eof => (c2, "client closed"),
+        _ => (c2, ""),
+    }
+}
+
+pub fn H2Session.flush(move s: H2Session) -> H2Session needs { std.sys.Net } {
+    let H2Session { client, conn, input, at, out, broken, eof } = move s
+    if broken.len > 0u64 || out.len() == 0u64 {
+        return H2Session { client: client, conn: conn, input: input, at: at, out: out, broken: broken, eof: eof }
+    }
+    let (c2, ferr) = h2_flush_block(client, mut out)
+    let next_broken: str = if ferr.len > 0u64 { ferr } else { broken }
+    H2Session { client: c2, conn: conn, input: input, at: at, out: out, broken: next_broken, eof: eof }
+}
+
+pub fn H2Session.broken(s: H2Session) -> str { s.broken.clone() }
+
+pub fn H2Session.read_event(move s: H2Session) -> (H2Session, H2EventOut) needs { std.sys.Net } {
+    let start: H2Session = s.flush()
+    let H2Session { client, conn, input, at, out, broken, eof } = move start
+    if broken.len > 0u64 {
+        return (H2Session { client: client, conn: conn, input: input, at: at, out: out, broken: broken.clone(), eof: eof }, H2EventOut.Error { message: broken })
+    }
+    let result: (BufRead, http.H2Conn, std.bytes.Bytes, u64, std.bytes.Bytes, str, bool, H2EventOut) = loop (
+        c: BufRead = client,
+        h: http.H2Conn = conn,
+        rx: std.bytes.Bytes = input,
+        cursor: u64 = at,
+        tx: std.bytes.Bytes = out,
+        br: str = "",
+        pe: bool = eof,
+    ) {
+        if br.len > 0u64 {
+            break (c, h, rx, cursor, tx, br.clone(), pe, H2EventOut.Error { message: br })
+        }
+        if pe {
+            break (c, h, rx, cursor, tx, "", true, H2EventOut.Eof)
+        }
+        if cursor >= rx.len() {
+            let (nc, flow) = c.read_some(16_384u64)
+            match flow {
+                IoFlow.Data { bytes } => {
+                    let fresh: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() + 16_384u64)
+                    fresh.push_bytes(bytes)
+                    continue(nc, h, fresh, 0u64, tx, "", pe)
+                }
+                IoFlow.Eof => {
+                    let fin_res: Result<(), str> = try {
+                        h.finish()?
+                        Result.Ok(())
+                    } catch {
+                        e => Result.Err(std.text.show(e))
+                    }
+                    match fin_res {
+                        Result.Ok(_) => break (nc, h, rx, cursor, tx, "", true, H2EventOut.Eof),
+                        Result.Err(msg) => break (nc, h, rx, cursor, tx, msg.clone(), true, H2EventOut.Error { message: msg }),
+                    }
+                }
+                IoFlow.WouldBlock => continue(nc, h, rx, cursor, tx, "", pe),
+                IoFlow.Error { message } => break (nc, h, rx, cursor, tx, message.clone(), pe, H2EventOut.Error { message: message }),
+            }
+        }
+        let before: u64 = cursor
+        let rec: Result<Option<http.H2StreamEvent>, http.H2Error> = try {
+            let ev: Option<http.H2StreamEvent> = h.receive_stream(rx.view_of(), mut cursor, mut tx)?
+            Result.Ok(ev)
+        } catch {
+            e => Result.Err(e)
+        }
+        let (c2, ferr) = h2_flush_block(c, mut tx)
+        match rec {
+            Result.Err(e) => {
+                let msg: str = std.text.show(e)
+                break (c2, h, rx, cursor, tx, msg.clone(), pe, H2EventOut.Error { message: msg })
+            }
+            Result.Ok(ev_opt) => {
+                if ferr.len > 0u64 {
+                    break (c2, h, rx, cursor, tx, ferr.clone(), pe, H2EventOut.Error { message: ferr })
+                }
+                match ev_opt {
+                    Option.Some { value: ev } => break (c2, h, rx, cursor, tx, "", pe, H2EventOut.Event { event: ev }),
+                    Option.None => {
+                        if cursor == before && cursor < rx.len() {
+                            // Partial frame remains at the tail of rx: compact consumed bytes and append.
+                            if cursor > 0u64 { rx.consume(cursor) }
+                            let (nc, flow) = c2.read_some(16_384u64)
+                            match flow {
+                                IoFlow.Data { bytes } => {
+                                    rx.push_bytes(bytes)
+                                    continue(nc, h, rx, 0u64, tx, "", pe)
+                                }
+                                IoFlow.Eof => {
+                                    let fin_res: Result<(), str> = try {
+                                        h.finish()?
+                                        Result.Ok(())
+                                    } catch {
+                                        e => Result.Err(std.text.show(e))
+                                    }
+                                    match fin_res {
+                                        Result.Ok(_) => break (nc, h, rx, 0u64, tx, "", true, H2EventOut.Eof),
+                                        Result.Err(msg) => break (nc, h, rx, 0u64, tx, msg.clone(), true, H2EventOut.Error { message: msg }),
+                                    }
+                                }
+                                IoFlow.WouldBlock => continue(nc, h, rx, 0u64, tx, "", pe),
+                                IoFlow.Error { message } => break (nc, h, rx, 0u64, tx, message.clone(), pe, H2EventOut.Error { message: message }),
+                            }
+                        }
+                        if cursor > before {
+                            break (c2, h, rx, cursor, tx, "", pe, H2EventOut.Progress)
+                        }
+                        continue(c2, h, rx, cursor, tx, "", pe)
+                    }
+                }
+            }
+        }
+    }
+    let (c, h, rx, cursor, tx, br, pe, outcome) = result
+    (H2Session { client: c, conn: h, input: rx, at: cursor, out: tx, broken: br, eof: pe }, outcome)
+}
+
+pub fn H2Session.send_headers(move s: H2Session, id: u32, move headers: Vec<http.H2Field>, end_stream: bool) -> (H2Session, bool) needs { std.sys.Net } {
+    let H2Session { client, conn, input, at, out, broken, eof } = move s
+    if broken.len > 0u64 {
+        return (H2Session { client: client, conn: conn, input: input, at: at, out: out, broken: broken, eof: eof }, false)
+    }
+    let res: Result<(), http.H2Error> = try {
+        conn.send_headers(id, move headers, end_stream, mut out)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    let (c2, ferr) = h2_flush_block(client, mut out)
+    let ok: bool = res is Result.Ok { .. } && ferr.len == 0u64
+    let next_broken: str = match res {
+        Result.Ok(_) => if ferr.len > 0u64 { ferr } else { "" },
+        Result.Err(e) => std.text.show(e),
+    }
+    (H2Session { client: c2, conn: conn, input: input, at: at, out: out, broken: next_broken, eof: eof }, ok)
+}
+
+pub fn H2Session.send_data(move s: H2Session, id: u32, bytes: [u8], end_stream: bool) -> (H2Session, bool) needs { std.sys.Net } {
+    let H2Session { client, conn, input, at, out, broken, eof } = move s
+    if broken.len > 0u64 {
+        return (H2Session { client: client, conn: conn, input: input, at: at, out: out, broken: broken, eof: eof }, false)
+    }
+    let res: Result<(), http.H2Error> = try {
+        conn.send_data(id, bytes, end_stream, mut out)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    let (c2, ferr) = h2_flush_block(client, mut out)
+    let ok: bool = res is Result.Ok { .. } && ferr.len == 0u64
+    let next_broken: str = match res {
+        Result.Ok(_) => if ferr.len > 0u64 { ferr } else { "" },
+        Result.Err(e) => std.text.show(e),
+    }
+    (H2Session { client: c2, conn: conn, input: input, at: at, out: out, broken: next_broken, eof: eof }, ok)
+}
+
+pub fn H2Session.send_trailers(move s: H2Session, id: u32, move trailers: Vec<http.H2Field>) -> (H2Session, bool) needs { std.sys.Net } {
+    let H2Session { client, conn, input, at, out, broken, eof } = move s
+    if broken.len > 0u64 {
+        return (H2Session { client: client, conn: conn, input: input, at: at, out: out, broken: broken, eof: eof }, false)
+    }
+    let res: Result<(), http.H2Error> = try {
+        conn.send_trailers(id, move trailers, mut out)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    let (c2, ferr) = h2_flush_block(client, mut out)
+    let ok: bool = res is Result.Ok { .. } && ferr.len == 0u64
+    let next_broken: str = match res {
+        Result.Ok(_) => if ferr.len > 0u64 { ferr } else { "" },
+        Result.Err(e) => std.text.show(e),
+    }
+    (H2Session { client: c2, conn: conn, input: input, at: at, out: out, broken: next_broken, eof: eof }, ok)
+}
+
+pub fn H2Session.release_capacity(move s: H2Session, id: u32, n: u64) -> H2Session needs { std.sys.Net } {
+    let H2Session { client, conn, input, at, out, broken, eof } = move s
+    if broken.len > 0u64 || n == 0u64 {
+        return H2Session { client: client, conn: conn, input: input, at: at, out: out, broken: broken, eof: eof }
+    }
+    let res: Result<(), http.H2Error> = try {
+        conn.release_stream_capacity(id, n, mut out)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    let (c2, ferr) = h2_flush_block(client, mut out)
+    let next_broken: str = match res {
+        Result.Ok(_) => if ferr.len > 0u64 { ferr } else { broken },
+        Result.Err(e) => std.text.show(e),
+    }
+    H2Session { client: c2, conn: conn, input: input, at: at, out: out, broken: next_broken, eof: eof }
+}
+
+pub fn H2Session.reset_stream(move s: H2Session, id: u32, code: http.H2Code) -> H2Session needs { std.sys.Net } {
+    let H2Session { client, conn, input, at, out, broken, eof } = move s
+    if broken.len > 0u64 {
+        return H2Session { client: client, conn: conn, input: input, at: at, out: out, broken: broken, eof: eof }
+    }
+    conn.reset(id, code, mut out)
+    let (c2, ferr) = h2_flush_block(client, mut out)
+    let next_broken: str = if ferr.len > 0u64 { ferr } else { broken }
+    H2Session { client: c2, conn: conn, input: input, at: at, out: out, broken: next_broken, eof: eof }
+}
+
+pub fn H2Session.queued_out(s: H2Session, id: u32) -> u64 { s.conn.queued_out(id) }
+
+pub fn H2Session.close(move s: H2Session) needs { std.sys.Net } {
+    let H2Session { client, .. } = move s
+    client.close_graceful()
+}
+
+// ── Streaming event accumulation ─────────────────────────────────────────────
+
+priv fn h2_ready_push(mut ready: Vec<u32>, stream: u32) {
+    if !ready.contains(stream) { ready.push(stream) }
+}
+
+priv fn h2_pending_index(pending: Vec<H2Pending>, stream: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < pending.len() {
+        if pending[i].stream == stream { return Option.Some { value: i } }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn h2_take_pending(mut pending: Vec<H2Pending>, stream: u32) -> Option<H2Pending> {
+    match h2_pending_index(pending, stream) {
+        Option.None => Option.None,
+        Option.Some { value: idx } => pending.try_remove(idx),
+    }
+}
+
+priv fn h2_headers_to_text(headers: Vec<http.H2Field>) -> str {
+    let out: str = ""
+    for f in headers {
+        out.push(std.text.from_utf8_lossy(f.name.view_of()))
+        out.push(": ")
+        out.push(std.text.from_utf8_lossy(f.value.view_of()))
+        out.push("\r\n")
+    }
+    out
+}
+
+priv fn h2_handle_event(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    event: http.H2StreamEvent,
+    cap: u64,
+) -> (H2Session, H2EventFlags) needs { std.sys.Net } {
+    let flags: H2EventFlags = H2EventFlags {}
+    match event {
+        http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+            match h2_parse_request_headers(headers) {
+                Option.None => {
+                    let s2: H2Session = s.reset_stream(stream, http.H2Code.Protocol)
+                    return (s2, flags)
+                }
+                Option.Some { value: info } => {
+                    if h2_pending_index(pending, stream) is Option.Some { .. } {
+                        return (s, flags)
+                    }
+                    pending.push(H2Pending {
+                        stream: stream,
+                        method: info.method,
+                        scheme: info.scheme,
+                        authority: info.authority,
+                        path: info.path,
+                        headers: info.headers,
+                        body: Vec.new(),
+                        body_len: 0u64,
+                        truncated: false,
+                        complete: end_stream,
+                        reset: false,
+                        trailers: "",
+                    })
+                    if end_stream { h2_ready_push(mut ready, stream) }
+                    (s, flags)
+                }
+            }
+        }
+        http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+            let n: u64 = bytes.len()
+            match h2_pending_index(pending, stream) {
+                Option.Some { value: idx } => {
+                    let room: u64 = if pending[idx].body_len < cap { cap - pending[idx].body_len } else { 0u64 }
+                    let take: u64 = if n > room { room } else { n }
+                    if take > 0u64 { pending[idx].body.push_bytes(bytes[0..take]) }
+                    pending[idx].body_len += n
+                    if take < n { pending[idx].truncated = true }
+                    if end_stream {
+                        pending[idx].complete = true
+                        h2_ready_push(mut ready, stream)
+                    }
+                }
+                Option.None => (),
+            }
+            let s2: H2Session = s.release_capacity(stream, n)
+            (s2, flags)
+        }
+        http.H2StreamEvent.Trailers { stream, trailers } => {
+            let text: str = h2_headers_to_text(trailers)
+            match h2_pending_index(pending, stream) {
+                Option.Some { value: idx } => {
+                    pending[idx].trailers = text
+                    pending[idx].complete = true
+                    h2_ready_push(mut ready, stream)
+                }
+                Option.None => (),
+            }
+            (s, flags)
+        }
+        http.H2StreamEvent.Informational { stream: _, headers: _ } => (s, flags),
+        http.H2StreamEvent.Reset { stream, code: _ } => {
+            let flags2: H2EventFlags = H2EventFlags { reset_stream: stream, goaway: false }
+            match h2_pending_index(pending, stream) {
+                Option.Some { value: idx } => {
+                    pending[idx].reset = true
+                    pending[idx].complete = true
+                    h2_ready_push(mut ready, stream)
+                }
+                Option.None => (),
+            }
+            (s, flags2)
+        }
+        http.H2StreamEvent.GoAway { last: _, code: _ } => {
+            let flags2: H2EventFlags = H2EventFlags { reset_stream: 0u32, goaway: true }
+            (s, flags2)
+        }
+    }
+}
+
+priv fn h2_pump_once(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    active: u32,
+) -> (H2Session, H2Pump) needs { std.sys.Net } {
+    let (s2, out) = s.read_event()
+    match out {
+        H2EventOut.Event { event } => {
+            let (s3, flags) = h2_handle_event(s2, mut pending, mut ready, event, cap)
+            let reset: bool = active != 0u32 && flags.reset_stream == active
+            (s3, H2Pump { reset: reset, stop: flags.goaway })
+        }
+        H2EventOut.Progress => (s2, H2Pump { reset: false, stop: false }),
+        H2EventOut.Eof => (s2, H2Pump { reset: false, stop: true }),
+        H2EventOut.Error { message: _ } => (s2, H2Pump { reset: false, stop: true }),
+    }
+}
+
+// ── Sending helpers with flow-control pumping ───────────────────────────────
+
+pub fn H2Session.send_headers_status(
+    move s: H2Session,
+    id: u32,
+    status: u16,
+    headers: str,
+    forced_len: Option<u64>,
+    end_stream: bool,
+) -> (H2Session, bool) needs { std.sys.Net } {
+    let fields: Vec<http.H2Field> = h2_response_fields(status, headers, forced_len)
+    s.send_headers(id, move fields, end_stream)
+}
+
+priv fn h2_send_chunk_block(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    active: u32,
+    id: u32,
+    bytes: [u8],
+    end_stream: bool,
+) -> (H2Session, bool, H2Pump) needs { std.sys.Net } {
+    let none_pump: H2Pump = H2Pump {}
+    let (s1, ok) = s.send_data(id, bytes, end_stream)
+    if !ok || s1.broken().len > 0u64 { return (s1, false, none_pump) }
+    if s1.queued_out(id) == 0u64 { return (s1, true, none_pump) }
+    let result: (H2Session, bool, H2Pump) = loop (ss: H2Session = s1) {
+        if ss.broken().len > 0u64 { break (ss, false, H2Pump { reset: false, stop: true }) }
+        if ss.queued_out(id) == 0u64 { break (ss, true, H2Pump { reset: false, stop: false }) }
+        let (s2, pump) = h2_pump_once(ss, mut pending, mut ready, cap, id)
+        if pump.reset || pump.stop { break (s2, false, pump) }
+        continue(s2)
+    }
+    result
+}
+
+priv fn h2_send_buffer_body(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    active: u32,
+    body: [u8],
+    headers_ended: bool,
+) -> (H2Session, bool, H2Pump) needs { std.sys.Net } {
+    let len: u64 = body.len()
+    if len == 0u64 {
+        if headers_ended { return (s, true, H2Pump {}) }
+        let empty: [u8] = []
+        return h2_send_chunk_block(s, mut pending, mut ready, cap, active, active, empty, true)
+    }
+    let result: (H2Session, bool, H2Pump) = loop (ss: H2Session = s, off: u64 = 0u64) {
+        let rem: u64 = len - off
+        let n: u64 = if rem > 65_536u64 { 65_536u64 } else { rem }
+        let end: bool = off + n >= len
+        let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, body[off..off + n], end)
+        if !ok || pump.stop || pump.reset { break (s2, ok, pump) }
+        if end { break (s2, true, pump) }
+        continue(s2, off + n)
+    }
+    result
+}
+
+priv fn h2_send_prefixed(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    active: u32,
+    body: [u8],
+    end_last: bool,
+) -> (H2Session, bool, H2Pump) needs { std.sys.Net } {
+    let len: u64 = body.len()
+    if len == 0u64 {
+        if !end_last { return (s, true, H2Pump {}) }
+        let empty: [u8] = []
+        return h2_send_chunk_block(s, mut pending, mut ready, cap, active, active, empty, true)
+    }
+    let result: (H2Session, bool, H2Pump) = loop (ss: H2Session = s, off: u64 = 0u64) {
+        let rem: u64 = len - off
+        let n: u64 = if rem > 65_536u64 { 65_536u64 } else { rem }
+        let last: bool = off + n >= len
+        let end_chunk: bool = last && end_last
+        let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, body[off..off + n], end_chunk)
+        if !ok || pump.stop || pump.reset { break (s2, ok, pump) }
+        if last { break (s2, true, pump) }
+        continue(s2, off + n)
+    }
+    result
+}
+
+priv fn h2_reply_buffered(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    active: u32,
+    status: u16,
+    headers: str,
+    body: Vec<u8>,
+) -> (H2Session, bool, H2Pump) needs { std.sys.Net } {
+    let blen: u64 = body.len()
+    let fields: Vec<http.H2Field> = h2_response_fields(status, headers, Option.Some { value: blen })
+    let (s1, ok) = s.send_headers(active, move fields, blen == 0u64)
+    if !ok || s1.broken().len > 0u64 { return (s1, false, H2Pump { reset: false, stop: true }) }
+    if blen == 0u64 { return (s1, true, H2Pump {}) }
+    h2_send_buffer_body(s1, mut pending, mut ready, cap, active, body.view_of(), false)
+}
+
+// ── Upstream HTTP/1.1 body relay into an HTTP/2 stream ───────────────────────
+
+priv fn h2_relay_h1_body(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    active: u32,
+    move upstream: BufRead,
+    framing: Framing,
+    is_head: bool,
+    status: u16,
+    resp_headers: str,
+    mut flow: Flow,
+) -> (H2Session, H2Pump, bool, str) needs { std.sys.Net } {
+    let no_body: bool = is_head || status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
+    let forced_len: Option<u64> = match framing {
+        Framing.Sized { len } => if no_body { Option.None } else { Option.Some { value: len } },
+        _ => Option.None,
+    }
+    let bodyless: bool = no_body || framing is Framing.Empty || (framing is Framing.Sized { len: 0u64 })
+    let fields: Vec<http.H2Field> = h2_response_fields(status, resp_headers, forced_len)
+    let (s1, sent) = s.send_headers(active, move fields, bodyless)
+    if !sent || s1.broken().len > 0u64 {
+        upstream.close()
+        return (s1, H2Pump { reset: false, stop: true }, false, "client write failed")
+    }
+    if bodyless {
+        upstream.close()
+        flow.resp_body = ""
+        flow.resp_body_len = 0u64
+        flow.resp_truncated = false
+        return (s1, H2Pump {}, true, "")
+    }
+    let capt: std.bytes.Bytes = std.bytes.Bytes.new()
+    let outcome: (H2Session, H2Pump, bool, str, std.bytes.Bytes, u64, bool, BufRead) = match framing {
+        Framing.Sized { len } => loop (
+            ss: H2Session = s1,
+            up: BufRead = move upstream,
+            rem: u64 = len,
+            b: std.bytes.Bytes = capt,
+            tot: u64 = 0u64,
+            tr: bool = false,
+        ) {
+            if rem == 0u64 {
+                break (ss, H2Pump {}, true, "", b, tot, tr, up)
+            }
+            let ask: u64 = if rem > 16_384u64 { 16_384u64 } else { rem }
+            let (next_u, rf) = up.read_some(ask)
+            match rf {
+                IoFlow.Data { bytes } => {
+                    let n: u64 = bytes.len()
+                    let take: u64 = if n > rem { rem } else { n }
+                    let slice: [u8] = bytes[0..take]
+                    body_cap_append(mut b, slice, CAPTURE_CAP)
+                    let end: bool = take == rem
+                    let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, slice, end)
+                    if !ok || pump.stop || pump.reset {
+                        let err: str = if pump.reset { "client reset stream" } else { "client write failed" }
+                        break (s2, pump, false, err, b, tot + take, tr || tot + take > CAPTURE_CAP, next_u)
+                    }
+                    if end {
+                        break (s2, pump, true, "", b, tot + take, tr || tot + take > CAPTURE_CAP, next_u)
+                    }
+                    let next_u2: BufRead = if take < n { next_u.prepend(bytes[take..n]) } else { next_u }
+                    continue(s2, next_u2, rem - take, b, tot + take, tr || tot + take > CAPTURE_CAP)
+                }
+                IoFlow.Eof => {
+                    let s2: H2Session = ss.reset_stream(active, http.H2Code.Internal)
+                    break (s2, H2Pump {}, false, "upstream response truncated", b, tot, tr, next_u)
+                }
+                IoFlow.WouldBlock => continue(ss, next_u, rem, b, tot, tr),
+                IoFlow.Error { message } => {
+                    let s2: H2Session = ss.reset_stream(active, http.H2Code.Internal)
+                    break (s2, H2Pump {}, false, message, b, tot, tr, next_u)
+                }
+            }
+        },
+        Framing.Chunked => {
+            let dec: http.ChunkedDecoder = http.ChunkedDecoder.new()
+            loop (
+                ss: H2Session = s1,
+                up: BufRead = move upstream,
+                b: std.bytes.Bytes = capt,
+                tot: u64 = 0u64,
+                tr: bool = false,
+            ) {
+                if dec.is_done() {
+                    let empty: [u8] = []
+                    let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, empty, true)
+                    if !ok || pump.stop || pump.reset {
+                        let err: str = if pump.reset { "client reset stream" } else { "client write failed" }
+                        break (s2, pump, false, err, b, tot, tr, up)
+                    }
+                    break (s2, pump, true, "", b, tot, tr, up)
+                }
+                let (next_u, rf) = up.read_some(16_384u64)
+                match rf {
+                    IoFlow.Data { bytes } => {
+                        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                        let feed_res: Result<u64, str> = try {
+                            let _n: u64 = dec.feed(bytes, mut tmp)?
+                            Result.Ok(_n)
+                        } catch {
+                            _ => Result.Err("malformed chunked response")
+                        }
+                        match feed_res {
+                            Result.Err(msg) => {
+                                let s2: H2Session = ss.reset_stream(active, http.H2Code.Internal)
+                                break (s2, H2Pump {}, false, msg, b, tot, tr, next_u)
+                            }
+                            Result.Ok { value: consumed } => {
+                                let next_u2: BufRead = if consumed < bytes.len() { next_u.prepend(bytes[consumed..bytes.len()]) } else { next_u }
+                                let chunk: [u8] = tmp.view_of()
+                                body_cap_append(mut b, chunk, CAPTURE_CAP)
+                                let new_tot: u64 = tot + tmp.len()
+                                let new_tr: bool = tr || new_tot > CAPTURE_CAP
+                                if chunk.len() > 0u64 || dec.is_done() {
+                                    let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, chunk, dec.is_done())
+                                    if !ok || pump.stop || pump.reset {
+                                        let err: str = if pump.reset { "client reset stream" } else { "client write failed" }
+                                        break (s2, pump, false, err, b, new_tot, new_tr, next_u2)
+                                    }
+                                    continue(s2, next_u2, b, new_tot, new_tr)
+                                }
+                                continue(ss, next_u2, b, new_tot, new_tr)
+                            }
+                        }
+                    }
+                    IoFlow.Eof => {
+                        let fin: Result<(), str> = try { dec.finish()?; Result.Ok(()) } catch { _ => Result.Err("upstream chunked response truncated") }
+                        match fin {
+                            Result.Ok(_) => {
+                                let empty: [u8] = []
+                                let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, empty, true)
+                                if !ok || pump.stop || pump.reset {
+                                    let err: str = if pump.reset { "client reset stream" } else { "client write failed" }
+                                    break (s2, pump, false, err, b, tot, tr, next_u)
+                                }
+                                break (s2, pump, true, "", b, tot, tr, next_u)
+                            }
+                            Result.Err(msg) => {
+                                let s2: H2Session = ss.reset_stream(active, http.H2Code.Internal)
+                                break (s2, H2Pump {}, false, msg, b, tot, tr, next_u)
+                            }
+                        }
+                    }
+                    IoFlow.WouldBlock => continue(ss, next_u, b, tot, tr),
+                    IoFlow.Error { message } => {
+                        let s2: H2Session = ss.reset_stream(active, http.H2Code.Internal)
+                        break (s2, H2Pump {}, false, message, b, tot, tr, next_u)
+                    }
+                }
+            }
+        },
+        Framing.UntilClose => loop (
+            ss: H2Session = s1,
+            up: BufRead = move upstream,
+            b: std.bytes.Bytes = capt,
+            tot: u64 = 0u64,
+            tr: bool = false,
+        ) {
+            let (next_u, rf) = up.read_some(16_384u64)
+            match rf {
+                IoFlow.Data { bytes } => {
+                    body_cap_append(mut b, bytes, CAPTURE_CAP)
+                    let new_tot: u64 = tot + bytes.len()
+                    let new_tr: bool = tr || new_tot > CAPTURE_CAP
+                    let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, bytes, false)
+                    if !ok || pump.stop || pump.reset {
+                        let err: str = if pump.reset { "client reset stream" } else { "client write failed" }
+                        break (s2, pump, false, err, b, new_tot, new_tr, next_u)
+                    }
+                    continue(s2, next_u, b, new_tot, new_tr)
+                }
+                IoFlow.Eof => {
+                    let empty: [u8] = []
+                    let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, empty, true)
+                    if !ok || pump.stop || pump.reset {
+                        let err: str = if pump.reset { "client reset stream" } else { "client write failed" }
+                        break (s2, pump, false, err, b, tot, tr, next_u)
+                    }
+                    break (s2, pump, true, "", b, tot, tr, next_u)
+                }
+                IoFlow.WouldBlock => continue(ss, next_u, b, tot, tr),
+                IoFlow.Error { message } => {
+                    let s2: H2Session = ss.reset_stream(active, http.H2Code.Internal)
+                    break (s2, H2Pump {}, false, message, b, tot, tr, next_u)
+                }
+            }
+        },
+        _ => (s1, H2Pump {}, true, "", capt, 0u64, false, upstream),
+    }
+    let (s2, pump, ok, err, body, total, truncated, up_end) = outcome
+    up_end.close()
+    flow.resp_body = std.text.from_utf8_lossy(body.view_of())
+    flow.resp_body_len = total
+    flow.resp_truncated = truncated
+    if err.len > 0u64 { flow.error = err.clone() }
+    (s2, pump, ok, err)
+}
+
+// ── Per-stream processing ────────────────────────────────────────────────────
+
+priv fn h2_process_stream(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    stream: u32,
+    move item: H2Pending,
+    ctx: ProxyCtx,
+    scheme_hint: str,
+    host_hint: str,
+    port_hint: u16,
+    secured: bool,
+) -> (H2Session, bool) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} {
+    let started: u64 = now_ms()
+    let method: str = item.method.clone()
+    let target: str = item.path.clone()
+    let scheme: str = if item.scheme.len > 0u64 { item.scheme.clone() } else { scheme_hint.clone() }
+    let authority: str = item.authority.clone()
+    let def_port: u16 = if scheme == "https" { 443u16 } else { 80u16 }
+    let host: str = host_hint.clone()
+    let port: u16 = port_hint
+    match parse_authority(authority, def_port) {
+        Option.Some { value: a } => {
+            host = a.host
+            port = a.port
+        }
+        Option.None => (),
+    }
+    let hdrs0: str = item.headers.clone()
+    let full_body_text: str = std.text.from_utf8_lossy(item.body.view_of())
+    let cap_len: u64 = if item.body.len() > CAPTURE_CAP { CAPTURE_CAP } else { item.body.len() }
+    let flow: Flow = Flow {
+        started_ms: started,
+        method: method.clone(),
+        scheme: scheme.clone(),
+        host: host.clone(),
+        port: port,
+        path: target.clone(),
+        protocol: "h2",
+        tls: secured,
+        alpn: "h2",
+        req_headers: hdrs0.clone(),
+        req_body: std.text.from_utf8_lossy(item.body.view_of()[0..cap_len]),
+        req_body_len: item.body_len,
+        req_truncated: item.truncated || item.body_len > CAPTURE_CAP,
+        req_content_type: header_lookup(hdrs0, "content-type") ?? "",
+        source: "proxy",
+        request_line: "${method} ${target} HTTP/2",
+        kind: "http",
+    }
+    if item.reset {
+        flow.error = "stream reset by client"
+        let _ = finish_flow(ctx, flow)
+        return (s, false)
+    }
+    if !item.complete {
+        flow.error = "stream ended before request completed"
+        let _ = finish_flow(ctx, flow)
+        return (s, false)
+    }
+    if item.truncated {
+        let msg: str = "request body exceeds 16 MiB HTTP/2 limit"
+        let body: Vec<u8> = std.bytes.of_str("${msg}\n")
+        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 413u16, "Content-Type: text/plain\r\n", body)
+        flow.status = 413u16
+        flow.resp_headers = "Content-Type: text/plain"
+        flow.resp_body = "${msg}\n"
+        flow.resp_body_len = flow.resp_body.len
+        flow.error = msg
+        let _ = finish_flow(ctx, flow)
+        return (s1, pump.stop)
+    }
+    let hdrs: str = hdrs0
+    let body_text: str = full_body_text
+    let body: Vec<u8> = move item.body
+    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host, method, target)
+    if req_rules.len() > 0u64 {
+        let out: RuleOutcome = apply_rules(req_rules, hdrs, body_text, 0u16)
+        if out.blocked {
+            let resp_body: Vec<u8> = std.bytes.of_str(out.body)
+            let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, out.status, "Content-Type: text/plain\r\n", resp_body)
+            flow.status = out.status
+            flow.resp_headers = "Content-Type: text/plain"
+            flow.resp_body = out.body.clone()
+            flow.resp_body_len = out.body.len
+            flow.error = "blocked by rule ${out.matched}"
+            flow.matched_rule = out.matched.clone()
+            let _ = finish_flow(ctx, flow)
+            return (s1, pump.stop)
+        }
+        hdrs = out.headers.clone()
+        body_text = out.body.clone()
+        body = std.bytes.of_str(out.body)
+        flow.req_headers = hdrs.clone()
+        flow.req_body = body_text.clone()
+        flow.req_body_len = body.len()
+        flow.req_truncated = false
+        flow.matched_rule = out.matched.clone()
+    }
+    if store_intercept_enabled(ctx.store, "request") {
+        let item_i: InterceptItem = InterceptItem {
+            phase: "request",
+            method: method.clone(),
+            host: host.clone(),
+            path: target.clone(),
+            status: 0u16,
+            headers: hdrs.clone(),
+            body: body_text.clone(),
+            created_ms: now_ms(),
+        }
+        let iid: u64 = store_intercept_create(ctx.store, item_i)
+        let res: InterceptResolution = wait_intercept(ctx.store, iid)
+        match res.action {
+            "drop" => {
+                let resp_body: Vec<u8> = std.bytes.of_str("dropped by interceptor\n")
+                let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 403u16, "Content-Type: text/plain\r\n", resp_body)
+                flow.status = 403u16
+                flow.resp_headers = "Content-Type: text/plain"
+                flow.resp_body = "dropped by interceptor\n"
+                flow.resp_body_len = flow.resp_body.len
+                flow.matched_rule = "intercept"
+                let _ = finish_flow(ctx, flow)
+                return (s1, pump.stop)
+            }
+            "edit" => {
+                hdrs = res.headers.clone()
+                body_text = res.body.clone()
+                body = std.bytes.of_str(res.body)
+                flow.req_headers = hdrs.clone()
+                flow.req_body = body_text.clone()
+                flow.req_body_len = body.len()
+                flow.req_truncated = false
+                flow.matched_rule = "intercept"
+            }
+            _ => (),
+        }
+    }
+    let host_header: str = header_lookup(hdrs, "host") ?? authority.clone()
+    let upstream_bytes: Vec<u8> = build_upstream_request(method, target, host_header, hdrs, body.view_of())
+    let opened: UpstreamResult = open_upstream_h2_capable(host, port, scheme == "https", ctx.upstream_ca_path)
+    match opened {
+        UpstreamResult.Failed { message } => {
+            let msg: str = "upstream error: ${message}"
+            let resp_body: Vec<u8> = std.bytes.of_str("${msg}\n")
+            let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 502u16, "Content-Type: text/plain\r\n", resp_body)
+            flow.status = 502u16
+            flow.resp_headers = "Content-Type: text/plain"
+            flow.resp_body = "${msg}\n"
+            flow.resp_body_len = flow.resp_body.len
+            flow.error = msg
+            let _ = finish_flow(ctx, flow)
+            (s1, pump.stop)
+        }
+        UpstreamResult.Open { br: upstream } => {
+            let up_is_h2: bool = match upstream.alpn() {
+                Option.Some { value } => value == "h2",
+                Option.None => false,
+            }
+            if up_is_h2 {
+                return h2_process_upstream(s, mut pending, mut ready, cap, stream, upstream, ctx, host.clone(), port, scheme.clone(), method.clone(), target.clone(), authority.clone(), hdrs.clone(), body.view_of(), mut flow)
+            }
+            let (upstream, wf) = upstream.write(upstream_bytes.view_of())
+            match wf {
+                IoFlow.Error { message } => {
+                    upstream.close()
+                    let msg: str = "upstream write failed: ${message}"
+                    let resp_body: Vec<u8> = std.bytes.of_str("${msg}\n")
+                    let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 502u16, "Content-Type: text/plain\r\n", resp_body)
+                    flow.status = 502u16
+                    flow.resp_headers = "Content-Type: text/plain"
+                    flow.resp_body = "${msg}\n"
+                    flow.resp_body_len = flow.resp_body.len
+                    flow.error = msg
+                    let _ = finish_flow(ctx, flow)
+                    (s1, pump.stop)
+                }
+                _ => {
+                    let is_head: bool = method == "HEAD"
+                    let (upstream, rr) = read_response_head(upstream, is_head)
+                    match rr {
+                        RespRead.Eof => {
+                            upstream.close()
+                            let msg: str = "upstream closed without response"
+                            let resp_body: Vec<u8> = std.bytes.of_str("${msg}\n")
+                            let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 502u16, "Content-Type: text/plain\r\n", resp_body)
+                            flow.status = 502u16
+                            flow.resp_headers = "Content-Type: text/plain"
+                            flow.resp_body = "${msg}\n"
+                            flow.resp_body_len = flow.resp_body.len
+                            flow.error = msg
+                            let _ = finish_flow(ctx, flow)
+                            (s1, pump.stop)
+                        }
+                        RespRead.Error { message } => {
+                            upstream.close()
+                            let msg: str = "upstream response error: ${message}"
+                            let resp_body: Vec<u8> = std.bytes.of_str("${msg}\n")
+                            let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 502u16, "Content-Type: text/plain\r\n", resp_body)
+                            flow.status = 502u16
+                            flow.resp_headers = "Content-Type: text/plain"
+                            flow.resp_body = "${msg}\n"
+                            flow.resp_body_len = flow.resp_body.len
+                            flow.error = msg
+                            let _ = finish_flow(ctx, flow)
+                            (s1, pump.stop)
+                        }
+                        RespRead.Ok { head: resp_head, raw: _ } => {
+                            flow.status = resp_head.status
+                            flow.resp_headers = resp_head.headers.clone()
+                            flow.resp_content_type = header_lookup(resp_head.headers, "content-type") ?? ""
+                            let is_sse: bool = headers_contain_type(resp_head.headers, "text/event-stream")
+                            let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
+                            let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
+                            if resp_rules.len() > 0u64 || intercept_resp {
+                                let (up2, rb) = read_full_body(upstream, resp_head.framing, BUFFER_BODY_CAP)
+                                up2.close()
+                                match rb {
+                                    BodyOutcome.Error { message } => {
+                                        let msg: str = "response buffering failed: ${message}"
+                                        let resp_body: Vec<u8> = std.bytes.of_str("${msg}\n")
+                                        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 502u16, "Content-Type: text/plain\r\n", resp_body)
+                                        flow.status = 502u16
+                                        flow.error = msg
+                                        let _ = finish_flow(ctx, flow)
+                                        (s1, pump.stop)
+                                    }
+                                    BodyOutcome.Ok { body: rbody, total: _total, truncated } => {
+                                        let rtext: str = std.text.from_utf8_lossy(rbody)
+                                        let rout: RuleOutcome = apply_rules(resp_rules, resp_head.headers, rtext, resp_head.status)
+                                        let final_status: u16 = rout.status
+                                        let final_headers: str = rout.headers.clone()
+                                        let final_body: str = rout.body.clone()
+                                        flow.status = final_status
+                                        flow.resp_headers = final_headers.clone()
+                                        flow.resp_body = final_body.clone()
+                                        flow.resp_body_len = final_body.len
+                                        flow.resp_truncated = truncated
+                                        if rout.matched.len > 0u64 { flow.matched_rule = rout.matched.clone() }
+                                        let mut_final_headers: str = final_headers
+                                        let mut_final_body: str = final_body
+                                        if intercept_resp {
+                                            let item_i: InterceptItem = InterceptItem {
+                                                phase: "response",
+                                                method: method.clone(),
+                                                host: host.clone(),
+                                                path: target.clone(),
+                                                status: final_status,
+                                                headers: mut_final_headers.clone(),
+                                                body: mut_final_body.clone(),
+                                                created_ms: now_ms(),
+                                            }
+                                            let iid: u64 = store_intercept_create(ctx.store, item_i)
+                                            let res: InterceptResolution = wait_intercept(ctx.store, iid)
+                                            match res.action {
+                                                "drop" => {
+                                                    let msg: str = "response dropped in intercept"
+                                                    let resp_body: Vec<u8> = std.bytes.of_str("${msg}\n")
+                                                    let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 403u16, "Content-Type: text/plain\r\n", resp_body)
+                                                    flow.status = 403u16
+                                                    flow.resp_headers = "Content-Type: text/plain"
+                                                    flow.resp_body = "${msg}\n"
+                                                    flow.resp_body_len = flow.resp_body.len
+                                                    flow.matched_rule = "intercept"
+                                                    let _ = finish_flow(ctx, flow)
+                                                    return (s1, pump.stop)
+                                                }
+                                                "edit" => {
+                                                    mut_final_headers = res.headers.clone()
+                                                    mut_final_body = res.body.clone()
+                                                    flow.resp_headers = mut_final_headers.clone()
+                                                    flow.resp_body = mut_final_body.clone()
+                                                    flow.resp_body_len = mut_final_body.len
+                                                    flow.resp_truncated = false
+                                                    flow.matched_rule = "intercept"
+                                                }
+                                                _ => (),
+                                            }
+                                        }
+                                        let final_bytes: Vec<u8> = std.bytes.of_str(mut_final_body)
+                                        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, final_status, mut_final_headers, final_bytes)
+                                        flow.kind = if is_sse { "sse" } else { "http" }
+                                        let _ = finish_flow(ctx, flow)
+                                        (s1, pump.stop)
+                                    }
+                                }
+                            } else {
+                                let resp_headers: str = resp_head.headers.clone()
+                                let (s1, pump, _ok, _err) = h2_relay_h1_body(s, mut pending, mut ready, cap, stream, upstream, resp_head.framing, is_head, resp_head.status, resp_headers, mut flow)
+                                flow.kind = if is_sse { "sse" } else { "http" }
+                                if pump.reset { flow.error = "client reset stream" }
+                                let _ = finish_flow(ctx, flow)
+                                (s1, pump.stop)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn handle_h2_connection(
+    move client: BufRead,
+    ctx: ProxyCtx,
+    host_hint: str,
+    port_hint: u16,
+    secured: bool,
+) -> () needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} {
+    let cfg: http.H2Config = http.H2Config.streaming()
+    cfg.max_streams = 128u32
+    cfg.max_body = BUFFER_BODY_CAP
+    let pending: Vec<H2Pending> = []
+    let ready: Vec<u32> = []
+    let session0: H2Session = H2Session.open(client, cfg)
+    let result: H2Session = loop (s: H2Session = session0, stop: bool = false) {
+        if stop { break s }
+        match ready.try_remove(0u64) {
+            Option.Some { value: sid } => {
+                match h2_take_pending(mut pending, sid) {
+                    Option.Some { value: item } => {
+                        let (s2, stop2) = h2_process_stream(s, mut pending, mut ready, BUFFER_BODY_CAP, sid, item, ctx, "https", host_hint, port_hint, secured)
+                        continue(s2, stop2)
+                    }
+                    Option.None => continue(s, false),
+                }
+            }
+            Option.None => {
+                let (s2, pump) = h2_pump_once(s, mut pending, mut ready, BUFFER_BODY_CAP, 0u32)
+                if pump.stop { break s2 }
+                continue(s2, false)
+            }
+        }
+    }
+    result.close()
+}
+
+// ── HTTP/2 client session helpers ────────────────────────────────────────────
+
+pub fn H2Session.open_client(move client: BufRead, cfg: http.H2Config) -> H2Session {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let conn: http.H2Conn = http.H2Conn.open(http.H2Role.Client, cfg, mut out)
+    H2Session { client: client, conn: conn, input: std.bytes.Bytes.new(), at: 0u64, out: out, broken: "", eof: false }
+}
+
+pub fn H2Session.open_stream(move s: H2Session, move headers: Vec<http.H2Field>, end_stream: bool) -> (H2Session, u32, bool) needs { std.sys.Net } {
+    let H2Session { client, conn, input, at, out, broken, eof } = move s
+    if broken.len > 0u64 {
+        return (H2Session { client: client, conn: conn, input: input, at: at, out: out, broken: broken, eof: eof }, 0u32, false)
+    }
+    let rec: Result<u32, http.H2Error> = try {
+        let id: u32 = conn.open_stream(move headers, end_stream, mut out)?
+        Result.Ok(id)
+    } catch {
+        e => Result.Err(e)
+    }
+    let (c2, ferr) = h2_flush_block(client, mut out)
+    let (bl, id, ok): (str, u32, bool) = match rec {
+        Result.Ok { value: sid } => {
+            if ferr.len > 0u64 { (ferr, sid, false) } else { ("", sid, true) }
+        }
+        Result.Err(e) => (std.text.show(e), 0u32, false),
+    }
+    (H2Session { client: c2, conn: conn, input: input, at: at, out: out, broken: bl, eof: eof }, id, ok)
+}
+
+pub fn H2Session.abort(move s: H2Session) needs { std.sys.Net } {
+    let H2Session { client, .. } = move s
+    client.close()
+}
+
+// ── Upstream HTTP/2 exchange ─────────────────────────────────────────────────
+
+pub struct H2UpState {
+    pub headers_received: bool = false
+    pub status: u16 = 0u16
+    pub headers: str = ""
+    pub body: Vec<u8> = []
+    pub body_len: u64 = 0u64
+    pub truncated: bool = false
+    pub trailers: Vec<http.H2Field> = []
+    pub complete: bool = false
+    pub reset: bool = false
+    pub goaway: bool = false
+    pub error: str = ""
+}
+
+priv fn h2_response_status_text(headers: Vec<http.H2Field>) -> Option<(u16, str)> {
+    let status: u16 = 0u16
+    let text: str = ""
+    for f in headers {
+        let name: str = std.text.from_utf8_lossy(f.name.view_of()).clone()
+        let value: str = std.text.from_utf8_lossy(f.value.view_of()).clone()
+        if name.len > 0u64 && name.byte(0u64) == 58u8 {
+            if name == ":status" {
+                let code: u64 = std.num.parse_u64(value) ?? 0u64
+                if code < 100u64 || code > 999u64 { return Option.None }
+                status = code.to_u16()
+            }
+        } else {
+            text.push(name)
+            text.push(": ")
+            text.push(value)
+            text.push("\r\n")
+        }
+    }
+    if status == 0u16 { return Option.None }
+    Option.Some { value: (status, text) }
+}
+
+priv fn h2_up_absorb(
+    move up: H2Session,
+    uid: u32,
+    mut st: H2UpState,
+    move event: http.H2StreamEvent,
+    limit: u64,
+) -> H2Session needs { std.sys.Net } {
+    match event {
+        http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+            if stream == uid {
+                match h2_response_status_text(headers) {
+                    Option.Some { value: (status, text) } => {
+                        st.headers_received = true
+                        st.status = status
+                        st.headers = text
+                        if end_stream { st.complete = true }
+                    }
+                    Option.None => {
+                        st.error = "malformed upstream HTTP/2 response headers"
+                        st.complete = true
+                    }
+                }
+            }
+            up
+        }
+        http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+            let n: u64 = bytes.len()
+            if stream == uid {
+                let room: u64 = if st.body_len < limit { limit - st.body_len } else { 0u64 }
+                let take: u64 = if n > room { room } else { n }
+                if take > 0u64 { st.body.push_bytes(bytes[0..take]) }
+                st.body_len += n
+                if take < n { st.truncated = true }
+                if end_stream { st.complete = true }
+            }
+            let up2: H2Session = up.release_capacity(uid, n)
+            up2
+        }
+        http.H2StreamEvent.Trailers { stream, trailers } => {
+            if stream == uid {
+                st.trailers = move trailers
+                st.complete = true
+            }
+            up
+        }
+        http.H2StreamEvent.Informational { stream: _, headers: _ } => up,
+        http.H2StreamEvent.Reset { stream, code: _ } => {
+            if stream == uid {
+                st.reset = true
+                st.complete = true
+                st.error = "upstream reset HTTP/2 stream"
+            }
+            up
+        }
+        http.H2StreamEvent.GoAway { last: _, code: _ } => {
+            st.goaway = true
+            if !st.complete {
+                st.error = "upstream sent GOAWAY before response completed"
+                st.complete = true
+            }
+            up
+        }
+    }
+}
+
+priv fn h2_up_pump(
+    move up: H2Session,
+    uid: u32,
+    mut st: H2UpState,
+    limit: u64,
+) -> (H2Session, bool) needs { std.sys.Net } {
+    let (u2, out) = up.read_event()
+    match out {
+        H2EventOut.Event { event } => {
+            let u3: H2Session = h2_up_absorb(u2, uid, mut st, event, limit)
+            let stop: bool = st.complete || st.error.len > 0u64 || st.goaway || u3.broken().len > 0u64
+            (u3, stop)
+        }
+        H2EventOut.Progress => (u2, false),
+        H2EventOut.Eof => {
+            st.error = "upstream closed HTTP/2 connection"
+            st.complete = true
+            (u2, true)
+        }
+        H2EventOut.Error { message } => {
+            st.error = message
+            st.complete = true
+            (u2, true)
+        }
+    }
+}
+
+priv fn h2_up_request_headers(method: str, scheme: str, authority: str, target: str, headers: str, body_len: u64) -> Vec<http.H2Field> {
+    let fields: Vec<http.H2Field> = []
+    fields.push(h2_field(":method", method))
+    fields.push(h2_field(":scheme", scheme))
+    fields.push(h2_field(":authority", authority))
+    fields.push(h2_field(":path", target))
+    for line in headers.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let raw_name: str = trimmed[0..colon].trim()
+        let name: str = std.text.lower(raw_name)
+        if name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade" || name == "te" || name == "trailer" || name == "host" || name == "content-length" { continue }
+        let value: str = trimmed[colon + 1u64..trimmed.len()].trim()
+        fields.push(h2_field(name, value))
+    }
+    if body_len > 0u64 {
+        fields.push(h2_field("content-length", "${body_len}"))
+    }
+    fields
+}
+
+priv fn h2_up_send_request(
+    move up: H2Session,
+    method: str,
+    scheme: str,
+    authority: str,
+    target: str,
+    headers: str,
+    body: [u8],
+    limit: u64,
+    move st: H2UpState,
+) -> (H2Session, u32, H2UpState, bool) needs { std.sys.Net } {
+    let fields: Vec<http.H2Field> = h2_up_request_headers(method, scheme, authority, target, headers, body.len())
+    let (up1, uid, opened) = up.open_stream(move fields, body.len() == 0u64)
+    if !opened {
+        st.error = "upstream HTTP/2 open stream failed"
+        return (up1, uid, st, false)
+    }
+    if body.len() == 0u64 { return (up1, uid, st, true) }
+    let len: u64 = body.len()
+    let result: (H2Session, H2UpState, bool) = loop (u: H2Session = up1, s: H2UpState = move st, off: u64 = 0u64) {
+        if s.complete || s.error.len > 0u64 || s.goaway { break (u, s, true) }
+        let rem: u64 = len - off
+        let n: u64 = if rem > 65_536u64 { 65_536u64 } else { rem }
+        let end: bool = off + n >= len
+        let (u2, ok) = u.send_data(uid, body[off..off + n], end)
+        if !ok {
+            s.error = "upstream HTTP/2 send failed"
+            break (u2, s, false)
+        }
+        let pumped: (H2Session, H2UpState, bool) = loop (uu: H2Session = u2, ss: H2UpState = s) {
+            if ss.complete || ss.error.len > 0u64 || ss.goaway { break (uu, ss, false) }
+            if uu.queued_out(uid) == 0u64 { break (uu, ss, true) }
+            let (u3, stop) = h2_up_pump(uu, uid, mut ss, limit)
+            if stop { break (u3, ss, false) }
+            continue(u3, ss)
+        }
+        let (u3, s3, drained) = pumped
+        if s3.error.len > 0u64 || s3.goaway { break (u3, s3, false) }
+        if s3.complete { break (u3, s3, true) }
+        if !drained { continue(u3, s3, off) }
+        if end { break (u3, s3, true) }
+        continue(u3, s3, off + n)
+    }
+    let (u_end, st_end, ok) = result
+    (u_end, uid, st_end, ok)
+}
+
+priv fn h2_up_collect(
+    move up: H2Session,
+    uid: u32,
+    move st: H2UpState,
+    limit: u64,
+) -> (H2Session, H2UpState) needs { std.sys.Net } {
+    let result: (H2Session, H2UpState) = loop (u: H2Session = up, s: H2UpState = move st) {
+        if s.complete || s.error.len > 0u64 || s.goaway { break (u, s) }
+        let (u2, stop) = h2_up_pump(u, uid, mut s, limit)
+        if stop { break (u2, s) }
+        continue(u2, s)
+    }
+    result
+}
+
+// ── Upstream HTTP/2 response forwarding ──────────────────────────────────────
+
+priv fn h2_forward_prefix(
+    move d: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    dcap: u64,
+    did: u32,
+    move up: H2Session,
+    is_head: bool,
+    move prefix: H2UpState,
+    mut flow: Flow,
+) -> (H2Session, H2Session, bool, bool, bool, str) needs { std.sys.Net } {
+    if !prefix.headers_received {
+        if prefix.complete {
+            let msg: str = if prefix.error.len > 0u64 { prefix.error.clone() } else { "upstream response missing headers" }
+            return (d, up, true, false, false, msg)
+        }
+        return (d, up, false, false, false, "")
+    }
+    let status: u16 = prefix.status
+    flow.status = status
+    flow.resp_headers = prefix.headers.clone()
+    flow.resp_content_type = header_lookup(prefix.headers, "content-type") ?? ""
+    let no_body: bool = is_head || status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
+    let has_trailers: bool = prefix.trailers.len() > 0u64
+    let end_hdr: bool = no_body || (prefix.complete && prefix.body.len() == 0u64 && !has_trailers)
+    let fields: Vec<http.H2Field> = h2_response_fields(status, prefix.headers, Option.None)
+    let (d1, sent) = d.send_headers(did, move fields, end_hdr)
+    if !sent || d1.broken().len > 0u64 {
+        return (d1, up, true, false, false, "client write failed")
+    }
+    if end_hdr {
+        return (d1, up, true, false, false, "")
+    }
+    if prefix.body.len() > 0u64 {
+        let end_last: bool = prefix.complete && !has_trailers
+        let (d2, ok, pump) = h2_send_prefixed(d1, mut pending, mut ready, dcap, did, prefix.body.view_of(), end_last)
+        flow.resp_body = std.text.from_utf8_lossy(prefix.body.view_of())
+        flow.resp_body_len = prefix.body_len
+        flow.resp_truncated = prefix.truncated
+        if !ok || pump.stop || pump.reset {
+            let msg: str = if pump.reset { "client reset stream" } else { "client write failed" }
+            return (d2, up, true, pump.stop, pump.reset, msg)
+        }
+        if !prefix.complete {
+            return (d2, up, false, false, false, "")
+        }
+        if end_last {
+            return (d2, up, true, false, false, "")
+        }
+        if has_trailers {
+            let (d3, sent_tr) = d2.send_trailers(did, move prefix.trailers)
+            if !sent_tr { return (d3, up, true, true, false, "client trailer write failed") }
+            return (d3, up, true, false, false, "")
+        }
+        return (d2, up, true, false, false, "")
+    }
+    if prefix.complete {
+        if has_trailers {
+            let (d2, sent_tr) = d1.send_trailers(did, move prefix.trailers)
+            if !sent_tr { return (d2, up, true, true, false, "client trailer write failed") }
+            return (d2, up, true, false, false, "")
+        }
+        return (d1, up, true, false, false, "")
+    }
+    (d1, up, false, false, false, "")
+}
+
+priv fn h2_up_stream(
+    move d: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    dcap: u64,
+    did: u32,
+    ctx: ProxyCtx,
+    move up: H2Session,
+    uid: u32,
+    is_head: bool,
+    move prefix: H2UpState,
+    mut flow: Flow,
+) -> (H2Session, bool) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Net
+} {
+    let pref: (H2Session, H2Session, bool, bool, bool, str) = h2_forward_prefix(d, mut pending, mut ready, dcap, did, up, is_head, move prefix, mut flow)
+    let (d_pref, u_pref, completed0, pstop0, preset0, err0) = pref
+    if err0.len > 0u64 {
+        if flow.status == 0u16 && !pstop0 && !preset0 {
+            u_pref.close()
+            let body: Vec<u8> = std.bytes.of_str("${err0}\n")
+            let (d1, _ok, pump) = h2_reply_buffered(d_pref, mut pending, mut ready, dcap, did, 502u16, "Content-Type: text/plain\r\n", body)
+            flow.status = 502u16
+            flow.resp_headers = "Content-Type: text/plain"
+            flow.resp_body = "${err0}\n"
+            flow.resp_body_len = flow.resp_body.len
+            flow.error = err0.clone()
+            let _ = finish_flow(ctx, flow)
+            return (d1, pump.stop)
+        }
+        return h2_up_stream_finish(d_pref, u_pref, mut flow, ctx, did, err0.clone(), pstop0)
+    }
+    if completed0 {
+        return h2_up_stream_complete(d_pref, u_pref, mut flow, ctx)
+    }
+    let result: (H2Session, H2Session, bool, bool, bool, str) = loop (
+        dd: H2Session = d_pref,
+        uu: H2Session = u_pref,
+        completed: bool = false,
+        pstop: bool = pstop0,
+        preset: bool = preset0,
+        err: str = "",
+    ) {
+        if completed || pstop || preset || err.len > 0u64 {
+            break (dd, uu, completed, pstop, preset, err.clone())
+        }
+        let (uu2, out) = uu.read_event()
+        match out {
+            H2EventOut.Event { event } => {
+                match event {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        if stream != uid {
+                            continue(dd, uu2, completed, pstop, preset, err)
+                        }
+                        match h2_response_status_text(headers) {
+                            Option.None => {
+                                continue(dd, uu2, true, false, false, "malformed upstream response headers")
+                            }
+                            Option.Some { value: (status, htxt) } => {
+                                if status < 200u16 {
+                                    let (d2, _ok) = dd.send_headers_status(did, status, htxt, Option.None, false)
+                                    continue(d2, uu2, completed, pstop, preset, err)
+                                }
+                                flow.status = status
+                                flow.resp_headers = htxt.clone()
+                                flow.resp_content_type = header_lookup(htxt, "content-type") ?? ""
+                                let no_body: bool = is_head || status == 204u16 || status == 304u16
+                                let fields: Vec<http.H2Field> = h2_response_fields(status, htxt, Option.None)
+                                let end_hdr: bool = end_stream || no_body
+                                let (d2, sent) = dd.send_headers(did, move fields, end_hdr)
+                                if !sent || d2.broken().len > 0u64 {
+                                    continue(d2, uu2, true, true, false, "client write failed")
+                                }
+                                if end_hdr {
+                                    continue(d2, uu2, true, pstop, preset, err)
+                                }
+                                continue(d2, uu2, completed, pstop, preset, err)
+                            }
+                        }
+                    }
+                    http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        if stream != uid {
+                            continue(dd, uu2, completed, pstop, preset, err)
+                        }
+                        let n: u64 = bytes.len()
+                        let uu3: H2Session = uu2.release_capacity(uid, n)
+                        if flow.resp_body_len < CAPTURE_CAP {
+                            let room: u64 = CAPTURE_CAP - flow.resp_body_len
+                            let take: u64 = if n > room { room } else { n }
+                            if take > 0u64 { flow.resp_body.push(std.text.from_utf8_lossy(bytes[0..take])) }
+                        }
+                        flow.resp_body_len += n
+                        if flow.resp_body_len > CAPTURE_CAP { flow.resp_truncated = true }
+                        if n == 0u64 && !end_stream {
+                            continue(dd, uu3, completed, pstop, preset, err)
+                        }
+                        let (d2, ok, pump) = h2_send_chunk_block(dd, mut pending, mut ready, dcap, did, did, bytes, end_stream)
+                        if !ok || pump.stop || pump.reset {
+                            let msg: str = if pump.reset { "client reset stream" } else { "client write failed" }
+                            continue(d2, uu3, true, pump.stop, pump.reset, msg)
+                        }
+                        continue(d2, uu3, end_stream, pstop, preset, err)
+                    }
+                    http.H2StreamEvent.Trailers { stream, trailers } => {
+                        if stream != uid {
+                            continue(dd, uu2, completed, pstop, preset, err)
+                        }
+                        let (d2, sent) = dd.send_trailers(did, move trailers)
+                        if !sent {
+                            continue(d2, uu2, true, true, false, "client trailer write failed")
+                        }
+                        continue(d2, uu2, true, pstop, preset, err)
+                    }
+                    http.H2StreamEvent.Informational { stream: _, headers: _ } => {
+                        continue(dd, uu2, completed, pstop, preset, err)
+                    }
+                    http.H2StreamEvent.Reset { stream, code: _ } => {
+                        if stream != uid {
+                            continue(dd, uu2, completed, pstop, preset, err)
+                        }
+                        let d2: H2Session = dd.reset_stream(did, http.H2Code.Internal)
+                        continue(d2, uu2, true, false, false, "upstream reset HTTP/2 stream")
+                    }
+                    http.H2StreamEvent.GoAway { last: _, code: _ } => {
+                        continue(dd, uu2, completed, pstop, preset, "upstream sent GOAWAY")
+                    }
+                }
+            }
+            H2EventOut.Progress => continue(dd, uu2, completed, pstop, preset, err),
+            H2EventOut.Eof => continue(dd, uu2, true, false, false, "upstream closed HTTP/2 connection"),
+            H2EventOut.Error { message } => continue(dd, uu2, true, false, false, message),
+        }
+    }
+    let (d_end, u_end, completed, pstop, preset, err) = result
+    if err.len > 0u64 {
+        if flow.status == 0u16 && !pstop && !preset {
+            u_end.close()
+            let body: Vec<u8> = std.bytes.of_str("${err}\n")
+            let (d1, _ok, pump) = h2_reply_buffered(d_end, mut pending, mut ready, dcap, did, 502u16, "Content-Type: text/plain\r\n", body)
+            flow.status = 502u16
+            flow.resp_headers = "Content-Type: text/plain"
+            flow.resp_body = "${err}\n"
+            flow.resp_body_len = flow.resp_body.len
+            flow.error = err.clone()
+            let _ = finish_flow(ctx, flow)
+            return (d1, pump.stop)
+        }
+        return h2_up_stream_finish(d_end, u_end, mut flow, ctx, did, err.clone(), pstop)
+    }
+    let _ = completed
+    let _ = preset
+    h2_up_stream_complete(d_end, u_end, mut flow, ctx)
+}
+
+priv fn h2_up_stream_complete(move d: H2Session, move up: H2Session, mut flow: Flow, ctx: ProxyCtx) -> (H2Session, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    up.close()
+    flow.kind = if headers_contain_type(flow.resp_headers, "text/event-stream") { "sse" } else { "http" }
+    let _ = finish_flow(ctx, flow)
+    (d, false)
+}
+
+priv fn h2_up_stream_finish(move d: H2Session, move up: H2Session, mut flow: Flow, ctx: ProxyCtx, did: u32, move err: str, pstop: bool) -> (H2Session, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let d1: H2Session = if flow.status != 0u16 && !pstop { d.reset_stream(did, http.H2Code.Internal) } else { d }
+    up.close()
+    flow.error = err
+    let _ = finish_flow(ctx, flow)
+    (d1, pstop)
+}
+
+priv fn h2_reply_rules_buffered(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    dcap: u64,
+    did: u32,
+    ctx: ProxyCtx,
+    method: str,
+    host: str,
+    target: str,
+    status: u16,
+    headers: str,
+    body_text: str,
+    truncated: bool,
+    resp_rules: Vec<Rule>,
+    intercept_resp: bool,
+    mut flow: Flow,
+) -> (H2Session, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let rout: RuleOutcome = apply_rules(resp_rules, headers, body_text, status)
+    let final_status: u16 = rout.status
+    let final_headers: str = rout.headers.clone()
+    let final_body: str = rout.body.clone()
+    flow.status = final_status
+    flow.resp_headers = final_headers.clone()
+    flow.resp_content_type = header_lookup(final_headers, "content-type") ?? ""
+    flow.resp_body = final_body.clone()
+    flow.resp_body_len = final_body.len
+    flow.resp_truncated = truncated
+    flow.kind = if headers_contain_type(final_headers, "text/event-stream") { "sse" } else { "http" }
+    if rout.matched.len > 0u64 { flow.matched_rule = rout.matched.clone() }
+    let mut_final_headers: str = final_headers
+    let mut_final_body: str = final_body
+    if intercept_resp {
+        let item_i: InterceptItem = InterceptItem {
+            phase: "response",
+            method: method.clone(),
+            host: host.clone(),
+            path: target.clone(),
+            status: final_status,
+            headers: mut_final_headers.clone(),
+            body: mut_final_body.clone(),
+            created_ms: now_ms(),
+        }
+        let iid: u64 = store_intercept_create(ctx.store, item_i)
+        let res: InterceptResolution = wait_intercept(ctx.store, iid)
+        match res.action {
+            "drop" => {
+                let msg: str = "response dropped in intercept"
+                let resp_body: Vec<u8> = std.bytes.of_str("${msg}\n")
+                let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, dcap, did, 403u16, "Content-Type: text/plain\r\n", resp_body)
+                flow.status = 403u16
+                flow.resp_headers = "Content-Type: text/plain"
+                flow.resp_body = "${msg}\n"
+                flow.resp_body_len = flow.resp_body.len
+                flow.resp_truncated = false
+                flow.matched_rule = "intercept"
+                let _ = finish_flow(ctx, flow)
+                return (s1, pump.stop)
+            }
+            "edit" => {
+                mut_final_headers = res.headers.clone()
+                mut_final_body = res.body.clone()
+                flow.resp_headers = mut_final_headers.clone()
+                flow.resp_content_type = header_lookup(mut_final_headers, "content-type") ?? ""
+                flow.resp_body = mut_final_body.clone()
+                flow.resp_body_len = mut_final_body.len
+                flow.resp_truncated = false
+                flow.matched_rule = "intercept"
+            }
+            _ => (),
+        }
+    }
+    let final_bytes: Vec<u8> = std.bytes.of_str(mut_final_body)
+    let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, dcap, did, final_status, mut_final_headers, final_bytes)
+    let _ = finish_flow(ctx, flow)
+    (s1, pump.stop)
+}
+
+priv fn h2_process_upstream(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    dcap: u64,
+    did: u32,
+    move upstream: BufRead,
+    ctx: ProxyCtx,
+    host: str,
+    port: u16,
+    scheme: str,
+    method: str,
+    target: str,
+    authority: str,
+    headers: str,
+    body: [u8],
+    mut flow: Flow,
+) -> (H2Session, bool) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} {
+    let _ = port
+    let ucfg: http.H2Config = http.H2Config.streaming()
+    ucfg.max_body = BUFFER_BODY_CAP
+    let up0: H2Session = H2Session.open_client(upstream, ucfg)
+    let st0: H2UpState = H2UpState {}
+    let (up1, uid, st1, ok) = h2_up_send_request(up0, method, scheme, authority, target, headers, body, BUFFER_BODY_CAP, move st0)
+    if !ok || st1.error.len > 0u64 || uid == 0u32 {
+        let err: str = if st1.error.len > 0u64 { st1.error.clone() } else { "upstream HTTP/2 request failed" }
+        up1.close()
+        let msg: str = "upstream error: ${err}"
+        let resp_body: Vec<u8> = std.bytes.of_str("${msg}\n")
+        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, dcap, did, 502u16, "Content-Type: text/plain\r\n", resp_body)
+        flow.status = 502u16
+        flow.resp_headers = "Content-Type: text/plain"
+        flow.resp_body = "${msg}\n"
+        flow.resp_body_len = flow.resp_body.len
+        flow.error = msg
+        let _ = finish_flow(ctx, flow)
+        return (s1, pump.stop)
+    }
+    let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
+    let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
+    if resp_rules.len() > 0u64 || intercept_resp {
+        let (up2, st2) = h2_up_collect(up1, uid, move st1, BUFFER_BODY_CAP)
+        up2.close()
+        if st2.error.len > 0u64 || !st2.headers_received || st2.status == 0u16 {
+            let err: str = if st2.error.len > 0u64 { st2.error.clone() } else { "upstream HTTP/2 response missing headers" }
+            let msg: str = "upstream error: ${err}"
+            let resp_body: Vec<u8> = std.bytes.of_str("${msg}\n")
+            let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, dcap, did, 502u16, "Content-Type: text/plain\r\n", resp_body)
+            flow.status = 502u16
+            flow.resp_headers = "Content-Type: text/plain"
+            flow.resp_body = "${msg}\n"
+            flow.resp_body_len = flow.resp_body.len
+            flow.error = msg
+            let _ = finish_flow(ctx, flow)
+            return (s1, pump.stop)
+        }
+        let btext: str = std.text.from_utf8_lossy(st2.body.view_of())
+        let status: u16 = st2.status
+        let rh: str = st2.headers.clone()
+        let tr: bool = st2.truncated
+        return h2_reply_rules_buffered(s, mut pending, mut ready, dcap, did, ctx, method, host, target, status, rh, btext, tr, resp_rules, intercept_resp, mut flow)
+    }
+    let is_head: bool = method == "HEAD"
+    h2_up_stream(s, mut pending, mut ready, dcap, did, ctx, up1, uid, is_head, move st1, mut flow)
+}
