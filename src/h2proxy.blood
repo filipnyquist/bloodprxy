@@ -767,10 +767,14 @@ priv fn h2_relay_h1_body(
                                 let new_tot: u64 = tot + tmp.len()
                                 let new_tr: bool = tr || new_tot > CAPTURE_CAP
                                 if chunk.len() > 0u64 || dec.is_done() {
-                                    let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, chunk, dec.is_done())
+                                    let finishing: bool = dec.is_done()
+                                    let (s2, ok, pump) = h2_send_chunk_block(ss, mut pending, mut ready, cap, active, active, chunk, finishing)
                                     if !ok || pump.stop || pump.reset {
                                         let err: str = if pump.reset { "client reset stream" } else { "client write failed" }
                                         break (s2, pump, false, err, b, new_tot, new_tr, next_u2)
+                                    }
+                                    if finishing {
+                                        break (s2, pump, true, "", b, new_tot, new_tr, next_u2)
                                     }
                                     continue(s2, next_u2, b, new_tot, new_tr)
                                 }
@@ -895,7 +899,7 @@ priv fn h2_process_stream(
         path: target.clone(),
         protocol: "h2",
         tls: secured,
-        alpn: "h2",
+        alpn: if secured { "h2" } else { "" },
         req_headers: hdrs0.clone(),
         req_body: std.text.from_utf8_lossy(item.body.view_of()[0..cap_len]),
         req_body_len: item.body_len,
@@ -1168,6 +1172,7 @@ pub fn handle_h2_connection(
     let cfg: http.H2Config = http.H2Config.streaming()
     cfg.max_streams = 128u32
     cfg.max_body = BUFFER_BODY_CAP
+    let scheme_hint: str = if secured { "https" } else { "http" }
     let pending: Vec<H2Pending> = []
     let ready: Vec<u32> = []
     let session0: H2Session = H2Session.open(client, cfg)
@@ -1177,7 +1182,7 @@ pub fn handle_h2_connection(
             Option.Some { value: sid } => {
                 match h2_take_pending(mut pending, sid) {
                     Option.Some { value: item } => {
-                        let (s2, stop2) = h2_process_stream(s, mut pending, mut ready, BUFFER_BODY_CAP, sid, item, ctx, "https", host_hint, port_hint, secured)
+                        let (s2, stop2) = h2_process_stream(s, mut pending, mut ready, BUFFER_BODY_CAP, sid, item, ctx, scheme_hint, host_hint, port_hint, secured)
                         continue(s2, stop2)
                     }
                     Option.None => continue(s, false),

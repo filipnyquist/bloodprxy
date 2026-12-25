@@ -612,7 +612,59 @@ priv fn handle_connect(
     }
 }
 
+/// Peeks the HTTP/2 connection preface on a cleartext connection without losing bytes.
+priv fn sniff_h2c_preface(move c: BufRead) -> (BufRead, bool) needs { std.sys.Net } {
+    let pref: Vec<u8> = std.bytes.of_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    let acc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let result: (BufRead, bool) = loop (cur: BufRead = c, a: std.bytes.Bytes = acc) {
+        if a.len() >= pref.len() {
+            break (cur, true)
+        }
+        let want: u64 = pref.len() - a.len()
+        let ask: u64 = if want > 24u64 { 24u64 } else { want }
+        let (next, flow) = cur.read_some(ask)
+        match flow {
+            IoFlow.Data { bytes } => {
+                let old_len: u64 = a.len()
+                a.push_bytes(bytes)
+                // Compare only the newly appended suffix against the preface.
+                let pi: u64 = old_len
+                let bi: u64 = 0u64
+                let mismatch: bool = false
+                while pi + bi < a.len() && pi + bi < pref.len() {
+                    if a.byte(pi + bi) != pref[pi + bi] { mismatch = true; break }
+                    bi += 1u64
+                }
+                if mismatch {
+                    let back: BufRead = next.prepend(a.view_of())
+                    break (back, false)
+                }
+                if a.len() >= pref.len() {
+                    let back: BufRead = next.prepend(a.view_of())
+                    break (back, true)
+                }
+                continue(next, a)
+            }
+            IoFlow.Eof => {
+                let back: BufRead = next.prepend(a.view_of())
+                break (back, false)
+            }
+            IoFlow.WouldBlock => continue(next, a),
+            IoFlow.Error { message: _ } => {
+                let back: BufRead = next.prepend(a.view_of())
+                break (back, false)
+            }
+        }
+    }
+    result
+}
+
 pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let (client, is_h2c) = sniff_h2c_preface(client)
+    if is_h2c {
+        handle_h2_connection(client, ctx, "", 0u16, false)
+        return
+    }
     let (c, rr) = read_request_head(client)
     match rr {
         ReqRead.Eof => c.close(),
