@@ -206,6 +206,8 @@ pub struct InterceptState {
     pub enabled: bool = false,
     pub pause_requests: bool = false,
     pub pause_responses: bool = false,
+    pub pause_ws_client: bool = false,
+    pub pause_ws_server: bool = false,
     pub next_id: u64 = 1u64,
     pub items: Vec<InterceptItem> = [],
 }
@@ -228,6 +230,8 @@ pub struct FlowStore {
     pub ca_dir: str = ""
     pub log_path: str = ""
     pub upstream_proxy: str = ""
+    pub proxy_auth: str = ""
+    pub admin_auth: str = ""
 }
 
 pub fn store_new(proxy_addr: str, admin_addr: str, ca_dir: str, log_path: str, started_ms: u64) -> std.sync.Shared<std.sync.Mutex<FlowStore>> {
@@ -349,6 +353,10 @@ pub fn store_stats_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
         out.push_str(if st.intercept.enabled { "true" } else { "false" })
         out.push_str(",\"pending_intercepts\":")
         out.push_u64(st.intercept.items.len())
+        out.push_str(",\"proxy_auth\":")
+        out.push_str(if st.proxy_auth.len > 0u64 { "true" } else { "false" })
+        out.push_str(",\"admin_auth\":")
+        out.push_str(if st.admin_auth.len > 0u64 { "true" } else { "false" })
         out.push_str(",\"mcp_flows\":")
         let mc: u64 = 0u64
         for f in st.flows { if f.mcp { mc += 1u64 } }
@@ -367,12 +375,22 @@ pub fn store_intercept_enabled(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, ph
     })
 }
 
-pub fn store_flags_set(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, enabled: bool, req: bool, resp: bool) {
+pub fn store_flags_set_ex(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, enabled: bool, req: bool, resp: bool, ws_client: bool, ws_server: bool) {
     std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
         st.intercept.enabled = enabled
         st.intercept.pause_requests = req
         st.intercept.pause_responses = resp
+        st.intercept.pause_ws_client = ws_client
+        st.intercept.pause_ws_server = ws_server
         st.version += 1u64
+    })
+}
+
+pub fn store_ws_intercept_enabled(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, from_client: bool) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        if !st.intercept.enabled { return false }
+        if from_client { return st.intercept.pause_ws_client }
+        st.intercept.pause_ws_server
     })
 }
 
@@ -400,6 +418,10 @@ pub fn store_intercept_list_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) 
         out.push_str(if st.intercept.pause_requests { "true" } else { "false" })
         out.push_str(",\"pause_responses\":")
         out.push_str(if st.intercept.pause_responses { "true" } else { "false" })
+        out.push_str(",\"pause_ws_client\":")
+        out.push_str(if st.intercept.pause_ws_client { "true" } else { "false" })
+        out.push_str(",\"pause_ws_server\":")
+        out.push_str(if st.intercept.pause_ws_server { "true" } else { "false" })
         out.push_str(",\"items\":[")
         let first: bool = true
         for i in st.intercept.items {
@@ -788,4 +810,231 @@ pub fn response_status_from_head(head: str) -> u16 {
     if parts.len() < 2u64 { return 0u16 }
     let code: u64 = std.num.parse_u64(parts[1]) ?? 0u64
     code.to_u16()
+}
+
+// ── History persistence, clearing, and HAR export ────────────────────────────
+
+pub fn store_load_flow_log(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, path: str) -> u64 needs { std.sys.Fs } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(path)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let bytes: Vec<u8> = match read_res {
+        Result.Ok(v) => v,
+        Result.Err(_) => return 0u64,
+    }
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let restored: Vec<Flow> = []
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        let parsed: Result<Flow, std.json.Bad> = try {
+            Result.Ok(std.json.decode<Flow>(trimmed)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match parsed {
+            Result.Ok { value: f } => {
+                if f.id > 0u64 { restored.push(f) }
+            }
+            Result.Err(_) => (),
+        }
+    }
+    let total: u64 = restored.len()
+    if total == 0u64 { return 0u64 }
+    let start: u64 = if total > 2_000u64 { total - 2_000u64 } else { 0u64 }
+    std.sync.Shared.with_mutex<FlowStore, u64>(s, |mut st: FlowStore| -> u64 {
+        let max_id: u64 = 0u64
+        let i: u64 = start
+        while i < total {
+            let f: Flow = flow_clone(restored[i])
+            if f.id > max_id { max_id = f.id }
+            st.flows.push(move f)
+            i += 1u64
+        }
+        if max_id + 1u64 > st.next_flow_id { st.next_flow_id = max_id + 1u64 }
+        if max_id > st.last_exported_id { st.last_exported_id = max_id }
+        st.version += 1u64
+        total - start
+    })
+}
+
+pub fn store_clear_flows(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        st.flows = []
+        st.next_flow_id = 1u64
+        st.last_exported_id = 0u64
+        st.export_rows = 0u64
+        st.version += 1u64
+    })
+}
+
+pub fn truncate_flow_log(path: str) -> bool needs { std.sys.Fs } {
+    let fd_res: Result<std.os.Fd, bool> = try {
+        Result.Ok(std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?)
+    } catch {
+        std.sys.IoError { .. } => Result.Err(true)
+    }
+    match fd_res {
+        Result.Ok(fd) => {
+            std.sys.Fs.close_quiet(move fd)
+            true
+        }
+        Result.Err(_) => false,
+    }
+}
+
+priv fn har_jstr(s: str) -> str {
+    std.json.encode<str>(s.clone())
+}
+
+priv fn har_headers_json(headers: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first: bool = true
+    for line in headers.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name: str = trimmed[0..colon].trim()
+        let value: str = trimmed[colon + 1u64..trimmed.len()].trim()
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("{\"name\":")
+        out.push_str(har_jstr(name))
+        out.push_str(",\"value\":")
+        out.push_str(har_jstr(value))
+        out.push_str("}")
+    }
+    out.push_str("]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn har_query_json(path: str) -> str {
+    let qat: u64 = path.find("?") ?? return "[]"
+    if qat + 1u64 >= path.len { return "[]" }
+    let q: str = path[qat + 1u64..path.len].clone()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("[")
+    let first: bool = true
+    for pair in q.split("&") {
+        if pair.len == 0u64 { continue }
+        let eq: u64 = pair.find("=") ?? pair.len
+        let name: str = pair[0..eq]
+        let value: str = if eq < pair.len { pair[eq + 1u64..pair.len] } else { "" }
+        if !first { out.push_str(",") }
+        first = false
+        out.push_str("{\"name\":")
+        out.push_str(har_jstr(name))
+        out.push_str(",\"value\":")
+        out.push_str(har_jstr(value))
+        out.push_str("}")
+    }
+    out.push_str("]")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn har_url(f: Flow) -> str {
+    let scheme: str = if f.scheme.len > 0u64 { f.scheme } else { "http" }
+    let def_port: u16 = if scheme == "https" { 443u16 } else { 80u16 }
+    let url: str = "${scheme}://${f.host}"
+    if f.port != 0u16 && f.port != def_port { url.push(":${f.port}") }
+    if f.path.len == 0u64 {
+        url.push("/")
+    } else if f.path.byte(0u64) == 47u8 {
+        url.push(f.path)
+    } else {
+        url.push("/")
+        url.push(f.path)
+    }
+    url
+}
+
+priv fn har_entry_json(f: Flow) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let started: std.time.Timestamp = std.time.Timestamp { ns: f.started_ms.to_i64() * 1_000_000i64 }
+    let when: str = std.time.format_rfc3339(started)
+    let method: str = if f.method.len > 0u64 { f.method } else { "GET" }
+    let httpver: str = if f.protocol == "h2" { "HTTP/2" } else { "HTTP/1.1" }
+    let mime_req: str = if f.req_content_type.len > 0u64 { f.req_content_type } else { "application/octet-stream" }
+    let mime_resp: str = if f.resp_content_type.len > 0u64 { f.resp_content_type } else { "application/octet-stream" }
+    out.push_str("{\"startedDateTime\":")
+    out.push_str(har_jstr(when))
+    out.push_str(",\"time\":")
+    out.push_u64(f.duration_ms)
+    out.push_str(",\"request\":{\"method\":")
+    out.push_str(har_jstr(method))
+    out.push_str(",\"url\":")
+    out.push_str(har_jstr(har_url(f)))
+    out.push_str(",\"httpVersion\":")
+    out.push_str(har_jstr(httpver))
+    out.push_str(",\"cookies\":[],\"headers\":")
+    out.push_str(har_headers_json(f.req_headers))
+    out.push_str(",\"queryString\":")
+    out.push_str(har_query_json(f.path))
+    if f.req_body.len > 0u64 || f.req_body_len > 0u64 {
+        out.push_str(",\"postData\":{\"mimeType\":")
+        out.push_str(har_jstr(mime_req))
+        out.push_str(",\"text\":")
+        out.push_str(har_jstr(f.req_body))
+        out.push_str("}")
+    }
+    out.push_str(",\"headersSize\":-1,\"bodySize\":")
+    out.push_u64(f.req_body_len)
+    out.push_str("},\"response\":{\"status\":")
+    out.push_u64(f.status.to_u64())
+    out.push_str(",\"statusText\":")
+    out.push_str(har_jstr(http.reason(f.status)))
+    out.push_str(",\"httpVersion\":")
+    out.push_str(har_jstr(httpver))
+    out.push_str(",\"cookies\":[],\"headers\":")
+    out.push_str(har_headers_json(f.resp_headers))
+    out.push_str(",\"content\":{\"size\":")
+    out.push_u64(f.resp_body_len)
+    out.push_str(",\"mimeType\":")
+    out.push_str(har_jstr(mime_resp))
+    out.push_str(",\"text\":")
+    out.push_str(har_jstr(f.resp_body))
+    out.push_str("},\"redirectURL\":\"\",\"headersSize\":-1,\"bodySize\":")
+    out.push_u64(f.resp_body_len)
+    out.push_str("},\"cache\":{},\"timings\":{\"send\":0,\"wait\":0,\"receive\":")
+    out.push_u64(f.duration_ms)
+    out.push_str("}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn store_export_har(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
+    std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"bloodprxy\",\"version\":")
+        out.push_str(har_jstr(VERSION.clone()))
+        out.push_str("},\"entries\":[")
+        let first: bool = true
+        for f in st.flows {
+            if !first { out.push_str(",") }
+            first = false
+            out.push_str(har_entry_json(flow_clone(f)))
+        }
+        out.push_str("]}}")
+        std.bytes.Bytes.into_str_lossy(move out)
+    })
+}
+
+
+pub fn store_set_auth(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, proxy: str, admin: str) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        st.proxy_auth = proxy.clone()
+        st.admin_auth = admin.clone()
+        st.version += 1u64
+    })
+}
+
+pub fn store_proxy_auth(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
+    std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str { st.proxy_auth.clone() })
+}
+
+pub fn store_admin_auth(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
+    std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str { st.admin_auth.clone() })
 }

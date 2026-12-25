@@ -1,0 +1,25 @@
+namespace bloodprxy
+
+test "proxy and admin Basic auth check headers and query tokens" {
+    let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/ca", "/tmp/ca/flows.jsonl", 100u64)
+    assert auth_proxy_ok(store, "")
+    assert auth_admin_ok(store, "", "")
+    store_set_auth(store, "user:pass", "admin:secret")
+    let ptok: str = auth_token("user:pass")
+    let atok: str = auth_token("admin:secret")
+    assert auth_proxy_ok(store, "Proxy-Authorization: Basic ${ptok}\r\n")
+    assert !auth_proxy_ok(store, "")
+    assert !auth_proxy_ok(store, "Proxy-Authorization: Basic ${atok}\r\n")
+    assert auth_admin_ok(store, "Authorization: Basic ${atok}\r\n", "")
+    assert auth_admin_ok(store, "", atok)
+    assert auth_admin_ok(store, "", "admin:secret")
+    assert !auth_admin_ok(store, "", "wrong")
+    assert !auth_admin_ok(store, "Authorization: Bearer ${atok}\r\n", "")
+    let challenge: Vec<u8> = proxy_auth_challenge()
+    let text: str = std.text.from_utf8_lossy(challenge)
+    assert text.starts_with("HTTP/1.1 407")
+    assert text.contains("Proxy-Authenticate: Basic realm=\"bloodprxy\"")
+    let stats: str = store_stats_json(store)
+    assert stats.contains("\"proxy_auth\":true") && stats.contains("\"admin_auth\":true")
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}

@@ -6,6 +6,8 @@ pub struct ToggleReq {
     pub enabled: bool = false
     pub pause_requests: bool = false
     pub pause_responses: bool = false
+    pub pause_ws_client: bool = false
+    pub pause_ws_server: bool = false
 }
 
 @derive(std.Json)
@@ -167,7 +169,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
         ReqRead.Error { message } => {
             admin_reply(c, 400u16, "text/plain", "bad request: ${message}\n", "")
         }
-        ReqRead.Ok { head, raw: _, target } => {
+        ReqRead.Ok { head, raw, target } => {
             let method: str = http.method_name(head.method).clone()
             let path: str = path_of(target)
             let (c2, body_out) = read_request_body(c, head.chunked, head.content_length, 2_097_152u64)
@@ -177,6 +179,12 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                     return
                 }
                 BodyOutcome.Ok { body, total: _, truncated: _ } => std.text.from_utf8_lossy(body),
+            }
+            let admin_hdrs: str = header_block_of_head(raw)
+            let admin_qtoken: str = query_param(target, "token")
+            if !auth_admin_ok(ctx.store, admin_hdrs, admin_qtoken) {
+                admin_reply(c2, 401u16, "text/plain", "admin authentication required\n", "WWW-Authenticate: Basic realm=\"bloodprxy admin\"\r\n")
+                return
             }
             if path == "/events" && method == "GET" {
                 admin_sse(c2, ctx.store)
@@ -218,6 +226,10 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                 }
             } else if path == "/api/status" {
                 out_body = store_stats_json(ctx.store)
+            } else if path == "/api/flows" && method == "DELETE" {
+                store_clear_flows(ctx.store)
+                let _truncated: bool = truncate_flow_log(ctx.log_path)
+                out_body = "{\"ok\":true}"
             } else if path == "/api/flows" {
                 let q: str = query_param(target, "q")
                 let m: str = query_param(target, "method")
@@ -225,6 +237,9 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                 let lim: u64 = std.num.parse_u64(query_param(target, "limit")) ?? 50u64
                 let off: u64 = std.num.parse_u64(query_param(target, "offset")) ?? 0u64
                 out_body = store_flows_json(ctx.store, q, m, h, lim, off)
+            } else if path == "/api/export/har" && method == "GET" {
+                out_body = store_export_har(ctx.store)
+                extra = "Content-Disposition: attachment; filename=\"bloodprxy.har\"\r\n"
             } else if path == "/api/mcp/flows" {
                 out_body = store_mcp_flows_json(ctx.store, 100u64)
             } else if path == "/api/rules" {
@@ -245,7 +260,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                 out_body = store_intercept_list_json(ctx.store)
             } else if path == "/api/intercept/toggle" && method == "POST" {
                 let t: ToggleReq = std.json.decode<ToggleReq>(body_text) ?? ToggleReq {}
-                store_flags_set(ctx.store, t.enabled, t.pause_requests, t.pause_responses)
+                store_flags_set_ex(ctx.store, t.enabled, t.pause_requests, t.pause_responses, t.pause_ws_client, t.pause_ws_server)
                 out_body = "{\"ok\":true}"
             } else if path == "/api/scope" {
                 if method == "POST" {

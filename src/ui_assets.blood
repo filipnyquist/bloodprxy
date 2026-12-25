@@ -354,6 +354,12 @@ async function renderHistory(view, top) {
   top.replaceChildren(
     el('span', { class: 'chip accent' }, 'PROXY ' + (S.status ? S.status.proxy_addr : '—')),
     el('button', { class: 'btn sm', on: { click: () => refreshAll() } }, 'Refresh'),
+    el('button', { class: 'btn sm', on: { click: () => { window.location = '/api/export/har'; } } }, 'Export HAR'),
+    el('button', { class: 'btn danger sm', on: { click: async () => {
+      if (!confirm('Clear all captured flows? This also truncates flows.jsonl.')) return;
+      try { await send('/api/flows', 'DELETE'); S.selectedId = 0; S.flow = null; await refreshAll(); toast('History cleared'); }
+      catch (e) { toast(e.message, true); }
+    } } }, 'Clear history'),
   );
   view.replaceChildren();
   const filters = el('div', { class: 'filters' },
@@ -412,18 +418,20 @@ async function renderIntercept(view, top) {
   const data = await api('/api/intercept').catch(e => ({ enabled: false, items: [], error: e.message }));
   S.intercept = data;
   const toggle = async (field, val) => {
-    const body = { enabled: S.intercept.enabled, pause_requests: S.intercept.pause_requests, pause_responses: S.intercept.pause_responses };
+    const body = { enabled: S.intercept.enabled, pause_requests: S.intercept.pause_requests, pause_responses: S.intercept.pause_responses, pause_ws_client: S.intercept.pause_ws_client, pause_ws_server: S.intercept.pause_ws_server };
     body[field] = val;
-    body.enabled = body.pause_requests || body.pause_responses;
+    body.enabled = body.pause_requests || body.pause_responses || body.pause_ws_client || body.pause_ws_server;
     try { await send('/api/intercept/toggle', 'POST', body); S.intercept = await api('/api/intercept'); render(); } catch (e) { toast(e.message, true); }
   };
   const controls = el('div', { class: 'card pad', style: { marginBottom: '14px' } },
     el('div', { class: 'row' },
       el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: data.pause_requests ? '' : null, on: { change: (e) => toggle('pause_requests', e.target.checked) } }), 'Pause requests'),
       el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: data.pause_responses ? '' : null, on: { change: (e) => toggle('pause_responses', e.target.checked) } }), 'Pause responses'),
+      el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: data.pause_ws_client ? '' : null, on: { change: (e) => toggle('pause_ws_client', e.target.checked) } }), 'Pause WS client frames'),
+      el('label', { class: 'check' }, el('input', { type: 'checkbox', checked: data.pause_ws_server ? '' : null, on: { change: (e) => toggle('pause_ws_server', e.target.checked) } }), 'Pause WS server frames'),
       el('span', { class: 'pill' }, (data.items || []).length + ' pending'),
     ),
-    el('p', { class: 'sub' }, 'Paused requests or responses wait for Forward, Drop, or Edit below. They resume automatically when the toggle is off.'),
+    el('p', { class: 'sub' }, 'Paused requests, responses, or WebSocket frames wait for Forward, Drop, or Edit below. They resume automatically when the toggle is off.'),
   );
   view.replaceChildren(controls);
   const items = data.items || [];
@@ -603,6 +611,7 @@ async function renderSettings(view, top) {
       el('div', {}, el('h2', {}, 'bloodprxy'), el('p', { class: 'sub' }, 'Request-catching HTTP(S) proxy with ClickHouse export, web UI, and MCP.'))),
     kv('Proxy listener', s.proxy_addr), kv('Admin / UI / MCP', 'http://' + (s.admin_addr || '127.0.0.1:8081')), kv('CA directory', s.ca_dir),
     kv('Flow log', s.log_path), kv('ClickHouse export', s.clickhouse + (s.export_rows ? ' · ' + s.export_rows + ' rows' : '')), kv('Flows captured', s.flows),
+    kv('Proxy auth', s.proxy_auth ? 'enabled (HTTP Basic)' : 'disabled'), kv('Admin auth', s.admin_auth ? 'enabled (HTTP Basic)' : 'disabled'),
   );
   const ca = el('div', { class: 'card pad', style: { marginBottom: '14px' } },
     el('h2', {}, 'HTTPS interception'),

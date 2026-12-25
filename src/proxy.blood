@@ -465,7 +465,7 @@ pub fn exchange_http(
                                         finish_flow(ctx, flow)
                                     }
                                     _ => {
-                                        let tr: TunnelResult = relay_tunnel(c2, upstream, is_ws)
+                                        let tr: TunnelResult = relay_tunnel(c2, upstream, is_ws, ctx, host, target)
                                         flow.kind = "ws"
                                         flow.resp_body = tr.frames.clone()
                                         flow.resp_body_len = tr.client_bytes + tr.upstream_bytes
@@ -528,7 +528,7 @@ priv fn handle_connect(
                         return finish_flow(ctx, flow)
                     }
                     _ => {
-                        let tr: TunnelResult = relay_tunnel(c2, upstream, false)
+                        let tr: TunnelResult = relay_tunnel(c2, upstream, false, ctx, auth.host, "")
                         flow.status = 200u16
                         flow.resp_body_len = tr.client_bytes + tr.upstream_bytes
                         flow.error = tr.error.clone()
@@ -673,6 +673,11 @@ pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Cl
             reply_then_close(c, resp)
         }
         ReqRead.Ok { head, raw, target } => {
+            let h1_hdrs: str = header_block_of_head(raw)
+            if !auth_proxy_ok(ctx.store, h1_hdrs) {
+                reply_then_close(c, proxy_auth_challenge())
+                return
+            }
             let method: str = http.method_name(head.method).clone()
             if method == "CONNECT" {
                 let auth_opt: Option<Authority> = parse_authority(target, 443u16)

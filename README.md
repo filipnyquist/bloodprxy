@@ -15,13 +15,14 @@ A request-catching HTTP(S) / `CONNECT` intercepting proxy written in [Blood](htt
 - **Native HTTP/2:** ALPN `h2` termination and cleartext `h2c` prior-knowledge clients, multiplexed request streams, streaming request/response bodies, flow-control windows and `WINDOW_UPDATE` pumping, trailers, and upstream `h2` negotiation (with automatic `http/1.1` fallback). HTTP/2 `CONNECT` tunnels and RFC 8441 extended `CONNECT` WebSocket streams are accepted (WebSocket is bridged to the origin over an HTTP/1.1 `Upgrade`). Rules, interception, capture, MCP detection, replay-compatible flow records, logging, and ClickHouse export apply to HTTP/2 flows (`protocol=h2`, `alpn=h2`).
 - **Streaming protocols:** SSE pass-through with capture (`kind=sse`), WebSocket upgrade relay with frame-level capture (`kind=ws`), chunked request and response bodies, large responses relayed incrementally with bounded capture.
 - **Rules:** block (`451`/custom status), add/override request or response headers (`set_header`), replace a body (`replace_body`), substring body rewrite (`find_replace_body`), with host/method/path matching.
-- **Interactive interception:** pause requests and/or responses, edit headers and bodies, forward, drop, or edit-then-forward from the UI, REST API, or MCP. Works for request and response phases.
+- **Interactive interception:** pause requests, responses, and client/server WebSocket frames, edit headers/body/frame payloads, forward, drop, or edit-then-forward from the UI, REST API, or MCP. WebSocket frame interception and capture work for both HTTP/1.1 and HTTP/2 WebSocket tunnels.
 - **Replay / Repeater:** resend any captured flow with overridden method, path, or body; replays are recorded as linked flows (`source=replay`, `parent_id`).
 - **MCP-aware capture:** JSON-RPC bodies and MCP headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Session-Id`, ...) are detected and exposed as MCP tool calls; flows get `mcp`, `mcp_method`, and `mcp_tool`.
 - **ClickHouse export:** async batched exporter using the bloodhouse native protocol client and connection pool; auto-creates the `bloodprxy_flows` table, with export status/rows shown in the UI and `/api/status`.
-- **Own logging:** every captured flow is appended as JSON to `<data-dir>/flows.jsonl`; operational state and errors are visible through the status API/UI and stderr.
+- **Own logging & history:** every captured flow is appended as JSON to `<data-dir>/flows.jsonl` and restored into the UI on startup (last 2,000 flows); history can be cleared from the UI/API, and captured traffic can be exported as HAR 1.2 (`/api/export/har`). Operational state and errors are visible through the status API/UI and stderr.
 - **Web UI:** traffic history with filtering/search and a request/response inspector, Intercept queue, Repeater, Rules, Scope, MCP overview, and Settings/CA download. Live updates use SSE (`/events`).
-- **MCP server:** stateless MCP `2026-07-28` Streamable HTTP `POST /mcp` (plus `initialize` compatibility for older clients) with tools, resources, and prompts; `bloodprxy mcp-stdio` bridges newline-delimited stdio JSON-RPC to the running proxy.
+- **MCP server:** stateless MCP `2026-07-28` Streamable HTTP `POST /mcp` (plus `initialize` compatibility for older clients) with tools, resources, and prompts; `bloodprxy mcp-stdio` bridges newline-delimited stdio JSON-RPC to the running proxy, including admin Basic auth via `--admin-auth`/`BLOODPROXY_ADMIN_AUTH`.
+- **Access control:** optional HTTP Basic auth on the proxy listener (`--proxy-auth USER:PASS` / `BLOODPROXY_AUTH`, HTTP/2 requests, CONNECT, and h2c) and on the admin UI/REST/SSE/MCP (`--admin-auth USER:PASS` / `BLOODPROXY_ADMIN_AUTH`).
 - **CA management CLI:** `ca init`, `ca show`, `ca mint`.
 
 ## Build, test, run
@@ -45,6 +46,7 @@ Start the proxy (the CA is created automatically in the data directory if missin
   --admin-addr 127.0.0.1:8081 \
   --upstream-ca /path/to/extra-roots.pem        # optional, replaces system roots
   # --clickhouse 'clickhouse://user:pass@127.0.0.1:9000/default'
+  # --proxy-auth user:pass --admin-auth admin:secret
 ```
 
 Then use it with any client:
@@ -115,7 +117,7 @@ Bodies are captured up to 256 KiB per direction; `req_truncated`/`resp_truncated
 | ![Rules](docs/screenshots/rules.png) | ![Settings](docs/screenshots/settings.png) |
 | Rewrite rules | Proxy/CA/ClickHouse settings |
 
-The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints, SSE live updates, `/ca.pem`, and `/mcp`. It has no authentication yet; keep it on loopback or put a reverse proxy in front.
+The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints, SSE live updates, `/ca.pem`, and `/mcp`. Set `--admin-auth USER:PASS` (or `BLOODPROXY_ADMIN_AUTH`) to require HTTP Basic auth on admin endpoints; SSE clients can alternatively pass `?token=<base64(user:pass)>`. Keep it on loopback when unauthenticated or put a TLS reverse proxy in front.
 
 ## Known limits / roadmap
 
@@ -123,9 +125,9 @@ The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints,
 - **HTTP/3 / QUIC:** not intercepted; standard HTTP/1.1 `CONNECT` proxies operate over TCP. MASQUE/CONNECT-UDP support is future work.
 - **TLS:** Blood TLS is **TLS 1.3 only**, early pre-alpha and unaudited — no TLS 1.2, client-certificate auth, resumption, or OCSP/CRL. Use TLS passthrough for TLS-1.2-only or pinned origins.
 - **Response interception buffers** the complete response (up to 16 MiB) before forwarding so rules/intercept can rewrite it; SSE/streaming responses with response interception enabled are therefore held until they finish. Request interception already has the full request body buffered.
-- **WebSocket:** pass-through and frame capture work; interactive per-frame edit/drop is not exposed yet.
+- **WebSocket interception:** per-frame edit/drop/forward is available for both directions (toggle client/server WS frames in the Intercept tab). Frames are intercepted individually rather than reassembling fragmented messages, and edited payloads are treated as UTF-8 text (binary edits use lossy text).
 - **MCP:** Streamable HTTP responses are JSON (request-scoped SSE streams are served for captured/forwarded traffic but not emitted by the MCP server itself yet); `subscriptions/listen` and `server/discover` are minimal.
-- **Storage:** local flow store is in memory plus `flows.jsonl`; it does not reload old flows into the UI on restart yet.
+- **Storage:** local flow store is in memory plus `flows.jsonl`; startup restores at most the last 2,000 valid flow lines, and clearing history truncates `flows.jsonl`. Rules, scope, and intercept toggles remain in-memory configuration and reset on restart.
 
 ## Safety
 
@@ -133,7 +135,7 @@ The admin server binds `127.0.0.1` by default and serves the UI, REST endpoints,
 
 - The CA private key is stored in `<data-dir>/ca.key` with mode `0600` and is never printed.
 - `ca init` refuses to overwrite an existing CA; `proxy` auto-creates one only when the CA is missing.
-- Admin UI/MCP default to loopback only. Captured HTML is shown as escaped text (never rendered unsandboxed in the UI).
+- Admin UI/MCP default to loopback only; optional HTTP Basic auth protects the proxy and admin listeners, but plain HTTP endpoints expose Basic credentials to anyone who can sniff the loopback/network path. Captured HTML is shown as escaped text (never rendered unsandboxed in the UI).
 
 ## Layout
 
@@ -146,7 +148,9 @@ src/conn.blood              # blocking plain/TLS connection, TLS 1.3 handshakes,
 src/httputil.blood          # HTTP/1.1 parsing and rewriting helpers
 src/body.blood              # request/response body reading, streaming relay, tunnel + WS frame capture
 src/alpn_tests.blood        # TLS ALPN h2 / http/1.1 loopback tests
-src/flow.blood              # flow model, shared store, rules, intercept queue, MCP metadata
+src/flow.blood              # flow model, shared store, rules, intercept queue, MCP metadata, HAR export
+src/auth.blood              # optional Basic auth for proxy and admin listeners
+src/wsintercept.blood       # WebSocket frame buffering and per-frame interception
 src/proxy.blood             # forward proxy, CONNECT MITM, replay, rules/intercept integration
 src/h2proxy.blood           # native HTTP/2 downstream sessions, multiplexing, upstream H2 client, CONNECT/WS tunnels
 src/h2wire.blood            # HPACK/HEADERS shim for HTTP/2 CONNECT and extended CONNECT

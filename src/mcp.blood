@@ -346,7 +346,7 @@ pub fn run_mcp_stdio(ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.
     }
 }
 
-priv fn http_post_json(admin_addr: str, payload: str) -> Result<str, str> needs { std.sys.Net } {
+priv fn http_post_json(admin_addr: str, payload: str, admin_auth: str) -> Result<str, str> needs { std.sys.Net } {
     let addr_res: Result<std.sys.SocketAddr, str> = try {
         Result.Ok(std.sys.SocketAddr.parse(admin_addr)?)
     } catch {
@@ -369,6 +369,10 @@ priv fn http_post_json(admin_addr: str, payload: str) -> Result<str, str> needs 
     let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_bytes.len() + admin_addr.len() + 160u64)
     req.push_str("POST /mcp HTTP/1.1\r\nHost: ")
     req.push_str(admin_addr)
+    if admin_auth.len > 0u64 {
+        req.push_str("\r\nAuthorization: Basic ")
+        req.push_str(auth_token(admin_auth))
+    }
     req.push_str("\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: ")
     req.push_u64(body_bytes.len())
     req.push_str("\r\nConnection: close\r\n\r\n")
@@ -441,7 +445,7 @@ priv fn http_post_json(admin_addr: str, payload: str) -> Result<str, str> needs 
 
 /// Stdio MCP bridge: forwards each newline-delimited JSON-RPC message to a running proxy's
 /// Streamable HTTP `/mcp` endpoint. Only JSON-RPC responses reach stdout.
-pub fn run_mcp_stdio_bridge(admin_addr: str) needs { std.sys.Net, std.sys.Stdio } {
+pub fn run_mcp_stdio_bridge(admin_addr: str, admin_auth: str) needs { std.sys.Net, std.sys.Stdio } {
     let pending: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         let incoming: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8_192u64)
@@ -455,7 +459,7 @@ pub fn run_mcp_stdio_bridge(admin_addr: str) needs { std.sys.Net, std.sys.Stdio 
             let line: str = std.text.from_utf8_lossy(view[0..nl]).trim()
             pending.consume(nl + 1u64)
             if line.len == 0u64 { continue }
-            let reply: Result<str, str> = http_post_json(admin_addr, line)
+            let reply: Result<str, str> = http_post_json(admin_addr, line, admin_auth)
             match reply {
                 Result.Ok(body) => {
                     let trimmed: str = body.trim()

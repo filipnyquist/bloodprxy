@@ -1,0 +1,70 @@
+namespace bloodprxy
+
+priv fn ws_test_resolve(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, action: str, body: str) needs { std.sys.Clock } {
+    let tries: u64 = 0u64
+    while tries < 200u64 {
+        let list: str = store_intercept_list_json(store)
+        if list.contains("\"id\":1") && list.contains("ws-client") {
+            let _ok: bool = store_intercept_resolve(store, 1u64, action, "", body)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+        tries += 1u64
+    }
+}
+
+test "WebSocket frame feed forwards raw bytes and logs frames when interception is off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let store = store_new("", "", "", "", 1u64)
+        let frame: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, std.bytes.of_str("hello").view_of(), Option.None)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let log: str = ""
+        let frames: u64 = 0u64
+        let out: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf, store, "h.test", "/ws", mut log, mut frames)
+        assert out.dropped == 0u64
+        assert out.forward.len() == frame.len()
+        assert frames == 1u64
+        assert buf.len() == 0u64
+        assert log.contains("[client] opcode=1 len=5 hello")
+        let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+    }
+}
+
+test "WebSocket frame interception edits and drops frames for selected direction" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let store = store_new("", "", "", "", 1u64)
+        store_flags_set_ex(store, true, false, false, true, false)
+        let frame: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, std.bytes.of_str("hello").view_of(), Option.Some { value: [1u8, 2u8, 3u8, 4u8] })
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let log: str = ""
+        let frames: u64 = 0u64
+        scope {
+            let resolver = fork { ws_test_resolve(store, "edit", "world") }
+            let out: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf, store, "h.test", "/ws", mut log, mut frames)
+            let _ = resolver.join()
+            assert out.dropped == 0u64 && out.forward.len() > 0u64
+            let dec: http.WsDecoded = http.ws_decode_frame(out.forward.view_of(), 4096u64)
+            let edited_ok: bool = match dec {
+                http.WsDecoded.Frame { frame: edited, consumed: _ } => {
+                    edited.opcode == 1u8 && edited.fin && edited.masked && std.text.from_utf8_lossy(edited.payload.view_of()) == "world"
+                }
+                _ => false,
+            }
+            assert edited_ok
+        }
+        let store2 = store_new("", "", "", "", 1u64)
+        store_flags_set_ex(store2, true, false, false, true, false)
+        let buf2: std.bytes.Bytes = std.bytes.Bytes.new()
+        let log2: str = ""
+        let frames2: u64 = 0u64
+        scope {
+            let resolver = fork { ws_test_resolve(store2, "drop", "") }
+            let out2: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf2, store2, "h.test", "/ws", mut log2, mut frames2)
+            let _ = resolver.join()
+            assert out2.dropped == 1u64 && out2.forward.len() == 0u64
+            assert log2.contains("[dropped]")
+        }
+        let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+        let _ = std.sync.Shared.release_mutex<FlowStore>(store2)
+    }
+}

@@ -49,7 +49,7 @@ test "rules apply block header and body rewrites and store round-trips" {
 
 test "intercept queue pauses and resolves edited headers and body" {
     let store = store_new("", "", "", "", 0u64)
-    store_flags_set(store, true, true, false)
+    store_flags_set_ex(store, true, true, false, false, false)
     assert store_intercept_enabled(store, "request")
     assert !store_intercept_enabled(store, "response")
     let id: u64 = store_intercept_create(store, InterceptItem {
@@ -97,4 +97,57 @@ test "export rows match the ClickHouse schema column count and values" {
     assert row[5] is clickhouse.Value.Str { .. }
     assert row[9] is clickhouse.Value.UInt(1u64)
     assert row[24] is clickhouse.Value.UInt(1u64)
+}
+
+test "history persists to flows.jsonl, reloads with ids, clears, and exports HAR" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-history")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "flows.jsonl")
+        let wstore = store_new("127.0.0.1:8080", "127.0.0.1:8081", td.path(), path.clone(), 10u64)
+        let f1 = Flow {
+            id: 5u64, started_ms: 1000u64, duration_ms: 7u64, method: "GET", scheme: "https",
+            host: "h.test", port: 443u16, path: "/a?x=1&y=2", protocol: "h2", tls: true, status: 200u16,
+            req_headers: "X-Test: a\"b\r\n", req_body: "{\"q\":1}", req_body_len: 7u64,
+            resp_headers: "Content-Type: application/json\r\n", resp_body: "{\"ok\":true}", resp_body_len: 11u64,
+            resp_content_type: "application/json",
+        }
+        let f2 = Flow {
+            id: 2u64, started_ms: 2000u64, duration_ms: 3u64, method: "POST", scheme: "http",
+            host: "b.test", port: 80u16, path: "/post", status: 201u16, req_body: "hi", req_body_len: 2u64,
+        }
+        assert append_flow_log(path, flow_clone(f1))
+        assert append_flow_log(path, flow_clone(f2))
+        let fd: Result<std.os.Fd, bool> = try { Result.Ok(std.sys.Fs.open(path, std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => Result.Err(true) }
+        match fd {
+            Result.Ok { value: raw } => {
+                let _ = try { std.sys.Fs.write_all(raw, std.bytes.of_str("not-json\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+                std.sys.Fs.close_quiet(move raw)
+            }
+            Result.Err(_) => (),
+        }
+        let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", td.path(), path.clone(), 20u64)
+        let restored: u64 = store_load_flow_log(store, path.clone())
+        assert restored == 2u64
+        assert store_flow_clone(store, 5u64) is Option.Some { .. }
+        assert store_flow_clone(store, 2u64) is Option.Some { .. }
+        let new_id: u64 = store_add_flow(store, Flow { method: "GET", host: "n.test", path: "/", status: 200u16 })
+        assert new_id == 6u64
+        let har: str = store_export_har(store)
+        assert har.contains("\"version\":\"1.2\"")
+        assert har.contains("\"url\":\"https://h.test/a?x=1&y=2\"")
+        assert har.contains("\"startedDateTime\":\"1970-01-01T00:00:01Z\"")
+        assert har.contains("\"name\":\"X-Test\",\"value\":\"a\\\"b\"")
+        assert har.contains("\"text\":\"{\\\"ok\\\":true}\"")
+        assert har.contains("\"queryString\":[{\"name\":\"x\",\"value\":\"1\"},{\"name\":\"y\",\"value\":\"2\"}]")
+        assert har.contains("\"status\":201")
+        store_clear_flows(store)
+        assert store_flows_json(store, "", "", "", 10u64, 0u64).contains("\"total\":0")
+        assert truncate_flow_log(path)
+        let store2 = store_new("127.0.0.1:8080", "127.0.0.1:8081", td.path(), path.clone(), 30u64)
+        assert store_load_flow_log(store2, path.clone()) == 0u64
+        let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+        let _ = std.sync.Shared.release_mutex<FlowStore>(wstore)
+        let _ = std.sync.Shared.release_mutex<FlowStore>(store2)
+    }
 }

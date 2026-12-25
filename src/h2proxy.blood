@@ -929,6 +929,18 @@ priv fn h2_process_stream(
         request_line: "${method} ${target} HTTP/2",
         kind: "http",
     }
+    if !secured && !auth_proxy_ok(ctx.store, hdrs0) {
+        let msg: str = "proxy authentication required"
+        let body: Vec<u8> = std.bytes.of_str("${msg}\n")
+        let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 407u16, "Content-Type: text/plain\r\nProxy-Authenticate: Basic realm=\"bloodprxy\"\r\n", body)
+        flow.status = 407u16
+        flow.resp_headers = "Proxy-Authenticate: Basic realm=\"bloodprxy\""
+        flow.resp_body = "${msg}\n"
+        flow.resp_body_len = flow.resp_body.len
+        flow.error = msg
+        let _ = finish_flow(ctx, flow)
+        return (s1, pump.stop)
+    }
     if h2_connect_marker(hdrs0) is Option.Some { value: marker } {
         let clean_hdrs: str = h2_headers_without_connect_marker(hdrs0)
         flow.method = "CONNECT"
@@ -1405,7 +1417,7 @@ priv fn h2_up_request_headers(method: str, scheme: str, authority: str, target: 
         if colon == 0u64 { continue }
         let raw_name: str = trimmed[0..colon].trim()
         let name: str = std.text.lower(raw_name)
-        if name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade" || name == "te" || name == "trailer" || name == "host" || name == "content-length" { continue }
+        if name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "proxy-authorization" || name == "transfer-encoding" || name == "upgrade" || name == "te" || name == "trailer" || name == "host" || name == "content-length" { continue }
         let value: str = trimmed[colon + 1u64..trimmed.len()].trim()
         fields.push(h2_field(name, value))
     }
@@ -1912,10 +1924,11 @@ priv fn h2_tunnel_event(
     move upstream: BufRead,
     mut flow: Flow,
     is_ws: bool,
+    ctx: ProxyCtx,
     mut cbuf: std.bytes.Bytes,
     mut ubuf: std.bytes.Bytes,
     mut ws_frames: u64,
-) -> (H2Session, BufRead, bool) needs { std.sys.Net } {
+) -> (H2Session, BufRead, bool) needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
     match event {
         http.H2StreamEvent.Headers { stream, headers, end_stream } => {
             if stream == sid {
@@ -1931,14 +1944,27 @@ priv fn h2_tunnel_event(
                 let n: u64 = bytes.len()
                 let s2: H2Session = s.release_capacity(sid, n)
                 flow.req_body_len += n
-                if is_ws { ws_feed("client", mut cbuf, bytes, mut flow.resp_body, mut ws_frames) }
-                let (up2, wf) = upstream.write(bytes)
-                match wf {
-                    IoFlow.Error { message } => {
-                        flow.error = message
-                        (s2, up2, false)
+                if is_ws {
+                    let wr: WsFeedOut = ws_intercept_feed(true, bytes.view_of(), mut cbuf, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut ws_frames)
+                    let fwd: Vec<u8> = wr.forward
+                    if fwd.len() == 0u64 { return (s2, upstream, true) }
+                    let (up2, wf) = upstream.write(fwd.view_of())
+                    match wf {
+                        IoFlow.Error { message } => {
+                            flow.error = message
+                            (s2, up2, false)
+                        }
+                        _ => (s2, up2, true),
                     }
-                    _ => (s2, up2, true),
+                } else {
+                    let (up2, wf) = upstream.write(bytes)
+                    match wf {
+                        IoFlow.Error { message } => {
+                            flow.error = message
+                            (s2, up2, false)
+                        }
+                        _ => (s2, up2, true),
+                    }
                 }
             } else {
                 let ev: http.H2StreamEvent = http.H2StreamEvent.Data { stream: stream, bytes: bytes, end_stream: end_stream }
@@ -1981,7 +2007,7 @@ priv fn h2_tunnel_relay(
     is_ws: bool,
     ctx: ProxyCtx,
     mut flow: Flow,
-) -> (H2Session, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+) -> (H2Session, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let cfd: i32 = s.fd()
     let ufd: i32 = upstream.fd()
     let poller_opt: Option<std.sys.Poller> = try {
@@ -2016,7 +2042,7 @@ priv fn h2_tunnel_relay(
                     let (s2, out) = ss.read_event()
                     match out {
                         H2EventOut.Event { event: ev } => {
-                            let (s3, up2, keep) = h2_tunnel_event(s2, mut pending, mut ready, cap, sid, ev, up, mut flow, is_ws, mut cb, mut ub, mut wframes)
+                            let (s3, up2, keep) = h2_tunnel_event(s2, mut pending, mut ready, cap, sid, ev, up, mut flow, is_ws, ctx, mut cb, mut ub, mut wframes)
                             continue(s3, up2, keep, false, cb, ub, wframes)
                         }
                         H2EventOut.Progress => continue(s2, up, true, false, cb, ub, wframes),
@@ -2044,7 +2070,7 @@ priv fn h2_tunnel_relay(
                     let (s2, out) = ss.read_event()
                     match out {
                         H2EventOut.Event { event: ev } => {
-                            let (s3, up2, keep) = h2_tunnel_event(s2, mut pending, mut ready, cap, sid, ev, up, mut flow, is_ws, mut cb, mut ub, mut wframes)
+                            let (s3, up2, keep) = h2_tunnel_event(s2, mut pending, mut ready, cap, sid, ev, up, mut flow, is_ws, ctx, mut cb, mut ub, mut wframes)
                             continue(s3, up2, keep, false, cb, ub, wframes)
                         }
                         H2EventOut.Progress => continue(s2, up, true, false, cb, ub, wframes),
@@ -2060,7 +2086,19 @@ priv fn h2_tunnel_relay(
                         IoFlow.Data { bytes } => {
                             let n2: u64 = bytes.len()
                             flow.resp_body_len += n2
-                            if is_ws { ws_feed("server", mut ub, bytes, mut flow.resp_body, mut wframes) }
+                            if is_ws {
+                                let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut wframes)
+                                let fwd: Vec<u8> = wr.forward
+                                if fwd.len() == 0u64 {
+                                    continue(ss, up2, true, false, cb, ub, wframes)
+                                }
+                                let (s2, ok) = ss.send_data(sid, fwd.view_of(), false)
+                                if !ok {
+                                    flow.error = "client write failed"
+                                    continue(s2, up2, false, false, cb, ub, wframes)
+                                }
+                                continue(s2, up2, true, false, cb, ub, wframes)
+                            }
                             let (s2, ok) = ss.send_data(sid, bytes, false)
                             if !ok {
                                 flow.error = "client write failed"
