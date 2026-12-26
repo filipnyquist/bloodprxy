@@ -379,7 +379,6 @@ pub fn main() -> u8 {
         std.sys.Poll.Live,
         std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
-        std.sys.Unix.Live,
     } {
         run_cli(std.os.args())
     }
