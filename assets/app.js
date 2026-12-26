@@ -368,16 +368,44 @@ async function renderRepeater(view, top) {
 async function renderRules(view, top) {
   top.replaceChildren(el('span', { class: 'chip accent' }, 'REWRITE RULES'));
   S.rules = await api('/api/rules').catch(() => ({ rules: [] }));
+  let editingId = 0;
+  let editingEnabled = true;
+  const g = (id) => (document.getElementById(id)?.value || '');
+  const formTitle = el('h2', {}, 'New rule');
+  const saveBtn = el('button', { class: 'btn primary', on: { click: () => make() } }, 'Create rule');
   const make = async () => {
-    const g = (id) => (document.getElementById(id)?.value || '');
     const body = {
       name: g('r-name'), phase: g('r-phase'), action: g('r-action'), match_host: g('r-host'), match_method: g('r-method'), match_path: g('r-path'),
-      header_name: g('r-hname'), header_value: g('r-hval'), find: g('r-find'), replace: g('r-replace'), status: Number(g('r-status')) || 0, enabled: true,
+      header_name: g('r-hname'), header_value: g('r-hval'), find: g('r-find'), replace: g('r-replace'), status: Number(g('r-status')) || 0,
+      enabled: editingId > 0 ? editingEnabled : true,
     };
-    try { await send('/api/rules', 'POST', body); toast('Rule created'); render(); } catch (e) { toast(e.message, true); }
+    try {
+      if (editingId > 0) { await send('/api/rules/' + editingId, 'PUT', body); toast('Rule updated'); }
+      else { await send('/api/rules', 'POST', body); toast('Rule created'); }
+      editingId = 0;
+      render();
+    } catch (e) { toast(e.message, true); }
   };
+  const resetForm = () => {
+    editingId = 0; editingEnabled = true;
+    for (const id of ['r-name', 'r-status', 'r-host', 'r-method', 'r-path', 'r-hname', 'r-hval', 'r-find', 'r-replace']) {
+      const input = document.getElementById(id); if (input) input.value = '';
+    }
+    document.getElementById('r-phase').value = 'request'; document.getElementById('r-action').value = 'block';
+    formTitle.textContent = 'New rule'; saveBtn.textContent = 'Create rule';
+  };
+  const editRule = (r) => {
+    editingId = r.id; editingEnabled = r.enabled !== false;
+    const set = (id, v) => { const input = document.getElementById(id); if (input) input.value = v ?? ''; };
+    set('r-name', r.name); set('r-phase', r.phase || 'request'); set('r-action', r.action || 'block'); set('r-status', r.status || '');
+    set('r-host', r.match_host); set('r-method', r.match_method); set('r-path', r.match_path);
+    set('r-hname', r.header_name); set('r-hval', r.header_value); set('r-find', r.find); set('r-replace', r.replace);
+    formTitle.textContent = 'Edit rule #' + r.id; saveBtn.textContent = 'Save rule';
+    form.scrollIntoView({ block: 'nearest' });
+  };
+  const cancelBtn = el('button', { class: 'btn', on: { click: resetForm } }, 'Reset');
   const form = el('div', { class: 'card pad', style: { marginBottom: '14px' } },
-    el('h2', {}, 'New rule'),
+    formTitle,
     el('div', { class: 'form-grid' },
       el('label', {}, 'Name', el('input', { id: 'r-name', placeholder: 'block analytics' })),
       el('label', {}, 'Phase', el('select', { id: 'r-phase' }, el('option', { value: 'request' }, 'request'), el('option', { value: 'response' }, 'response'))),
@@ -390,7 +418,8 @@ async function renderRules(view, top) {
       el('label', {}, 'Header value', el('input', { id: 'r-hval', placeholder: 'bloodprxy' })),
       el('label', {}, 'Find', el('input', { id: 'r-find', placeholder: 'old' })),
       el('label', {}, 'Replace', el('input', { id: 'r-replace', placeholder: 'new' })),
-      el('label', {}, ' ', el('button', { class: 'btn primary', on: { click: make } }, 'Create rule'))),
+      el('label', {}, ' ', saveBtn),
+      el('label', {}, ' ', cancelBtn)),
   );
   view.replaceChildren(form);
   const rules = (S.rules && S.rules.rules) || [];
@@ -408,6 +437,7 @@ async function renderRules(view, top) {
       el('div', { class: 'item-top' },
         el('div', { class: 'row' }, badge(r.phase), el('strong', {}, r.name || ('rule #' + r.id)), el('span', { class: 'mono muted' }, r.action), el('span', { class: 'chip' + (r.enabled === false ? '' : ' ok') }, r.enabled === false ? 'disabled' : 'enabled'), el('span', { class: 'mono faint' }, [r.match_host, r.match_method, r.match_path].filter(Boolean).join(' · ') || 'all traffic')),
         el('div', { class: 'row' },
+          el('button', { class: 'btn sm', on: { click: () => editRule(r) } }, 'Edit'),
           el('button', { class: 'btn sm', on: { click: toggle } }, r.enabled === false ? 'Enable' : 'Disable'),
           el('button', { class: 'btn danger sm', on: { click: async () => { try { await send('/api/rules/' + r.id, 'DELETE'); toast('Rule deleted'); render(); } catch (e) { toast(e.message, true); } } } }, 'Delete'))),
       el('div', { class: 'mono faint' }, r.action === 'set_header' ? r.header_name + ': ' + r.header_value : r.action === 'remove_header' ? 'remove ' + r.header_name : r.action === 'block' ? 'status ' + (r.status || 403) : r.action === 'set_status' ? 'status ' + r.status : (r.find ? r.find + ' → ' + r.replace : JSON.stringify(r.replace).slice(0, 120))),
