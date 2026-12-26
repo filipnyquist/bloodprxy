@@ -66,7 +66,12 @@ pub fn h1_pool_take(move pool: Vec<H1PoolConn>, host: str, port: u16, scheme: st
     ) {
         match std.Vec.try_pop<H1PoolConn>(mut rem) {
             Option.Some { value: conn } => {
-                let matches: bool = conn.host == host && conn.port == port && conn.scheme == scheme && !(conn.br.has_buffered() || fd_readable(conn.br.fd()))
+                if conn.br.has_buffered() || fd_readable(conn.br.fd()) {
+                    let H1PoolConn { br, host: _, port: _, scheme: _ } = move conn
+                    br.close()
+                    continue(rem, kept, found, got)
+                }
+                let matches: bool = conn.host == host && conn.port == port && conn.scheme == scheme
                 if matches && !got {
                     let f2: Vec<H1PoolConn> = found
                     std.Vec.push_linear<H1PoolConn>(mut f2, move conn)
