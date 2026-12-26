@@ -1246,6 +1246,18 @@ pub fn ensure_chunked_header(headers: str) -> str {
 }
 
 
+/// H2 concurrent fast path accepts request-phase rules (the complete request is buffered before
+/// dispatch) but falls back to the sequential path for response rules and interception.
+pub fn store_h2_fast_enabled(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        if st.intercept.enabled { return false }
+        for r in st.rules {
+            if r.phase == "response" { return false }
+        }
+        true
+    })
+}
+
 pub fn store_fast_path_enabled(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> bool {
     std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
         st.rules.len() == 0u64 && !st.intercept.enabled

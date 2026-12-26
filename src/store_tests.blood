@@ -191,3 +191,17 @@ test "rules, scope, and intercept toggles persist through state.json" {
         let _ = std.sync.Shared.release_mutex<FlowStore>(store2)
     }
 }
+
+test "H2 fast path allows request rules and falls back for response rules or interception" {
+    let store = store_new("", "", "", "", 1u64)
+    assert store_h2_fast_enabled(store)
+    let _r1: u64 = store_add_rule(store, Rule { name: "req", phase: "request", action: "set_header", header_name: "X-A", header_value: "1" })
+    assert store_h2_fast_enabled(store)
+    let _r2: u64 = store_add_rule(store, Rule { name: "resp", phase: "response", action: "block" })
+    assert !store_h2_fast_enabled(store)
+    let _del: bool = store_delete_rule(store, 2u64)
+    assert store_h2_fast_enabled(store)
+    store_flags_set_ex(store, true, true, false, false, false)
+    assert !store_h2_fast_enabled(store)
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}

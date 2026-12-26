@@ -1244,7 +1244,6 @@ pub fn handle_h2_connection(
     cfg.max_streams = 128u32
     cfg.max_body = BUFFER_BODY_CAP
     let scheme_hint: str = if secured { "https" } else { "http" }
-    let fast: bool = store_fast_path_enabled(ctx.store)
     let pending: Vec<H2Pending> = []
     let ready: Vec<u32> = []
     let session0: H2Session = H2Session.open(client, cfg)
@@ -1277,7 +1276,7 @@ pub fn handle_h2_connection(
                 match h2_take_pending(mut pending, sid) {
                     Option.Some { value: item } => {
                         let marker: bool = h2_connect_marker(item.headers) is Option.Some { .. }
-                        if !fast || marker {
+                        if marker || !store_h2_fast_enabled(ctx.store) {
                             let (d2, stop2) = h2_process_stream(ds, mut pending, mut ready, BUFFER_BODY_CAP, sid, move item, ctx, scheme_hint, host_hint, port_hint, secured)
                             continue(d2, acts, pl, h1pl, stop2)
                         }
@@ -3845,13 +3844,39 @@ priv fn h2_start_fast(
         return (s1, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: pump.stop })
     }
     let body: Vec<u8> = move item.body
+    let hdrs: str = hdrs0.clone()
+    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host.clone(), method.clone(), target.clone())
+    if req_rules.len() > 0u64 {
+        let body_text: str = std.text.from_utf8_lossy(body.view_of())
+        let out: RuleOutcome = apply_rules(req_rules, hdrs.clone(), body_text, 0u16)
+        if out.blocked {
+            let resp_body: Vec<u8> = std.bytes.of_str(out.body)
+            let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, out.status, "Content-Type: text/plain\r\n", resp_body)
+            flow.status = out.status
+            flow.resp_headers = "Content-Type: text/plain"
+            flow.resp_body = "blocked by bloodprxy rule\n"
+            flow.resp_body_len = flow.resp_body.len
+            flow.error = "blocked by rule ${out.matched}"
+            flow.matched_rule = out.matched.clone()
+            let _ = finish_flow(ctx, flow)
+            return (s1, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: pump.stop })
+        }
+        hdrs = out.headers.clone()
+        body = std.bytes.of_str(out.body.clone())
+        flow.req_headers = hdrs.clone()
+        flow.req_body = out.body.clone()
+        flow.req_body_len = body.len()
+        flow.req_truncated = false
+        flow.req_content_type = header_lookup(hdrs.clone(), "content-type") ?? ""
+        flow.matched_rule = out.matched.clone()
+    }
     let h1pool1: Vec<H1PoolConn> = h1pool
     let h1take: H1PoolTake = h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone())
     match h1take {
         H1PoolTake.Conn { conn } => {
             let H1PoolConn { br: pbr, host: _, port: _, scheme: _ } = move conn
-            let host_header: str = header_lookup(hdrs0.clone(), "host") ?? authority.clone()
-            let upstream_bytes: Vec<u8> = build_upstream_request_keepalive(method.clone(), target.clone(), host_header, hdrs0.clone(), body.view_of())
+            let host_header: str = header_lookup(hdrs.clone(), "host") ?? authority.clone()
+            let upstream_bytes: Vec<u8> = build_upstream_request_keepalive(method.clone(), target.clone(), host_header, hdrs.clone(), body.view_of())
             let (upstream, wf) = pbr.write(upstream_bytes.view_of())
             match wf {
                 IoFlow.Error { message } => {
@@ -3886,7 +3911,7 @@ priv fn h2_start_fast(
             let H2IdleConn { session, host: ph, port: pp, scheme: ps } = move conn
             let streams: Vec<H2PoolStream> = []
             let st0: H2UpState = H2UpState {}
-            let (up1, uid, st1, ok) = h2_up_send_request(session, method.clone(), scheme.clone(), authority.clone(), target.clone(), hdrs0.clone(), body.view_of(), BUFFER_BODY_CAP, move st0)
+            let (up1, uid, st1, ok) = h2_up_send_request(session, method.clone(), scheme.clone(), authority.clone(), target.clone(), hdrs.clone(), body.view_of(), BUFFER_BODY_CAP, move st0)
             if !ok || st1.error.len > 0u64 || uid == 0u32 {
                 up1.close()
                 let err: str = if st1.error.len > 0u64 { st1.error.clone() } else { "upstream HTTP/2 request failed" }
@@ -3921,7 +3946,7 @@ priv fn h2_start_fast(
                         ucfg.max_body = BUFFER_BODY_CAP
                         let up0: H2Session = H2Session.open_client(upstream, ucfg)
                         let st0: H2UpState = H2UpState {}
-                        let (up1, uid, st1, ok) = h2_up_send_request(up0, method.clone(), scheme.clone(), authority.clone(), target.clone(), hdrs0.clone(), body.view_of(), BUFFER_BODY_CAP, move st0)
+                        let (up1, uid, st1, ok) = h2_up_send_request(up0, method.clone(), scheme.clone(), authority.clone(), target.clone(), hdrs.clone(), body.view_of(), BUFFER_BODY_CAP, move st0)
                         if !ok || st1.error.len > 0u64 || uid == 0u32 {
                             up1.close()
                             let err: str = if st1.error.len > 0u64 { st1.error.clone() } else { "upstream HTTP/2 request failed" }
@@ -3938,8 +3963,8 @@ priv fn h2_start_fast(
                         std.Vec.push_linear<H2PoolConn>(mut p, move conn)
                         return (s, H2StartOut.Pool { pool: p, h1pool: h1pool1 })
                     }
-                    let host_header: str = header_lookup(hdrs0.clone(), "host") ?? authority.clone()
-                    let upstream_bytes: Vec<u8> = build_upstream_request_keepalive(method.clone(), target.clone(), host_header, hdrs0.clone(), body.view_of())
+                    let host_header: str = header_lookup(hdrs.clone(), "host") ?? authority.clone()
+                    let upstream_bytes: Vec<u8> = build_upstream_request_keepalive(method.clone(), target.clone(), host_header, hdrs.clone(), body.view_of())
                     let (upstream, wf) = upstream.write(upstream_bytes.view_of())
                     match wf {
                         IoFlow.Error { message } => {
