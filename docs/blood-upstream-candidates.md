@@ -181,3 +181,26 @@ shareable `Net` service.
 **Tests:** a test that calls a helper needing `std.sys.Unix` from `std.tasks.par_map` with
 `PoolTasks`, creates a socketpair, and round-trips bytes; plus `blood check` on a package using
 `std.sys.Unix.pair()` in parallel workers without an `ffi` declaration.
+
+
+## Candidate 11 — `pkg/http/h2`: `H2Conn` cannot adopt an HTTP/1.1 `Upgrade: h2c` stream 1
+
+**Where:** `pkg/http/h2/send.blood` (`H2Conn.open_stream`) and `pkg/http/h2/recv.blood`.
+
+**Problem:** An h2c client or server must treat the HTTP/1.1 request sent before `101 Switching
+Protocols` as HTTP/2 stream 1, already half-closed on the request side. `H2Conn` has no API to
+seed a connection with stream 1: `open_stream` always emits HEADERS (and as a client increments
+`last_request`), while a server needs an incoming request stream before it can send response
+HEADERS. `bloodprxy` works around this by calling `H2Conn.open_stream` to register stream 1 and
+then truncating the emitted HEADERS bytes (`H2Session.open_client_h2c_upgrade`); that only works
+because the current HPACK encoder is stateless, and it cannot represent an adopted server stream
+without a synthetic inbound HEADERS frame.
+
+**Suggested API:** `H2Conn.adopt_client_stream(c, id, meta, outgoing)` / a
+`H2Conn.adopt_server_request(id, fields)` helper that registers stream 1 with the proper meta and
+half-closed state without emitting or consuming a HEADERS frame, plus a clean way to obtain the
+client SETTINGS payload for the `HTTP2-Settings` header.
+
+**Tests:** loopback h2c upgrade where request/response bytes on stream 1 are exchanged without
+HTTP/2 HEADERS for the upgraded request, followed by a second stream 3 request on the upgraded
+connection.

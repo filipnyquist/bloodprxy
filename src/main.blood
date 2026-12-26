@@ -1,6 +1,6 @@
 namespace bloodprxy
 
-const PROXY_USAGE: str = "Usage: bloodprxy proxy [OPTIONS]\n\n  --data-dir DIR                 data directory (default .bloodprxy)\n  --proxy-addr IP:PORT           proxy listener (default 127.0.0.1:8080)\n  --admin-addr IP:PORT           admin/UI/MCP listener (default 127.0.0.1:8081)\n  --upstream-ca PEM              extra/replacement upstream trust roots\n  --clickhouse URL               enable ClickHouse export\n  --workers N                    worker count 4..64 (default 20)\n  --h1-handlers N                HTTP/1.1 handler slots per proxy worker 1..128 (default 8)\n  --proxy-auth USER:PASS         require Basic auth on the proxy listener\n  --admin-auth USER:PASS         require Basic auth on admin/UI/MCP\n  --upstream-proxy URL           tunnel upstream traffic via an HTTP proxy (CONNECT)\n  -h, --help                     show this help\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR,\n             BLOODPROXY_CLICKHOUSE_URL, BLOODPROXY_UPSTREAM_CA, BLOODPROXY_AUTH,\n             BLOODPROXY_ADMIN_AUTH, BLOODPROXY_UPSTREAM_PROXY, BLOODPROXY_H1_HANDLERS\n"
+const PROXY_USAGE: str = "Usage: bloodprxy proxy [OPTIONS]\n\n  --data-dir DIR                 data directory (default .bloodprxy)\n  --proxy-addr IP:PORT           proxy listener (default 127.0.0.1:8080)\n  --admin-addr IP:PORT           admin/UI/MCP listener (default 127.0.0.1:8081)\n  --upstream-ca PEM              extra/replacement upstream trust roots\n  --clickhouse URL               enable ClickHouse export\n  --workers N                    worker count 4..64 (default 20)\n  --h1-handlers N                HTTP/1.1 handler slots per proxy worker 1..128 (default 8)\n  --proxy-auth USER:PASS         require Basic auth on the proxy listener\n  --admin-auth USER:PASS         require Basic auth on admin/UI/MCP\n  --upstream-proxy URL           tunnel upstream traffic via an HTTP proxy (CONNECT)\n  --upstream-h2c                 negotiate HTTP/2 h2c with plain HTTP origins\n  -h, --help                     show this help\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR,\n             BLOODPROXY_CLICKHOUSE_URL, BLOODPROXY_UPSTREAM_CA, BLOODPROXY_AUTH,\n             BLOODPROXY_ADMIN_AUTH, BLOODPROXY_UPSTREAM_PROXY, BLOODPROXY_H1_HANDLERS,\n             BLOODPROXY_UPSTREAM_H2C\n"
 
 const MCP_USAGE: str = "Usage: bloodprxy mcp-stdio [--admin-addr IP:PORT] [--admin-auth USER:PASS]\n\nEnvironment: BLOODPROXY_ADMIN_ADDR, BLOODPROXY_ADMIN_AUTH\n"
 
@@ -191,6 +191,14 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let proxy_auth: str = std.sys.Env.var_non_empty("BLOODPROXY_AUTH") ?? ""
     let admin_auth: str = std.sys.Env.var_non_empty("BLOODPROXY_ADMIN_AUTH") ?? ""
     let upstream_proxy: str = std.sys.Env.var_non_empty("BLOODPROXY_UPSTREAM_PROXY") ?? ""
+    let h2c_env: Option<str> = std.sys.Env.var_non_empty("BLOODPROXY_UPSTREAM_H2C")
+    let upstream_h2c: bool = match h2c_env {
+        Option.Some { value: hv } => {
+            let lv: str = std.text.lower(hv.trim())
+            lv == "1" || lv == "true" || lv == "yes" || lv == "on"
+        }
+        Option.None => false,
+    }
     let h1_env: Option<str> = std.sys.Env.var_non_empty("BLOODPROXY_H1_HANDLERS")
     let h1_handlers: u64 = match h1_env {
         Option.Some { value: raw } => cli_parse_h1_handlers("BLOODPROXY_H1_HANDLERS", raw.clone())?,
@@ -228,6 +236,9 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
         } else if flag == "--upstream-proxy" && i + 1u64 < args.len() {
             upstream_proxy = args[i + 1u64].clone()
             i += 2u64
+        } else if flag == "--upstream-h2c" {
+            upstream_h2c = true
+            i += 1u64
         } else if flag == "--h1-handlers" && i + 1u64 < args.len() {
             h1_handlers = cli_parse_h1_handlers("--h1-handlers", args[i + 1u64].clone())?
             i += 2u64
@@ -291,6 +302,9 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     if upstream_proxy.len > 0u64 {
         cli_write("Upstream proxy: ${redact_url_credentials(upstream_proxy)}\n")?
     }
+    if upstream_h2c {
+        cli_write("Upstream h2c: enabled (plain HTTP origins)\n")?
+    }
     let store: std.sync.Shared<std.sync.Mutex<FlowStore>> = store_new(proxy_addr.clone(), admin_addr.clone(), data_dir.clone(), log_path.clone(), started)
     store_set_auth(store, proxy_auth.clone(), admin_auth.clone())
     let _restored: u64 = store_load_flow_log(store, log_path.clone())
@@ -307,7 +321,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let h2_req_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
     let h2_pool_sink: std.sync.Sink<H2GPoolReq> = h2_req_ch.sink()
     let h2_pool_sh: std.sync.Shared<std.sync.Mutex<H2GPoolClient>> = h2_gpool_client_new(move h2_pool_sink)
-    let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: data_dir.clone(), log_path: log_path, upstream_ca_path: upstream_ca.clone(), upstream_proxy: upstream_proxy.clone(), h1_pool: h1_pool_sh, h2_pool: h2_pool_sh }
+    let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: data_dir.clone(), log_path: log_path, upstream_ca_path: upstream_ca.clone(), upstream_proxy: upstream_proxy.clone(), upstream_h2c: upstream_h2c, h1_pool: h1_pool_sh, h2_pool: h2_pool_sh }
     scope {
         let h1_pool_task = fork { h1_pool_task(h1_req_ch) }
         let h2_pool_task = fork { h2_gpool_task(h2_req_ch) }

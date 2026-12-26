@@ -1683,6 +1683,287 @@ priv fn h2_up_pump(
     }
 }
 
+priv fn h2c_settings_header_value(cfg: http.H2Config) -> str {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _conn: http.H2Conn = http.H2Conn.open(http.H2Role.Client, cfg, mut tmp)
+    let total: u64 = tmp.len()
+    if total < 33u64 { return "" }
+    if tmp.byte(27u64) != 4u8 { return "" }
+    let plen: u64 = (tmp.byte(24u64).to_u64() << 16u64) | (tmp.byte(25u64).to_u64() << 8u64) | tmp.byte(26u64).to_u64()
+    if 33u64 + plen > total { return "" }
+    std.enc.base64_str(tmp.view_range(33u64, 33u64 + plen), std.enc.Base64.UrlNoPad)
+}
+
+priv fn h2c_h1_upgrade_request(method: str, target: str, host_header: str, headers: str, settings_b64: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(method)
+    out.push_str(" ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\n")
+    let saw_host: bool = false
+    for line in headers.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name: str = std.text.lower(trimmed[0..colon].trim())
+        if name == "host" {
+            saw_host = true
+            out.push_str(trimmed)
+            out.push_str("\r\n")
+            continue
+        }
+        if name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "proxy-authorization" || name == "transfer-encoding" || name == "content-length" || name == "upgrade" || name == "http2-settings" || name == "te" || name == "trailer" { continue }
+        out.push_str(trimmed)
+        out.push_str("\r\n")
+    }
+    if !saw_host {
+        out.push_str("Host: ")
+        out.push_str(host_header)
+        out.push_str("\r\n")
+    }
+    out.push_str("Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: ")
+    out.push_str(settings_b64)
+    out.push_str("\r\n\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn h2c_adopt_upgrade_session(
+    move br: BufRead,
+    cfg: http.H2Config,
+    method: str,
+    scheme: str,
+    authority: str,
+    target: str,
+    headers: str,
+) -> (H2Session, u32, bool) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let conn: http.H2Conn = http.H2Conn.open(http.H2Role.Client, cfg, mut out)
+    let base_len: u64 = out.len()
+    let fields: Vec<http.H2Field> = h2_up_request_headers(method, scheme, authority, target, headers, 0u64)
+    let rec: Result<u32, http.H2Error> = try {
+        Result.Ok(conn.open_stream(move fields, true, mut out)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match rec {
+        Result.Ok { value: id } => {
+            if id != 1u32 {
+                let s: H2Session = H2Session { client: br, conn: conn, input: std.bytes.Bytes.new(), at: 0u64, out: out, broken: "h2c upgrade stream id mismatch", eof: false, shim: H2Shim.new(false) }
+                return (s, 0u32, false)
+            }
+            out.truncate(base_len)
+            let s: H2Session = H2Session { client: br, conn: conn, input: std.bytes.Bytes.new(), at: 0u64, out: out, broken: "", eof: false, shim: H2Shim.new(false) }
+            (s, id, true)
+        }
+        Result.Err { error: e } => {
+            let s: H2Session = H2Session { client: br, conn: conn, input: std.bytes.Bytes.new(), at: 0u64, out: out, broken: std.text.show(e), eof: false, shim: H2Shim.new(false) }
+            (s, 0u32, false)
+        }
+    }
+}
+
+pub linear enum H2cH1Result {
+    Upgraded { session: H2Session, status: u16, headers: str, body: Vec<u8>, truncated: bool, error: str },
+    Declined { status: u16, headers: str, body: Vec<u8>, truncated: bool, error: str },
+    Failed { message: str },
+}
+
+priv fn h2_session_collect_h1_response(
+    move up: H2Session,
+    uid: u32,
+) -> (H2Session, u16, str, Vec<u8>, bool, str) needs { std.sys.Net } {
+    let result: (H2Session, u16, str, std.bytes.Bytes, u64, bool, bool, str) = loop (
+        u: H2Session = up,
+        status: u16 = 0u16,
+        headers: str = "",
+        body: std.bytes.Bytes = std.bytes.Bytes.new(),
+        total: u64 = 0u64,
+        truncated: bool = false,
+        done: bool = false,
+        err: str = "",
+    ) {
+        if done { break (u, status, headers, body, total, truncated, done, err.clone()) }
+        let (u2, out) = u.read_event()
+        match out {
+            H2EventOut.Event { event } => {
+                match event {
+                    http.H2StreamEvent.Headers { stream, headers: hf, end_stream } => {
+                        if stream != uid { continue(u2, status, headers, body, total, truncated, done, err) }
+                        match h2_response_status_text(hf) {
+                            Option.Some { value: (st, htxt) } => {
+                                status = st
+                                headers = htxt.clone()
+                                if end_stream { done = true }
+                                continue(u2, status, headers, body, total, truncated, done, err)
+                            }
+                            Option.None => {
+                                done = true
+                                err = "malformed upstream HTTP/2 response headers"
+                                continue(u2, status, headers, body, total, truncated, done, err)
+                            }
+                        }
+                    }
+                    http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        let n: u64 = bytes.len()
+                        if stream == uid {
+                            if total + n > BUFFER_BODY_CAP {
+                                truncated = true
+                                err = "upstream HTTP/2 response body exceeds buffered cap"
+                                done = true
+                            } else {
+                                body.push_bytes(bytes)
+                                total += n
+                            }
+                            if end_stream { done = true }
+                        }
+                        let u3: H2Session = u2.release_capacity(stream, n)
+                        continue(u3, status, headers, body, total, truncated, done, err)
+                    }
+                    http.H2StreamEvent.Trailers { stream, trailers: _ } => {
+                        if stream == uid { done = true }
+                        continue(u2, status, headers, body, total, truncated, done, err)
+                    }
+                    http.H2StreamEvent.Reset { stream, code: _ } => {
+                        if stream == uid {
+                            done = true
+                            err = "upstream reset HTTP/2 stream"
+                        }
+                        continue(u2, status, headers, body, total, truncated, done, err)
+                    }
+                    http.H2StreamEvent.GoAway { last: _, code: _ } => {
+                        if !done {
+                            done = true
+                            err = "upstream sent GOAWAY"
+                        }
+                        continue(u2, status, headers, body, total, truncated, done, err)
+                    }
+                    http.H2StreamEvent.Informational { stream: _, headers: _ } => {
+                        continue(u2, status, headers, body, total, truncated, done, err)
+                    }
+                }
+            }
+            H2EventOut.Progress => continue(u2, status, headers, body, total, truncated, done, err),
+            H2EventOut.Eof => {
+                if !done {
+                    done = true
+                    err = "upstream closed HTTP/2 connection"
+                }
+                continue(u2, status, headers, body, total, truncated, done, err)
+            }
+            H2EventOut.Error { message } => {
+                if !done {
+                    done = true
+                    err = message.clone()
+                }
+                continue(u2, status, headers, body, total, truncated, done, err)
+            }
+        }
+    }
+    let (u_end, st, hdrs, body, _total, tr, _done, err) = result
+    (u_end, st, hdrs, std.bytes.Bytes.into_vec(move body), tr, err)
+}
+
+pub fn h2c_upstream_h1_exchange(
+    ctx: ProxyCtx,
+    host: str,
+    port: u16,
+    scheme: str,
+    method: str,
+    target: str,
+    headers: str,
+    body: Vec<u8>,
+) -> H2cH1Result needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    if body.len() > 0u64 {
+        return H2cH1Result.Failed { message: "h2c upstream exchange requires an empty request body" }
+    }
+    let authority: str = host_for_header(host.clone(), port)
+    let gtake: H2IdleTake = h2_gpool_acquire(ctx.h2_pool, host.clone(), port, scheme.clone())
+    match gtake {
+        H2IdleTake.Conn { conn } => {
+            let H2IdleConn { session, host: _, port: _, scheme: _ } = move conn
+            let fields: Vec<http.H2Field> = h2_up_request_headers(method, scheme, authority, target, headers, 0u64)
+            let (up1, uid, ok) = session.open_stream(move fields, true)
+            if !ok || uid == 0u32 {
+                up1.close()
+                return H2cH1Result.Failed { message: "upstream HTTP/2 open_stream failed" }
+            }
+            let (up2, status, rheaders, rbody, rtr, err) = h2_session_collect_h1_response(up1, uid)
+            if err.len > 0u64 {
+                up2.close()
+                return H2cH1Result.Failed { message: err }
+            }
+            return H2cH1Result.Upgraded { session: up2, status: status, headers: rheaders, body: rbody, truncated: rtr, error: "" }
+        }
+        H2IdleTake.Empty => {
+            let opened: UpstreamResult = open_upstream_h2_capable(host.clone(), port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy)
+            match opened {
+                UpstreamResult.Failed { message } => {
+                    return H2cH1Result.Failed { message: "upstream error: ${message}" }
+                }
+                UpstreamResult.Open { br: upstream } => {
+                    let ucfg: http.H2Config = http.H2Config.streaming()
+                    ucfg.max_body = BUFFER_BODY_CAP
+                    let settings_b64: str = h2c_settings_header_value(ucfg)
+                    let host_header: str = header_lookup(headers.clone(), "host") ?? authority.clone()
+                    let up_req: Vec<u8> = h2c_h1_upgrade_request(method.clone(), target.clone(), host_header, headers.clone(), settings_b64)
+                    let (up1, wf) = upstream.write(up_req.view_of())
+                    match wf {
+                        IoFlow.Error { message } => {
+                            up1.close()
+                            return H2cH1Result.Failed { message: "upstream write failed: ${message}" }
+                        }
+                        IoFlow.Eof => {
+                            up1.close()
+                            return H2cH1Result.Failed { message: "upstream closed during h2c upgrade" }
+                        }
+                        _ => (),
+                    }
+                    let is_head: bool = method == "HEAD"
+                    let (up2, rr) = read_response_head(up1, is_head)
+                    match rr {
+                        RespRead.Eof => {
+                            up2.close()
+                            return H2cH1Result.Failed { message: "upstream closed during h2c upgrade" }
+                        }
+                        RespRead.Error { message } => {
+                            up2.close()
+                            return H2cH1Result.Failed { message: "upstream h2c upgrade response error: ${message}" }
+                        }
+                        RespRead.Ok { head: rh, raw: _ } => {
+                            let upg: str = std.text.lower(header_lookup(rh.headers.clone(), "upgrade") ?? "")
+                            if rh.status == 101u16 && upg.contains("h2c") {
+                                let (up3, uid, adopted) = h2c_adopt_upgrade_session(up2, ucfg, method.clone(), scheme.clone(), authority.clone(), target.clone(), headers.clone())
+                                if !adopted {
+                                    up3.close()
+                                    return H2cH1Result.Failed { message: "upstream h2c upgrade failed" }
+                                }
+                                let up4: H2Session = up3.flush()
+                                let (up5, status, rheaders, rbody, rtr, err) = h2_session_collect_h1_response(up4, uid)
+                                if err.len > 0u64 {
+                                    up5.close()
+                                    return H2cH1Result.Failed { message: err }
+                                }
+                                return H2cH1Result.Upgraded { session: up5, status: status, headers: rheaders, body: rbody, truncated: rtr, error: "" }
+                            }
+                            let (up3, rb) = read_full_body(up2, rh.framing, BUFFER_BODY_CAP)
+                            up3.close()
+                            match rb {
+                                BodyOutcome.Ok { body: rbody, total: _, truncated } => {
+                                    return H2cH1Result.Declined { status: rh.status, headers: rh.headers, body: rbody, truncated: truncated, error: "" }
+                                }
+                                BodyOutcome.Error { message } => {
+                                    return H2cH1Result.Declined { status: rh.status, headers: rh.headers, body: Vec.new(), truncated: false, error: message }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv fn h2_up_request_headers(method: str, scheme: str, authority: str, target: str, headers: str, body_len: u64) -> Vec<http.H2Field> {
     let fields: Vec<http.H2Field> = []
     fields.push(h2_field(":method", method))
@@ -4670,6 +4951,71 @@ priv fn h2_start_fast_continue(
                     return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 502u16, "upstream error: ${message}", move flow, move pool1, move h1pool1)
                 }
                 UpstreamResult.Open { br: upstream } => {
+                    if scheme == "http" && ctx.upstream_h2c && body.len() == 0u64 {
+                        let ucfg: http.H2Config = http.H2Config.streaming()
+                        ucfg.max_body = BUFFER_BODY_CAP
+                        let settings_b64: str = h2c_settings_header_value(ucfg)
+                        let host_header: str = header_lookup(hdrs.clone(), "host") ?? authority.clone()
+                        let up_req: Vec<u8> = h2c_h1_upgrade_request(method.clone(), target.clone(), host_header, hdrs.clone(), settings_b64)
+                        let (up1, wf) = upstream.write(up_req.view_of())
+                        match wf {
+                            IoFlow.Error { message } => {
+                                up1.close()
+                                return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 502u16, "upstream write failed: ${message}", move flow, move pool1, move h1pool1)
+                            }
+                            IoFlow.Eof => {
+                                up1.close()
+                                return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 502u16, "upstream closed during h2c upgrade", move flow, move pool1, move h1pool1)
+                            }
+                            _ => (),
+                        }
+                        let (up2, rr) = read_response_head(up1, method == "HEAD")
+                        match rr {
+                            RespRead.Eof => {
+                                up2.close()
+                                return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 502u16, "upstream closed during h2c upgrade", move flow, move pool1, move h1pool1)
+                            }
+                            RespRead.Error { message } => {
+                                up2.close()
+                                return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 502u16, "upstream h2c upgrade response error: ${message}", move flow, move pool1, move h1pool1)
+                            }
+                            RespRead.Ok { head: rh, raw: resp_raw } => {
+                                let upg: str = std.text.lower(header_lookup(rh.headers.clone(), "upgrade") ?? "")
+                                if rh.status == 101u16 && upg.contains("h2c") {
+                                    let (up3, uid, adopted) = h2c_adopt_upgrade_session(up2, ucfg, method.clone(), scheme.clone(), authority.clone(), target.clone(), hdrs.clone())
+                                    if !adopted {
+                                        up3.close()
+                                        return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 502u16, "upstream h2c upgrade failed", move flow, move pool1, move h1pool1)
+                                    }
+                                    let up4: H2Session = up3.flush()
+                                    let mut_st: Vec<H2PoolStream> = []
+                                    let ps: H2PoolStream = H2PoolStream { uid: uid, did: sid, flow: flow, headers_sent: false }
+                                    mut_st.push(ps)
+                                    let conn2: H2PoolConn = H2PoolConn { session: up4, host: host.clone(), port: port, scheme: scheme.clone(), streams: mut_st }
+                                    let p2: Vec<H2PoolConn> = pool1
+                                    std.Vec.push_linear<H2PoolConn>(mut p2, move conn2)
+                                    return (s, H2StartOut.Pool { pool: p2, h1pool: h1pool1 })
+                                }
+                                let fallback: BufRead = up2.prepend(std.bytes.of_str(resp_raw).view_of())
+                                let a: H2Active = H2Active {
+                                    did: sid,
+                                    flow: flow,
+                                    upstream: H2UpLink.H1 { br: fallback },
+                                    phase: 1u8,
+                                    frame_kind: 0u8,
+                                    rem: 0u64,
+                                    dec: http.ChunkedDecoder.new(),
+                                    is_head: method == "HEAD",
+                                    host: host,
+                                    port: port,
+                                    scheme: scheme,
+                                    keep_alive: true,
+                                    wait_iid: 0u64,
+                                }
+                                return (s, H2StartOut.Active { active: a, pool: pool1, h1pool: h1pool1 })
+                            }
+                        }
+                    }
                     let up_is_h2: bool = match upstream.alpn() {
                         Option.Some { value } => value == "h2",
                         Option.None => false,

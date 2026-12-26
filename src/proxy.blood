@@ -9,6 +9,7 @@ pub struct ProxyCtx {
     pub log_path: str,
     pub upstream_ca_path: str,
     pub upstream_proxy: str = "",
+    pub upstream_h2c: bool = false,
     pub h1_pool: std.sync.Shared<std.sync.Mutex<H1PoolClient>>,
     pub h2_pool: std.sync.Shared<std.sync.Mutex<H2GPoolClient>>,
 }
@@ -1556,6 +1557,65 @@ priv fn exchange_transparent_keep(
         build_upstream_request_keepalive(method.clone(), target.clone(), host_header, hdrs.clone(), body.view_of())
     } else {
         build_raw_upstream_request(raw_head, method, target, host_header, host_present, raw_body.view_of())
+    }
+    if scheme == "http" && ctx.upstream_h2c && body.len() == 0u64 {
+        let result: H2cH1Result = h2c_upstream_h1_exchange(ctx, host.clone(), port, scheme.clone(), method.clone(), target.clone(), hdrs.clone(), body.clone())
+        match result {
+            H2cH1Result.Upgraded { session, status, headers: rh, body: rb, truncated, error } => {
+                flow.status = status
+                flow.resp_headers = rh.clone()
+                flow.resp_content_type = header_lookup(rh.clone(), "content-type") ?? ""
+                let cap_len: u64 = if rb.len() > CAPTURE_CAP { CAPTURE_CAP } else { rb.len() }
+                flow.resp_body = std.text.from_utf8_lossy(rb.view_of()[0..cap_len])
+                flow.resp_body_len = rb.len()
+                flow.resp_truncated = truncated || rb.len() > CAPTURE_CAP
+                if error.len > 0u64 { flow.error = error.clone() }
+                flow.kind = if headers_contain_type(rh.clone(), "text/event-stream") { "sse" } else { "http" }
+                let head_str: str = build_client_response_head(status, rh.clone(), rb.len())
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_str.len + rb.len())
+                out.push_str(head_str)
+                out.push_bytes(rb.view_of())
+                let (c2, wf) = client.write(out.view_of())
+                match wf {
+                    IoFlow.Error { message } => { flow.error = message },
+                    _ => (),
+                }
+                c2.close_graceful()
+                let _ = finish_flow(ctx, flow)
+                if error.len == 0u64 {
+                    h2_gpool_give(ctx.h2_pool, H2IdleConn { session: session, host: host.clone(), port: port, scheme: scheme.clone() })
+                } else {
+                    session.close()
+                }
+                return H1KeepOut.Closed
+            }
+            H2cH1Result.Declined { status, headers: rh, body: rb, truncated, error } => {
+                flow.status = status
+                flow.resp_headers = rh.clone()
+                flow.resp_content_type = header_lookup(rh.clone(), "content-type") ?? ""
+                let cap_len: u64 = if rb.len() > CAPTURE_CAP { CAPTURE_CAP } else { rb.len() }
+                flow.resp_body = std.text.from_utf8_lossy(rb.view_of()[0..cap_len])
+                flow.resp_body_len = rb.len()
+                flow.resp_truncated = truncated || rb.len() > CAPTURE_CAP
+                if error.len > 0u64 { flow.error = error.clone() }
+                flow.kind = if headers_contain_type(rh.clone(), "text/event-stream") { "sse" } else { "http" }
+                let head_str: str = build_client_response_head(status, rh.clone(), rb.len())
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head_str.len + rb.len())
+                out.push_str(head_str)
+                out.push_bytes(rb.view_of())
+                let (c2, wf) = client.write(out.view_of())
+                match wf {
+                    IoFlow.Error { message } => { flow.error = message },
+                    _ => (),
+                }
+                c2.close_graceful()
+                let _ = finish_flow(ctx, flow)
+                return H1KeepOut.Closed
+            }
+            H2cH1Result.Failed { message } => {
+                return h1_transparent_fail(client, ctx, flow, 502u16, message)
+            }
+        }
     }
     let take: H1PoolTake = h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone())
     let from_pool: bool = take is H1PoolTake.Conn { .. }

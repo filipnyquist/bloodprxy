@@ -18,7 +18,7 @@ test "CLI version help and unknown command report through capture" {
         let proxy_help: u8 = run_cli(["proxy", "--help"])
         assert proxy_help == 0u8
         let ph: str = std.sys.Stdio.Capture.stdout_text()?
-        assert ph.contains("--proxy-auth USER:PASS") && ph.contains("--upstream-proxy") && ph.contains("BLOODPROXY_UPSTREAM_PROXY") && ph.contains("--h1-handlers N") && ph.contains("BLOODPROXY_H1_HANDLERS")
+        assert ph.contains("--proxy-auth USER:PASS") && ph.contains("--upstream-proxy") && ph.contains("BLOODPROXY_UPSTREAM_PROXY") && ph.contains("--h1-handlers N") && ph.contains("BLOODPROXY_H1_HANDLERS") && ph.contains("--upstream-h2c") && ph.contains("BLOODPROXY_UPSTREAM_H2C")
         std.sys.Stdio.Capture.clear_stdout()
         let mcp_help: u8 = run_cli(["mcp-stdio", "--help"])
         assert mcp_help == 0u8

@@ -2355,3 +2355,386 @@ test "live proxy MITMs HTTP/2 classic CONNECT with inner HTTP/2 ALPN" {
         }
     }
 }
+
+priv fn live_h2_server_respond(move c: BufRead, sid: u32, body: str) -> (BufRead, bool) needs { std.sys.Net } {
+    let fields: Vec<http.H2Field> = [
+        h2_field(":status", "200"),
+        h2_field("content-type", "text/plain"),
+        h2_field("content-length", "${body.len}"),
+    ]
+    let block: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.hpack_encode_stateless(fields, mut block)
+    let (c1, okh) = live_h2_write_frame(c, 1u8, 0x4u8, sid, block.view_of())
+    if !okh { return (c1, false) }
+    live_h2_write_frame(c1, 0u8, 0x1u8, sid, std.bytes.of_str(body).view_of())
+}
+
+priv fn live_origin_h2c_h2(listener: std.os.Fd) -> (bool, u64) needs { std.sys.Clock, std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_accept(listener)?
+    let (c1, h) = c0.read_head(65_536u64)
+    let upgrade_seen: bool = match h {
+        HeadFlow.Head { bytes } => {
+            let raw: str = std.text.from_utf8_lossy(bytes)
+            let low: str = std.text.lower(raw)
+            low.contains("upgrade: h2c") && low.contains("http2-settings:")
+        }
+        _ => false,
+    }
+    let path1: str = match h {
+        HeadFlow.Head { bytes } => {
+            let raw: str = std.text.from_utf8_lossy(bytes)
+            let le: u64 = raw.find("\r\n") ?? raw.len
+            let line: str = raw[0..le]
+            let sp1: u64 = line.find(" ") ?? 0u64
+            let sp2: u64 = if sp1 > 0u64 { line.find_from(" ", sp1 + 1u64) ?? line.len } else { line.len }
+            if sp2 > sp1 { line[sp1 + 1u64..sp2].clone() } else { "/" }
+        }
+        _ => "/",
+    }
+    let c2: BufRead = live_write(c1, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")?
+    let cur: BufRead = c2
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pre_done: bool = false
+    let settings_sent: bool = false
+    let served: u64 = 0u64
+    let done: bool = false
+    while !done {
+        if !pre_done && rx.len() >= 24u64 {
+            rx.consume(24u64)
+            pre_done = true
+        }
+        let frame_opt: Option<(LiveH2Frame, std.bytes.Bytes)> = Option.None
+        if pre_done { frame_opt = live_h2_next_frame(rx) }
+        match frame_opt {
+            Option.Some { value: pair } => {
+                let (fr, rest) = pair
+                rx = rest
+                if fr.kind == 4u8 {
+                    if !settings_sent {
+                        let (ca, ok1) = live_h2_write_frame(cur, 4u8, 0u8, 0u32, [])
+                        if !ok1 { ca.close(); fail LiveError.Msg { text: "h2c origin settings failed" } }
+                        let (cb, ok2) = live_h2_write_frame(ca, 4u8, 1u8, 0u32, [])
+                        if !ok2 { cb.close(); fail LiveError.Msg { text: "h2c origin settings ack failed" } }
+                        let body1: str = if path1.contains("/a") { "alpha" } else { "beta" }
+                        let (cc, ok3) = live_h2_server_respond(cb, 1u32, body1)
+                        if !ok3 { cc.close(); fail LiveError.Msg { text: "h2c origin stream1 response failed" } }
+                        cur = cc
+                        settings_sent = true
+                        served = 1u64
+                    } else if (fr.flags & 1u8) == 0u8 {
+                        let (cn, ok) = live_h2_write_frame(cur, 4u8, 1u8, 0u32, [])
+                        if !ok { cn.close(); fail LiveError.Msg { text: "h2c origin settings ack failed" } }
+                        cur = cn
+                    }
+                } else if fr.kind == 6u8 {
+                    let (cn, ok) = live_h2_write_frame(cur, 6u8, 1u8, 0u32, fr.payload.view_of())
+                    if !ok { cn.close(); fail LiveError.Msg { text: "h2c origin pong failed" } }
+                    cur = cn
+                } else if fr.kind == 1u8 {
+                    let hp: http.Hpack = http.Hpack.new()
+                    let dec_res: Result<Vec<http.H2Field>, http.HpackError> = try {
+                        Result.Ok(hp.decode(fr.payload.view_of())?)
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    let path: str = match dec_res {
+                        Result.Ok { value: fs } => {
+                            let out: str = ""
+                            for f in fs {
+                                if std.bytes.eq(f.name.view_of(), b":path") { out = std.text.from_utf8_lossy(f.value.view_of()) }
+                            }
+                            out
+                        }
+                        Result.Err { error: _ } => "/",
+                    }
+                    let body: str = if path.contains("/a") { "alpha" } else { "beta" }
+                    let (cn, ok) = live_h2_server_respond(cur, fr.stream, body)
+                    if !ok { cn.close(); fail LiveError.Msg { text: "h2c origin stream response failed" } }
+                    cur = cn
+                    served += 1u64
+                    if served >= 2u64 { done = true }
+                } else if fr.kind == 3u8 || fr.kind == 7u8 {
+                    done = true
+                }
+                continue
+            }
+            Option.None => (),
+        }
+        let (cn, flow) = cur.read_some(16_384u64)
+        cur = cn
+        match flow {
+            IoFlow.Data { bytes } => rx.push_bytes(bytes),
+            IoFlow.Eof => done = true,
+            IoFlow.WouldBlock => (),
+            IoFlow.Error { message } => { cur.close(); fail LiveError.Msg { text: message } }
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(40))
+    cur.close()
+    (upgrade_seen, served)
+}
+
+priv fn live_origin_h2c_declined(listener: std.os.Fd, count: u64) -> (bool, u64) needs { std.sys.Net } fails { LiveError } {
+    let seen: bool = true
+    let served: u64 = 0u64
+    while served < count {
+        let c0: BufRead = live_accept(listener)?
+        let (c1, h) = c0.read_head(65_536u64)
+        let (up, body) = match h {
+            HeadFlow.Head { bytes } => {
+                let raw: str = std.text.from_utf8_lossy(bytes)
+                let low: str = std.text.lower(raw)
+                let up_ok: bool = low.contains("upgrade: h2c") && low.contains("http2-settings:")
+                let le: u64 = raw.find("\r\n") ?? raw.len
+                let line: str = raw[0..le]
+                let sp1: u64 = line.find(" ") ?? 0u64
+                let sp2: u64 = if sp1 > 0u64 { line.find_from(" ", sp1 + 1u64) ?? line.len } else { line.len }
+                let target: str = if sp2 > sp1 { line[sp1 + 1u64..sp2].clone() } else { "/" }
+                let body: str = if target.contains("/a") { "alpha" } else { "beta" }.clone()
+                (up_ok, body)
+            }
+            _ => (false, "bad"),
+        }
+        if !up { seen = false }
+        let c2: BufRead = live_write(c1, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}")?
+        c2.close_graceful()
+        served += 1u64
+    }
+    (seen, served)
+}
+
+test "live proxy upgrades plain HTTP origin connections with h2c" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live-h2c-up")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let authority: str = "127.0.0.1:${origin_port}"
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", upstream_h2c: true, h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_h2c_h2(origin_listener)? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_h2_two(proxy_port, authority.clone(), "http")?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let origin_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let (upgrade_seen, served) = match origin_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert upgrade_seen
+            assert served == 2u64
+            assert flows.contains("\"total\":2")
+        }
+    }
+}
+
+test "live proxy falls back to HTTP/1.1 when origin declines h2c upgrade" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live-h2c-down")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let authority: str = "127.0.0.1:${origin_port}"
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", upstream_h2c: true, h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_h2c_declined(origin_listener, 2u64)? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_h2_two(proxy_port, authority.clone(), "http")?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let origin_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let (upgrade_seen, served) = match origin_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert upgrade_seen
+            assert served == 2u64
+            assert flows.contains("\"total\":2")
+        }
+    }
+}
+
+priv fn live_client_h1_simple(proxy_port: u16, origin_port: u16, path: str) -> (u16, str) needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_connect(proxy_port)?
+    let req: str = "GET http://127.0.0.1:${origin_port}${path} HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nConnection: close\r\n\r\n"
+    let c1: BufRead = live_write(c0, req)?
+    let (c2, r) = live_read_resp(c1)?
+    c2.close()
+    (r.status, r.body)
+}
+
+test "live proxy upgrades HTTP/1.1 transparent upstreams with h2c and pools the connection" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live-h1h2c")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", upstream_h2c: true, h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_h2c_h2(origin_listener)? }
+            let proxy = fork { live_proxy_n(proxy_listener, ctx, 2u64) }
+            let client_res: Result<(u16, str, u16, str), LiveError> = try {
+                let (sa, ba) = live_client_h1_simple(proxy_port, origin_port, "/a")?
+                let (sb, bb) = live_client_h1_simple(proxy_port, origin_port, "/b")?
+                Result.Ok((sa, ba, sb, bb))
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let origin_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            let (sa, ba, sb, bb) = match client_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let (upgrade_seen, served) = match origin_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert sa == 200u16 && ba == "alpha"
+            assert sb == 200u16 && bb == "beta"
+            assert upgrade_seen
+            assert served == 2u64
+            assert flows.contains("\"total\":2")
+        }
+    }
+}
+
+test "live proxy relays HTTP/1.1 response when origin declines h2c upgrade" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live-h1h2cd")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", upstream_h2c: true, h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_h2c_declined(origin_listener, 1u64)? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(u16, str), LiveError> = try {
+                Result.Ok(live_client_h1_simple(proxy_port, origin_port, "/a")?)
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let origin_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            let (sa, ba) = match client_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let (upgrade_seen, served) = match origin_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert sa == 200u16 && ba == "alpha"
+            assert upgrade_seen
+            assert served == 1u64
+        }
+    }
+}
