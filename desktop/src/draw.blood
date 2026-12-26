@@ -427,6 +427,8 @@ priv fn draw_detail_loaded(s: AppState, mut v: ui.View<Msg>) {
                 let rs = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0 }
                 ui.kit.button(mut v, "replay_btn", "Replay", rs, .Dark, Msg.ReplaySelected)
             }
+            v.text_box("rhlbl", "HEADERS OVERRIDE  ·  \n for newline  ·  blank uses captured headers", .Fill, .Hug, text_style(mut v, COL_FAINT, 9.5, ui.FACE_BOLD))
+            input_field(mut v, "rhdrs", s.replay_headers.clone(), .Fill, true, |move x| Msg.ReplayHeaders(x))
             input_field(mut v, "rb", s.replay_body.clone(), .Fill, true, |move x| Msg.ReplayBody(x))
         }
     }

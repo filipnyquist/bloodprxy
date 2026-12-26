@@ -30,6 +30,7 @@ pub struct AppState {
     pub scope_loaded: bool = false,
     pub replay_method: str = "",
     pub replay_path: str = "",
+    pub replay_headers: str = "",
     pub replay_body: str = "",
     pub replay_prefilled_id: u64 = 0u64,
     pub rule_name: str = "",
@@ -63,6 +64,7 @@ pub enum Msg {
     HostFilter(str),
     ReplayMethod(str),
     ReplayPath(str),
+    ReplayHeaders(str),
     ReplayBody(str),
     ReplaySelected,
     SelectIntercept(u64),
@@ -387,6 +389,7 @@ priv fn apply_delta(
                         if s.replay_prefilled_id != s.selected_flow {
                             s.replay_method = s.detail.method.clone()
                             s.replay_path = s.detail.path.clone()
+                            s.replay_headers = intercept_edit_escape(s.detail.req_headers.clone())
                             s.replay_body = ""
                             s.replay_prefilled_id = s.selected_flow
                         }
@@ -442,13 +445,16 @@ pub fn update(
         }
         Msg.ReplayMethod(v) => s.replay_method = move v,
         Msg.ReplayPath(v) => s.replay_path = move v,
+        Msg.ReplayHeaders(v) => s.replay_headers = move v,
         Msg.ReplayBody(v) => s.replay_body = move v,
         Msg.ReplaySelected => {
             if s.selected_flow != 0u64 {
+                let hdr_override: str = if s.replay_headers.len > 0u64 { intercept_edit_unescape(s.replay_headers.clone(), true) } else { "" }
                 let payload: ReplayPayload = ReplayPayload {
                     id: s.selected_flow,
                     method: s.replay_method.clone(),
                     path: s.replay_path.clone(),
+                    headers: hdr_override,
                     body: s.replay_body.clone(),
                 }
                 bus_push(bus, UiCommand {

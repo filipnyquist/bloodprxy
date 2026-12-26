@@ -132,3 +132,31 @@ test "desktop intercept inline editing handles WebSocket base64 edits and drops"
     assert state.intercept.items.len() == 0u64
     std.sync.Shared.release_mutex(move bus)
 }
+
+test "desktop replay payload includes escaped headers override and clears for blank" {
+    let bus = bus_new()
+    let detail: str = r#"{"id":4,"method":"POST","scheme":"https","host":"api.test","port":443,"path":"/v1","protocol":"http/1.1","req_headers":"Host: api.test\r\nX-Orig: one\r\n","req_body":"old","status":200}"#
+    bus_set_data(bus, "{\"flows\":1,\"version\":1}", "{\"total\":1,\"version\":1,\"flows\":[{\"id\":4,\"method\":\"POST\",\"host\":\"api.test\",\"path\":\"/v1\",\"status\":200}]}", "{\"rules\":[]}", "{\"enabled\":false,\"items\":[]}", "{\"scope\":[],\"tls_passthrough\":[]}")
+    bus_set_detail(bus, 4u64, detail)
+    let state = AppState { admin_addr: "127.0.0.1:8081" }
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut state, Msg.SelectFlow(4u64), mut cmds, bus)
+    update(mut state, Msg.Tick, mut cmds, bus)
+    let _drained_select = bus_take_cmd(bus)
+    assert state.has_detail && state.replay_headers == "Host: api.test\\nX-Orig: one\\n"
+    update(mut state, Msg.ReplayHeaders("Host: api.test\\nX-New: two\\n"), mut cmds, bus)
+    update(mut state, Msg.ReplayBody("new"), mut cmds, bus)
+    update(mut state, Msg.ReplaySelected, mut cmds, bus)
+    let cmd: UiCommand = match bus_take_cmd(bus) { Option.Some { value: v } => v, Option.None => UiCommand {} }
+    let dec_res: Result<ReplayPayload, std.json.Bad> = try { Result.Ok(std.json.decode<ReplayPayload>(cmd.payload)?) } catch { e => Result.Err(e) }
+    let decoded: ReplayPayload = match dec_res { Result.Ok { value: v } => v, Result.Err { .. } => ReplayPayload {} }
+    assert cmd.kind == "replay" && cmd.id == 4u64
+    assert decoded.headers == "Host: api.test\r\nX-New: two\r\n" && decoded.body == "new"
+    update(mut state, Msg.ReplayHeaders(""), mut cmds, bus)
+    update(mut state, Msg.ReplaySelected, mut cmds, bus)
+    let cmd2: UiCommand = match bus_take_cmd(bus) { Option.Some { value: v } => v, Option.None => UiCommand {} }
+    let dec2_res: Result<ReplayPayload, std.json.Bad> = try { Result.Ok(std.json.decode<ReplayPayload>(cmd2.payload)?) } catch { e => Result.Err(e) }
+    let decoded2: ReplayPayload = match dec2_res { Result.Ok { value: v } => v, Result.Err { .. } => ReplayPayload {} }
+    assert decoded2.headers == ""
+    std.sync.Shared.release_mutex(move bus)
+}

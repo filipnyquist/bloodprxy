@@ -144,6 +144,7 @@ pub struct ReplayPayload {
     pub id: u64 = 0u64
     pub method: str = ""
     pub path: str = ""
+    pub headers: str = ""
     pub body: str = ""
 }
 

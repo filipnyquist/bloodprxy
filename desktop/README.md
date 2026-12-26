@@ -31,7 +31,7 @@ Tools 16.3+; Windows is experimental.
 ## What it does
 
 - **History:** filtered flow list, selected-flow request/response inspector, replay with method/
-  path/body overrides, and clear history.
+  path/headers/body overrides, and clear history.
 - **Intercept:** enable/disable interception and request/response/WebSocket pause flags; inspect
   pending items, edit headers/body inline (use `\n` for newlines), edit WebSocket payloads as text
   or base64, reset drafts, and forward (applying edits when changed) or drop them.
