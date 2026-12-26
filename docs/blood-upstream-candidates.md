@@ -204,3 +204,23 @@ client SETTINGS payload for the `HTTP2-Settings` header.
 **Tests:** loopback h2c upgrade where request/response bytes on stream 1 are exchanged without
 HTTP/2 HEADERS for the upgraded request, followed by a second stream 3 request on the upgraded
 connection.
+
+
+## Candidate 12 — `pkg/quic`: documented `libngtcp2 >= 1.16` does not build `quic_shim.c`
+
+**Where:** `pkg/quic/package.blood` / `pkg/quic/README.md` (minimum version) and `pkg/quic/quic_shim.c`.
+
+**Problem:** `pkg/quic/README.md` states `libngtcp2 >= 1.16` (tested on 1.25.0), but Ubuntu
+26.04's `libngtcp2-dev` 1.16.0 headers do not declare the APIs used unconditionally by
+`quic_shim.c` (`ngtcp2_conn_in_draining_period2`, `ngtcp2_conn_get_streams_bidi_left2`,
+`ngtcp2_conn_get_streams_uni_left2`, and others), so building an external consumer fails with
+undeclared-function errors until ngtcp2 1.25.0 is installed from source. Downstream packages
+following the documented manifest hit this before compiling any HTTP/3 code.
+
+**Suggested fix:** bump the documented/tested minimum version in `pkg/quic` (and its docs) to
+the first release that exports the `*2` APIs, or guard the newer calls behind version checks /
+fallbacks for older libngtcp2. Add a CI job that builds `pkg/quic/` against the distro's packaged
+`libngtcp2-dev` version.
+
+**Tests:** build `quic_shim.c` against the oldest supported distro libngtcp2 headers in CI, and
+an endpoint loopback test to confirm the fallback paths behave the same.

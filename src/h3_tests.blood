@@ -1,0 +1,310 @@
+namespace bloodprxy
+
+@derive(Eq, Show)
+priv enum H3TestError { Msg { text: str } }
+
+priv fn h3_test_err<T: std.Show>(e: T) -> H3TestError { H3TestError.Msg { text: std.text.show(e) } }
+
+priv fn h3_test_origin(listener: std.os.Fd, count: u64) -> u64 needs { std.sys.Net } fails { H3TestError } {
+    let served: u64 = 0u64
+    while served < count {
+        let acc_res: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Net.accept(listener)?) } catch { e => Result.Err(e) }
+        let fd: std.os.Fd = match acc_res {
+            Result.Ok { value: f } => f,
+            Result.Err { error: e } => fail h3_test_err(e),
+        }
+        let c0: BufRead = BufRead.plain(move fd)
+        let (c1, h) = c0.read_head(65_536u64)
+        let target: str = match h {
+            HeadFlow.Head { bytes } => {
+                let raw: str = std.text.from_utf8_lossy(bytes)
+                let le: u64 = raw.find("\r\n") ?? raw.len
+                let line: str = raw[0..le]
+                let sp1: u64 = line.find(" ") ?? 0u64
+                let sp2: u64 = if sp1 > 0u64 { line.find_from(" ", sp1 + 1u64) ?? line.len } else { line.len }
+                if sp2 > sp1 { line[sp1 + 1u64..sp2].clone() } else { "/" }
+            }
+            _ => { c1.close(); fail H3TestError.Msg { text: "origin request head failed" } },
+        }
+        let body: str = if target.contains("/a") { "alpha" } else { "beta" }
+        let resp: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+        let (c2, wf) = c1.write(std.bytes.of_str(resp).view_of())
+        match wf {
+            IoFlow.Error { message } => { c2.close(); fail H3TestError.Msg { text: message } }
+            _ => (),
+        }
+        c2.close_graceful()
+        served += 1u64
+    }
+    served
+}
+
+priv fn h3_test_client(port: u16, origin_port: u16, ca_pem_path: str) -> (u16, str, u16, str) needs { quic.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { H3TestError } {
+    let pem_res: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(ca_pem_path)?) } catch { e => Result.Err(e) }
+    let pem: Vec<u8> = match pem_res {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => fail h3_test_err(e),
+    }
+    let qcfg: quic.ClientConfig = quic.ClientConfig {
+        server_name: "localhost",
+        alpn: [http.h3.ALPN],
+        ca_pem: Option.Some { value: std.bytes.Bytes.from_vec(pem) },
+        verify: quic.VerifyMode.VerifyPeer,
+        transport: quic.TransportConfig {},
+    }
+    let connect_res: Result<http.h3.Client, http.h3.Error> = try {
+        Result.Ok(http.h3.Client.connect(std.sys.SocketAddr.localhost(port), qcfg, http.h3.Config {})?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let cli: http.h3.Client = match connect_res {
+        Result.Ok { value: c } => c,
+        Result.Err { error: e } => fail h3_test_err(e),
+    }
+    let authority: str = "127.0.0.1:${origin_port}"
+    let req_a: http.h3.Request = http.h3.Request { method: "GET", scheme: "http", authority: authority.clone(), path: "/a" }
+    let req_b: http.h3.Request = http.h3.Request { method: "GET", scheme: "http", authority: authority.clone(), path: "/b" }
+    let sid_a_res: Result<quic.StreamId, http.h3.Error> = try { Result.Ok(cli.send_request(req_a)?) } catch { e => Result.Err(e) }
+    let sid_a: quic.StreamId = match sid_a_res {
+        Result.Ok { value: s } => s,
+        Result.Err { error: e } => { http.h3.Client.close(cli, http.h3.ERR_NO_ERROR, "error"); fail h3_test_err(e) },
+    }
+    let sid_b_res: Result<quic.StreamId, http.h3.Error> = try { Result.Ok(cli.send_request(req_b)?) } catch { e => Result.Err(e) }
+    let sid_b: quic.StreamId = match sid_b_res {
+        Result.Ok { value: s } => s,
+        Result.Err { error: e } => { http.h3.Client.close(cli, http.h3.ERR_NO_ERROR, "error"); fail h3_test_err(e) },
+    }
+    let ra_res: Result<http.h3.Response, http.h3.Error> = try { Result.Ok(cli.recv_response(sid_a, 5_000u64)?) } catch { e => Result.Err(e) }
+    let ra: http.h3.Response = match ra_res {
+        Result.Ok { value: r } => r,
+        Result.Err { error: e } => { http.h3.Client.close(cli, http.h3.ERR_NO_ERROR, "error"); fail h3_test_err(e) },
+    }
+    let rb_res: Result<http.h3.Response, http.h3.Error> = try { Result.Ok(cli.recv_response(sid_b, 5_000u64)?) } catch { e => Result.Err(e) }
+    let rb: http.h3.Response = match rb_res {
+        Result.Ok { value: r } => r,
+        Result.Err { error: e } => { http.h3.Client.close(cli, http.h3.ERR_NO_ERROR, "error"); fail h3_test_err(e) },
+    }
+    let sa: u16 = ra.status
+    let sb: u16 = rb.status
+    let ba: str = std.text.from_utf8_lossy(ra.body.view_of())
+    let bb: str = std.text.from_utf8_lossy(rb.body.view_of())
+    http.h3.Client.close(cli, http.h3.ERR_NO_ERROR, "done")
+    (sa, ba, sb, bb)
+}
+
+test "live HTTP/3 QUIC proxy forwards, captures, and applies rules" {
+    provide { quic.Native, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-h3")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let data_dir: str = td.path()
+        let ca_dir: str = std.path.join(data_dir, "ca")
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let _ca: CaAuthority = init_ca(ca_dir.clone(), "bloodprxy h3 CA", now, 365u64)?
+        let ca_pem_path: str = std.path.join(ca_dir.clone(), "ca.pem")
+        let listen_res: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?) } catch { e => Result.Err(e) }
+        let origin_listener: std.os.Fd = match listen_res { Result.Ok { value: f } => f, Result.Err { error: e } => fail h3_test_err(e) }
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let log_path: str = std.path.join(data_dir, "flows.jsonl")
+        let store = store_new("", "", ca_dir.clone(), log_path.clone(), 1u64)
+        let _r1: u64 = store_add_rule(store, Rule { name: "h3 request header", phase: "request", action: "set_header", header_name: "X-H3-Rule", header_value: "yes" })
+        let _r2: u64 = store_add_rule(store, Rule { name: "h3 response header", phase: "response", action: "set_header", header_name: "X-H3-Resp", header_value: "yes" })
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: ca_dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", upstream_h2c: false, h1_pool: h1_pool, h2_pool: h2_pool }
+        let server_res: Result<http.h3.Server, str> = h3_server_build("127.0.0.1:0", "localhost", ctx)
+        let server: http.h3.Server = match server_res {
+            Result.Ok { value: s } => s,
+            Result.Err { error: e } => {
+                let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+                h1_pool_release_client(move hp1)
+                h2_gpool_release_client(move hp2)
+                std.sync.Shared.release_mutex<FlowStore>(st)
+                fail H3TestError.Msg { text: e }
+            }
+        }
+        let bound_port: u16 = http.h3.Server.local_addr(server).port()
+        scope {
+            let origin = fork { h3_test_origin(origin_listener, 2u64)? }
+            let client = fork { h3_test_client(bound_port, origin_port, ca_pem_path.clone())? }
+            h3_proxy_serve(server, ctx, 2u64)
+            let cli_res = client.join()
+            let srv_res = origin.join()
+            let _ = srv_res
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let flow_json: str = store_flow_json(st, 1u64) ?? ""
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            let (sa, ba, sb, bb) = match cli_res { Result.Ok { value: v } => v, Result.Err { error: e } => fail e }
+            assert sa == 200u16 && ba == "alpha"
+            assert sb == 200u16 && bb == "beta"
+            let srv: u64 = match srv_res { Result.Ok { value: v } => v, Result.Err { error: e } => fail e }
+            assert srv == 2u64
+            assert flows.contains("\"total\":2")
+            assert flows.contains("\"protocol\":\"h3\"")
+            assert flow_json.contains("X-H3-Rule: yes")
+            assert flow_json.contains("X-H3-Resp: yes")
+        }
+    }
+}
+
+priv fn h3_test_origin_intercept(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { H3TestError } {
+    let acc_res: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Net.accept(listener)?) } catch { e => Result.Err(e) }
+    let fd: std.os.Fd = match acc_res { Result.Ok { value: f } => f, Result.Err { error: e } => fail h3_test_err(e) }
+    let c0: BufRead = BufRead.plain(move fd)
+    let (c1, h) = c0.read_head(65_536u64)
+    let raw: str = match h {
+        HeadFlow.Head { bytes } => std.text.from_utf8_lossy(bytes),
+        _ => { c1.close(); fail H3TestError.Msg { text: "origin intercept head failed" } },
+    }
+    let hdrs: str = header_block_of_head(raw.clone())
+    let hdr_ok: bool = std.text.lower(hdrs).contains("x-intercept: yes")
+    let info: LenientHeadInfo = match parse_head_lenient(raw) {
+        Option.Some { value: i } => i,
+        Option.None => LenientHeadInfo { method: "", target: "", chunked: false, content_length: 0u64, keep_alive: false },
+    }
+    let (c2, body_res) = read_raw_request_body(c1, info.chunked, info.content_length, BUFFER_BODY_CAP)
+    let body_ok: bool = match body_res {
+        RawBodyOutcome.Ok { raw: _, decoded, total: _, truncated: _ } => std.text.from_utf8_lossy(decoded) == "edited",
+        RawBodyOutcome.Error { message: _ } => false,
+    }
+    let resp: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\norigin-resp"
+    let (c3, wf) = c2.write(std.bytes.of_str(resp).view_of())
+    match wf {
+        IoFlow.Error { message } => { c3.close(); fail H3TestError.Msg { text: message } }
+        _ => (),
+    }
+    c3.close_graceful()
+    hdr_ok && body_ok
+}
+
+priv fn h3_test_client_post(port: u16, origin_port: u16, ca_pem_path: str) -> (u16, str) needs { quic.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } fails { H3TestError } {
+    let pem_res: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(ca_pem_path)?) } catch { e => Result.Err(e) }
+    let pem: Vec<u8> = match pem_res { Result.Ok { value: v } => v, Result.Err { error: e } => fail h3_test_err(e) }
+    let qcfg: quic.ClientConfig = quic.ClientConfig {
+        server_name: "localhost",
+        alpn: [http.h3.ALPN],
+        ca_pem: Option.Some { value: std.bytes.Bytes.from_vec(pem) },
+        verify: quic.VerifyMode.VerifyPeer,
+        transport: quic.TransportConfig {},
+    }
+    let connect_res: Result<http.h3.Client, http.h3.Error> = try {
+        Result.Ok(http.h3.Client.connect(std.sys.SocketAddr.localhost(port), qcfg, http.h3.Config {})?)
+    } catch { e => Result.Err(e) }
+    let cli: http.h3.Client = match connect_res { Result.Ok { value: c } => c, Result.Err { error: e } => fail h3_test_err(e) }
+    let req: http.h3.Request = http.h3.Request {
+        method: "POST",
+        scheme: "http",
+        authority: "127.0.0.1:${origin_port}",
+        path: "/a",
+        body: std.bytes.Bytes.from_vec(std.bytes.of_str("orig")),
+    }
+    let sid_res: Result<quic.StreamId, http.h3.Error> = try { Result.Ok(cli.send_request(req)?) } catch { e => Result.Err(e) }
+    let sid: quic.StreamId = match sid_res {
+        Result.Ok { value: s } => s,
+        Result.Err { error: e } => { http.h3.Client.close(cli, http.h3.ERR_NO_ERROR, "error"); fail h3_test_err(e) },
+    }
+    let resp_res: Result<http.h3.Response, http.h3.Error> = try { Result.Ok(cli.recv_response(sid, 5_000u64)?) } catch { e => Result.Err(e) }
+    let resp: http.h3.Response = match resp_res {
+        Result.Ok { value: r } => r,
+        Result.Err { error: e } => { http.h3.Client.close(cli, http.h3.ERR_NO_ERROR, "error"); fail h3_test_err(e) },
+    }
+    let st: u16 = resp.status
+    let body: str = std.text.from_utf8_lossy(resp.body.view_of())
+    http.h3.Client.close(cli, http.h3.ERR_NO_ERROR, "done")
+    (st, body)
+}
+
+priv fn h3_test_resolve_two(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, origin_port: u16) -> bool needs { std.sys.Clock } {
+    let req_done: bool = false
+    let resp_done: bool = false
+    let tries: u64 = 0u64
+    while tries < 1_000u64 && !resp_done {
+        let list: str = store_intercept_list_json(store)
+        if !req_done && list.contains("\"id\":1") {
+            let hdrs: str = "Host: 127.0.0.1:${origin_port}\r\nContent-Type: text/plain\r\nX-Intercept: yes\r\n"
+            if store_intercept_resolve(store, 1u64, "edit", hdrs, "edited") { req_done = true }
+        }
+        if req_done && !resp_done && list.contains("\"id\":2") {
+            let hdrs2: str = "Content-Type: text/plain\r\nX-Resp-Intercept: yes\r\n"
+            if store_intercept_resolve(store, 2u64, "edit", hdrs2, "edited-resp") { resp_done = true }
+        }
+        if resp_done { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+        tries += 1u64
+    }
+    resp_done
+}
+
+test "live HTTP/3 QUIC proxy applies request and response interception" {
+    provide { quic.Native, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-h3i")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let data_dir: str = td.path()
+        let ca_dir: str = std.path.join(data_dir, "ca")
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let _ca: CaAuthority = init_ca(ca_dir.clone(), "bloodprxy h3 CA", now, 365u64)?
+        let ca_pem_path: str = std.path.join(ca_dir.clone(), "ca.pem")
+        let listen_res: Result<std.os.Fd, std.sys.IoError> = try { Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?) } catch { e => Result.Err(e) }
+        let origin_listener: std.os.Fd = match listen_res { Result.Ok { value: f } => f, Result.Err { error: e } => fail h3_test_err(e) }
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let log_path: str = std.path.join(data_dir, "flows.jsonl")
+        let store = store_new("", "", ca_dir.clone(), log_path.clone(), 1u64)
+        store_flags_set_ex(store, true, true, true, false, false)
+        let resolver_store = std.sync.Shared.share(store)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: ca_dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", upstream_h2c: false, h1_pool: h1_pool, h2_pool: h2_pool }
+        let server_res: Result<http.h3.Server, str> = h3_server_build("127.0.0.1:0", "localhost", ctx)
+        let server: http.h3.Server = match server_res {
+            Result.Ok { value: s } => s,
+            Result.Err { error: e } => {
+                let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+                h1_pool_release_client(move hp1)
+                h2_gpool_release_client(move hp2)
+                std.sync.Shared.release_mutex<FlowStore>(resolver_store)
+                std.sync.Shared.release_mutex<FlowStore>(st)
+                fail H3TestError.Msg { text: e }
+            }
+        }
+        let bound_port: u16 = http.h3.Server.local_addr(server).port()
+        scope {
+            let origin = fork { h3_test_origin_intercept(origin_listener)? }
+            let resolver = fork { h3_test_resolve_two(resolver_store, origin_port) }
+            let client = fork { h3_test_client_post(bound_port, origin_port, ca_pem_path.clone())? }
+            h3_proxy_serve(server, ctx, 1u64)
+            let cli_res = client.join()
+            let srv_res = origin.join()
+            let res_res = resolver.join()
+            std.sync.Shared.release_mutex<FlowStore>(resolver_store)
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let flow_json: str = store_flow_json(st, 1u64) ?? ""
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            let (st_code, body) = match cli_res { Result.Ok { value: v } => v, Result.Err { error: e } => fail e }
+            assert st_code == 200u16 && body == "edited-resp"
+            let ok_origin: bool = match srv_res { Result.Ok { value: v } => v, Result.Err { error: e } => fail e }
+            assert ok_origin
+            let resolved: bool = match res_res { Result.Ok { value: v } => v, Result.Err { error: e } => fail e }
+            assert resolved
+            assert flow_json.contains("X-Intercept: yes")
+            assert flow_json.contains("X-Resp-Intercept: yes")
+        }
+    }
+}

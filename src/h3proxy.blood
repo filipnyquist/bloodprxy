@@ -1,0 +1,511 @@
+/// HTTP/3 QUIC forward-proxy listener.
+///
+/// Terminates QUIC + HTTP/3 from clients with a leaf certificate minted from the proxy CA,
+/// captures requests into the shared flow store, applies request/response rules and
+/// request/response interception, and forwards upstream over HTTP/1.1 (TLS for https targets).
+namespace bloodprxy
+
+priv struct H3PendingReq {
+    pub method: str = "",
+    pub scheme: str = "",
+    pub authority: str = "",
+    pub path: str = "/",
+    pub headers: str = "",
+    pub body: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub body_len: u64 = 0u64,
+    pub too_large: bool = false,
+}
+
+struct H3ResponseOut {
+    pub status: u16 = 200u16,
+    pub headers: Vec<http.h3.Header> = [],
+    pub body: Vec<u8> = [],
+}
+
+priv fn h3_pending_key(conn_id: u64, stream_id: quic.StreamId) -> u64 {
+    (conn_id << 32u64) | stream_id.raw()
+}
+
+priv fn h3_simple_response(status: u16, body: str) -> H3ResponseOut {
+    let headers: Vec<http.h3.Header> = []
+    if body.len > 0u64 {
+        headers.push(http.h3.Header.new("content-type", "text/plain"))
+    }
+    H3ResponseOut { status: status, headers: headers, body: std.bytes.of_str(body) }
+}
+
+priv fn h3_headers_from_h1(raw: str) -> Vec<http.h3.Header> {
+    let out: Vec<http.h3.Header> = []
+    for line in raw.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len == 0u64 { continue }
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon == 0u64 { continue }
+        let name: str = std.text.lower(trimmed[0..colon].trim())
+        if name.len == 0u64 { continue }
+        if name == "connection" || name == "keep-alive" || name == "proxy-connection" || name == "transfer-encoding" || name == "upgrade" || name == "te" || name == "trailer" || name == "content-length" || name == "host" { continue }
+        let value: str = trimmed[colon + 1u64..trimmed.len].trim()
+        out.push(http.h3.Header.new(name, value))
+    }
+    out
+}
+
+priv fn h3_response_from_h1(status: u16, raw_headers: str, move body: Vec<u8>) -> H3ResponseOut {
+    let headers: Vec<http.h3.Header> = h3_headers_from_h1(raw_headers)
+    if headers.len() == 0u64 && body.len() > 0u64 {
+        headers.push(http.h3.Header.new("content-type", "text/plain"))
+    }
+    H3ResponseOut { status: status, headers: headers, body: body }
+}
+
+priv fn h3_parse_request_headers(headers: Vec<http.h3.Header>) -> Result<H3PendingReq, str> {
+    let method: str = ""
+    let scheme: str = ""
+    let authority: str = ""
+    let path: str = "/"
+    let hdrs: str = ""
+    for h in headers {
+        let name: str = h.name.clone()
+        let value: str = h.value.clone()
+        if name == ":method" {
+            method = value.clone()
+        } else if name == ":scheme" {
+            scheme = value.clone()
+        } else if name == ":authority" {
+            authority = value.clone()
+        } else if name == ":path" {
+            path = value.clone()
+        } else if name.len > 0u64 && name.byte(0u64) == 58u8 {
+            () // unknown pseudo-header (validated by http.h3)
+        } else {
+            hdrs.push(name)
+            hdrs.push(": ")
+            hdrs.push(value)
+            hdrs.push("\r\n")
+        }
+    }
+    if method.len == 0u64 || scheme.len == 0u64 || path.len == 0u64 {
+        return Result.Err("incomplete HTTP/3 request pseudo-headers")
+    }
+    if method == "CONNECT" {
+        return Result.Err("CONNECT is not supported on the HTTP/3 forward-proxy listener yet")
+    }
+    if scheme != "http" && scheme != "https" {
+        return Result.Err("unsupported HTTP/3 request scheme '${scheme}'")
+    }
+    Result.Ok(H3PendingReq {
+        method: method,
+        scheme: scheme,
+        authority: authority,
+        path: path,
+        headers: hdrs,
+        body: std.bytes.Bytes.new(),
+        body_len: 0u64,
+        too_large: false,
+    })
+}
+
+priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    let H3PendingReq { method, scheme, authority, path: target, headers: hdrs0, body: body_b, body_len: total_len, too_large: _ } = req
+    let body: Vec<u8> = std.bytes.Bytes.into_vec(move body_b)
+    let def_port: u16 = if scheme == "https" { 443u16 } else { 80u16 }
+    let auth_text: str = if authority.len > 0u64 { authority.clone() } else { header_lookup(hdrs0.clone(), "host") ?? "" }
+    let parsed_auth: Option<Authority> = parse_authority(auth_text, def_port)
+    let auth: Authority = match parsed_auth {
+        Option.Some { value: a } => a,
+        Option.None => return h3_simple_response(400u16, "bad :authority in HTTP/3 request\n"),
+    }
+    let host: str = auth.host.clone()
+    let port: u16 = auth.port
+    let cap_len: u64 = if body.len() > CAPTURE_CAP { CAPTURE_CAP } else { body.len() }
+    let flow: Flow = Flow {
+        started_ms: now_ms(),
+        method: method.clone(),
+        scheme: scheme.clone(),
+        host: host.clone(),
+        port: port,
+        path: target.clone(),
+        protocol: "h3",
+        tls: true,
+        alpn: "h3",
+        req_headers: hdrs0.clone(),
+        req_body: std.text.from_utf8_lossy(body.view_of()[0..cap_len]),
+        req_body_len: total_len,
+        req_truncated: total_len > CAPTURE_CAP,
+        req_content_type: header_lookup(hdrs0.clone(), "content-type") ?? "",
+        source: "proxy",
+        request_line: "${method} ${target} HTTP/3",
+        kind: "http",
+    }
+    if !auth_proxy_ok(ctx.store, hdrs0.clone()) {
+        let msg: str = "proxy authentication required"
+        let out: H3ResponseOut = H3ResponseOut {
+            status: 407u16,
+            headers: [
+                http.h3.Header.new("content-type", "text/plain"),
+                http.h3.Header.new("proxy-authenticate", "Basic realm=\"bloodprxy\""),
+            ],
+            body: std.bytes.of_str("${msg}\n"),
+        }
+        flow.status = 407u16
+        flow.resp_headers = "Content-Type: text/plain\r\nProxy-Authenticate: Basic realm=\"bloodprxy\"\r\n"
+        flow.resp_body = "${msg}\n"
+        flow.resp_body_len = flow.resp_body.len
+        flow.error = msg.clone()
+        let _ = finish_flow(ctx, flow)
+        return out
+    }
+    let mut_hdrs: str = hdrs0
+    let mut_body: Vec<u8> = body
+    let body_text0: str = std.text.from_utf8_lossy(mut_body.view_of())
+    let mut_body_text: str = body_text0
+    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host.clone(), method.clone(), target.clone())
+    if req_rules.len() > 0u64 {
+        let rout: RuleOutcome = apply_rules(req_rules, mut_hdrs.clone(), mut_body_text.clone(), 0u16)
+        if rout.blocked {
+            flow.status = rout.status
+            flow.resp_headers = rout.headers.clone()
+            flow.resp_body = rout.body.clone()
+            flow.resp_body_len = rout.body.len
+            flow.error = "blocked by rule ${rout.matched}"
+            flow.matched_rule = rout.matched.clone()
+            let out: H3ResponseOut = h3_response_from_h1(rout.status, rout.headers.clone(), std.bytes.of_str(rout.body.clone()))
+            let _ = finish_flow(ctx, flow)
+            return out
+        }
+        mut_hdrs = rout.headers.clone()
+        mut_body_text = rout.body.clone()
+        mut_body = std.bytes.of_str(rout.body.clone())
+        flow.req_headers = mut_hdrs.clone()
+        flow.req_body = mut_body_text.clone()
+        flow.req_body_len = mut_body.len()
+        flow.req_truncated = false
+        flow.req_content_type = header_lookup(mut_hdrs.clone(), "content-type") ?? ""
+        flow.matched_rule = rout.matched.clone()
+    }
+    if store_intercept_enabled(ctx.store, "request") {
+        let item: InterceptItem = InterceptItem {
+            phase: "request",
+            method: method.clone(),
+            host: host.clone(),
+            path: target.clone(),
+            status: 0u16,
+            headers: mut_hdrs.clone(),
+            body: mut_body_text.clone(),
+            created_ms: now_ms(),
+        }
+        let iid: u64 = store_intercept_create(ctx.store, item)
+        let res: InterceptResolution = wait_intercept(ctx.store, iid)
+        match res.action {
+            "drop" => {
+                let msg: str = "dropped by interceptor"
+                let out: H3ResponseOut = h3_simple_response(403u16, "${msg}\n")
+                flow.status = 403u16
+                flow.resp_headers = "Content-Type: text/plain"
+                flow.resp_body = "${msg}\n"
+                flow.resp_body_len = flow.resp_body.len
+                flow.matched_rule = "intercept"
+                flow.error = msg.clone()
+                let _ = finish_flow(ctx, flow)
+                return out
+            }
+            "edit" => {
+                mut_hdrs = res.headers.clone()
+                mut_body = std.bytes.of_str(res.body.clone())
+                mut_body_text = res.body.clone()
+                flow.req_headers = mut_hdrs.clone()
+                flow.req_body = mut_body_text.clone()
+                flow.req_body_len = mut_body.len()
+                flow.req_truncated = false
+                flow.req_content_type = header_lookup(mut_hdrs.clone(), "content-type") ?? ""
+                flow.matched_rule = "intercept"
+            }
+            _ => (),
+        }
+    }
+    let host_header: str = header_lookup(mut_hdrs.clone(), "host") ?? host_for_header(host.clone(), port)
+    let upstream_bytes: Vec<u8> = build_upstream_request(method.clone(), target.clone(), host_header, mut_hdrs.clone(), mut_body.view_of())
+    let opened: UpstreamResult = open_upstream(host.clone(), port, scheme == "https", ctx.upstream_ca_path, ctx.upstream_proxy)
+    match opened {
+        UpstreamResult.Failed { message } => {
+            let msg: str = "upstream error: ${message}"
+            flow.status = 502u16
+            flow.error = msg.clone()
+            let _ = finish_flow(ctx, flow)
+            return h3_simple_response(502u16, "${msg}\n")
+        }
+        UpstreamResult.Open { br: upstream } => {
+            let (up1, wf) = upstream.write(upstream_bytes.view_of())
+            match wf {
+                IoFlow.Error { message } => {
+                    up1.close()
+                    let msg: str = "upstream write failed: ${message}"
+                    flow.status = 502u16
+                    flow.error = msg.clone()
+                    let _ = finish_flow(ctx, flow)
+                    return h3_simple_response(502u16, "${msg}\n")
+                }
+                _ => (),
+            }
+            let is_head: bool = method == "HEAD"
+            let (up2, rr) = read_response_head(up1, is_head)
+            match rr {
+                RespRead.Eof => {
+                    up2.close()
+                    let msg: str = "upstream closed without response"
+                    flow.status = 502u16
+                    flow.error = msg.clone()
+                    let _ = finish_flow(ctx, flow)
+                    return h3_simple_response(502u16, "${msg}\n")
+                }
+                RespRead.Error { message } => {
+                    up2.close()
+                    let msg: str = "upstream response error: ${message}"
+                    flow.status = 502u16
+                    flow.error = msg.clone()
+                    let _ = finish_flow(ctx, flow)
+                    return h3_simple_response(502u16, "${msg}\n")
+                }
+                RespRead.Ok { head: resp_head, raw: _ } => {
+                    let (up3, rb) = read_full_body(up2, resp_head.framing, BUFFER_BODY_CAP)
+                    up3.close()
+                    let resp_body: Vec<u8> = match rb {
+                        BodyOutcome.Ok { body: rb2, total: _, truncated: _ } => rb2,
+                        BodyOutcome.Error { message } => {
+                            let msg: str = "response buffering failed: ${message}"
+                            flow.status = 502u16
+                            flow.error = msg.clone()
+                            let _ = finish_flow(ctx, flow)
+                            return h3_simple_response(502u16, "${msg}\n")
+                        }
+                    }
+                    let mut_status: u16 = resp_head.status
+                    let mut_headers: str = resp_head.headers.clone()
+                    let mut_resp_body: Vec<u8> = resp_body
+                    let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host.clone(), method.clone(), target.clone())
+                    if resp_rules.len() > 0u64 {
+                        let rtext: str = std.text.from_utf8_lossy(mut_resp_body.view_of())
+                        let rout: RuleOutcome = apply_rules(resp_rules, mut_headers.clone(), rtext, mut_status)
+                        mut_status = rout.status
+                        mut_headers = rout.headers.clone()
+                        mut_resp_body = std.bytes.of_str(rout.body.clone())
+                        if rout.matched.len > 0u64 { flow.matched_rule = rout.matched.clone() }
+                        if rout.blocked { flow.error = "blocked by rule ${rout.matched}" }
+                    }
+                    if store_intercept_enabled(ctx.store, "response") {
+                        let item: InterceptItem = InterceptItem {
+                            phase: "response",
+                            method: method.clone(),
+                            host: host.clone(),
+                            path: target.clone(),
+                            status: mut_status,
+                            headers: mut_headers.clone(),
+                            body: std.text.from_utf8_lossy(mut_resp_body.view_of()),
+                            created_ms: now_ms(),
+                        }
+                        let iid: u64 = store_intercept_create(ctx.store, item)
+                        let res: InterceptResolution = wait_intercept(ctx.store, iid)
+                        match res.action {
+                            "drop" => {
+                                let msg: str = "response dropped in intercept"
+                                let out: H3ResponseOut = h3_simple_response(403u16, "${msg}\n")
+                                flow.status = 403u16
+                                flow.resp_headers = "Content-Type: text/plain"
+                                flow.resp_body = "${msg}\n"
+                                flow.resp_body_len = flow.resp_body.len
+                                flow.matched_rule = "intercept"
+                                flow.error = msg.clone()
+                                let _ = finish_flow(ctx, flow)
+                                return out
+                            }
+                            "edit" => {
+                                mut_headers = res.headers.clone()
+                                mut_resp_body = std.bytes.of_str(res.body.clone())
+                                flow.matched_rule = "intercept"
+                            }
+                            _ => (),
+                        }
+                    }
+                    let cap_r: u64 = if mut_resp_body.len() > CAPTURE_CAP { CAPTURE_CAP } else { mut_resp_body.len() }
+                    flow.status = mut_status
+                    flow.resp_headers = mut_headers.clone()
+                    flow.resp_content_type = header_lookup(mut_headers.clone(), "content-type") ?? ""
+                    flow.resp_body = std.text.from_utf8_lossy(mut_resp_body.view_of()[0..cap_r])
+                    flow.resp_body_len = mut_resp_body.len()
+                    flow.resp_truncated = mut_resp_body.len() > CAPTURE_CAP
+                    flow.kind = if headers_contain_type(mut_headers.clone(), "text/event-stream") { "sse" } else { "http" }
+                    let out: H3ResponseOut = h3_response_from_h1(mut_status, mut_headers, mut_resp_body)
+                    let _ = finish_flow(ctx, flow)
+                    out
+                }
+            }
+        }
+    }
+}
+
+pub fn h3_server_build(addr: str, host: str, ctx: ProxyCtx) -> Result<http.h3.Server, str> needs { quic.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let sock_res: Result<std.sys.SocketAddr, str> = try {
+        Result.Ok(std.sys.SocketAddr.parse(addr)?)
+    } catch {
+        e => Result.Err("bad HTTP/3 listen address '${addr}': ${e}")
+    }
+    let sock: std.sys.SocketAddr = match sock_res {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err(e),
+    }
+    let ca_res: Result<CaAuthority, CaError> = try { Result.Ok(load_ca(ctx.ca_dir.clone())?) } catch { e => Result.Err(e) }
+    let ca: CaAuthority = match ca_res {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err("HTTP/3 CA load failed: ${e}"),
+    }
+    let leaf_res: Result<LeafCert, CaError> = try { Result.Ok(ca.mint_leaf(host.clone(), std.sys.Clock.wall(), 30u64)?) } catch { e => Result.Err(e) }
+    let leaf: LeafCert = match leaf_res {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err("HTTP/3 leaf mint failed: ${e}"),
+    }
+    let LeafCert { host: _, cert_der: _, cert_pem, key_pem } = leaf
+    let qcfg: quic.ServerConfig = quic.ServerConfig {
+        cert_pem: std.bytes.Bytes.from_vec(cert_pem),
+        key_pem: std.bytes.Bytes.from_vec(key_pem),
+        alpn: [http.h3.ALPN],
+        transport: quic.TransportConfig {},
+        max_connections: 1024u64,
+    }
+    let hcfg: http.h3.Config = http.h3.Config {}
+    let bound: Result<http.h3.Server, http.h3.Error> = try {
+        Result.Ok(http.h3.Server.bind(sock, qcfg, hcfg)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match bound {
+        Result.Ok { value: s } => Result.Ok(s),
+        Result.Err { error: e } => Result.Err("HTTP/3 bind failed: ${std.text.show(e)}"),
+    }
+}
+
+pub fn h3_proxy_serve(move server: http.h3.Server, ctx: ProxyCtx, max_requests: u64) needs { quic.Native, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let pending: Map<u64, H3PendingReq> = Map.new()
+    let handled: u64 = 0u64
+    let running: bool = true
+    while running {
+        let drove: bool = try {
+            server.drive_once(5u64)?
+            true
+        } catch {
+            e => {
+                let _ = e
+                false
+            },
+        }
+        if !drove { break }
+        while server.next_event() is Option.Some { value: ev } {
+            match ev {
+                http.h3.ServerEvent.Headers { conn_id, stream_id, headers, fin } => {
+                    let key: u64 = h3_pending_key(conn_id, stream_id)
+                    match h3_parse_request_headers(headers) {
+                        Result.Ok { value: req } => {
+                            if fin {
+                                let out: H3ResponseOut = h3_exchange(ctx, move req)
+                                let _ = try { server.send_response_bytes(conn_id, stream_id, out.status, out.headers, out.body.view_of())?; true } catch { e => { let _ = e; false } }
+                                handled += 1u64
+                            } else {
+                                pending.insert(key, req)
+                            }
+                        }
+                        Result.Err { error: msg } => {
+                            let out: H3ResponseOut = h3_simple_response(400u16, "${msg}\n")
+                            let _ = try { server.send_response_bytes(conn_id, stream_id, out.status, out.headers, out.body.view_of())?; true } catch { e => { let _ = e; false } }
+                            handled += 1u64
+                        }
+                    }
+                }
+                http.h3.ServerEvent.Data { conn_id, stream_id, data, fin } => {
+                    let key: u64 = h3_pending_key(conn_id, stream_id)
+                    let n: u64 = data.len()
+                    match pending.remove(key) {
+                        Option.Some { value: req } => {
+                            if !req.too_large {
+                                if req.body_len + n > BUFFER_BODY_CAP {
+                                    req.too_large = true
+                                } else {
+                                    req.body.push_bytes(data.view_of())
+                                }
+                            }
+                            req.body_len += n
+                            if fin {
+                                let out: H3ResponseOut = if req.too_large {
+                                    h3_simple_response(413u16, "request body exceeds 16 MiB HTTP/3 limit\n")
+                                } else {
+                                    h3_exchange(ctx, move req)
+                                }
+                                let _ = try { server.send_response_bytes(conn_id, stream_id, out.status, out.headers, out.body.view_of())?; true } catch { e => { let _ = e; false } }
+                                handled += 1u64
+                            } else {
+                                pending.insert(key, req)
+                            }
+                        }
+                        Option.None => (),
+                    }
+                    server.recycle_buf(conn_id, move data)
+                }
+                http.h3.ServerEvent.Finished { conn_id, stream_id } => {
+                    let key: u64 = h3_pending_key(conn_id, stream_id)
+                    match pending.remove(key) {
+                        Option.Some { value: req } => {
+                            let out: H3ResponseOut = if req.too_large {
+                                h3_simple_response(413u16, "request body exceeds 16 MiB HTTP/3 limit\n")
+                            } else {
+                                h3_exchange(ctx, req)
+                            }
+                            let _ = try { server.send_response_bytes(conn_id, stream_id, out.status, out.headers, out.body.view_of())?; true } catch { e => { let _ = e; false } }
+                            handled += 1u64
+                        }
+                        Option.None => (),
+                    }
+                }
+                http.h3.ServerEvent.StreamReset { conn_id, stream_id, error_code: _ } => {
+                    let _ = pending.remove(h3_pending_key(conn_id, stream_id))
+                }
+                http.h3.ServerEvent.PeerClosed { conn_id, is_application: _, code: _ } => {
+                    let keys: Vec<u64> = []
+                    for k in pending.keys_view() {
+                        if (k >> 32u64) == conn_id { keys.push(k) }
+                    }
+                    for k in keys { let _ = pending.remove(k) }
+                }
+                _ => (),
+            }
+        }
+        let flushed: bool = try {
+            server.flush_all()?
+            true
+        } catch {
+            e => {
+                let _ = e
+                false
+            },
+        }
+        if !flushed { break }
+        if max_requests > 0u64 && handled >= max_requests {
+            running = false
+        }
+    }
+    if max_requests > 0u64 && handled >= max_requests {
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    server.close()
+}
+
+pub fn h3_proxy_run(ctx: ProxyCtx, addr: str, host: str) needs { quic.Native, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } {
+    match h3_server_build(addr.clone(), host, ctx) {
+        Result.Ok { value: server } => {
+            let bound: std.sys.SocketAddr = http.h3.Server.local_addr(server)
+            std.sys.Stdio.eprintln("bloodprxy: HTTP/3 proxy listening on ${addr} (server name '${host}')")
+            let _ = bound
+            h3_proxy_serve(server, ctx, 0u64)
+        }
+        Result.Err { error: msg } => {
+            std.sys.Stdio.eprintln("bloodprxy: ${msg}")
+        }
+    }
+}

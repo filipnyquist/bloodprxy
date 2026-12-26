@@ -1,7 +1,7 @@
 namespace bloodprxy
 
 test "CLI version help and unknown command report through capture" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+    provide { quic.Native, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let code: u8 = run_cli(["version"])
         assert code == 0u8
         let version_out: str = std.sys.Stdio.Capture.stdout_text()?
@@ -18,7 +18,7 @@ test "CLI version help and unknown command report through capture" {
         let proxy_help: u8 = run_cli(["proxy", "--help"])
         assert proxy_help == 0u8
         let ph: str = std.sys.Stdio.Capture.stdout_text()?
-        assert ph.contains("--proxy-auth USER:PASS") && ph.contains("--upstream-proxy") && ph.contains("BLOODPROXY_UPSTREAM_PROXY") && ph.contains("--h1-handlers N") && ph.contains("BLOODPROXY_H1_HANDLERS") && ph.contains("--upstream-h2c") && ph.contains("BLOODPROXY_UPSTREAM_H2C")
+        assert ph.contains("--proxy-auth USER:PASS") && ph.contains("--upstream-proxy") && ph.contains("BLOODPROXY_UPSTREAM_PROXY") && ph.contains("--h1-handlers N") && ph.contains("BLOODPROXY_H1_HANDLERS") && ph.contains("--upstream-h2c") && ph.contains("BLOODPROXY_UPSTREAM_H2C") && ph.contains("--h3-addr IP:PORT") && ph.contains("BLOODPROXY_H3_ADDR") && ph.contains("--h3-host NAME")
         std.sys.Stdio.Capture.clear_stdout()
         let mcp_help: u8 = run_cli(["mcp-stdio", "--help"])
         assert mcp_help == 0u8
@@ -36,11 +36,17 @@ test "CLI version help and unknown command report through capture" {
         assert h1_bad == 1u8
         let h1_err: str = std.sys.Stdio.Capture.stderr_text()?
         assert h1_err.contains("--h1-handlers must be between 1 and 128")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let h3_bad: u8 = run_cli(["proxy", "--h3-addr", "bad"])
+        assert h3_bad == 1u8
+        let h3_err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert h3_err.contains("bad --h3-addr")
     }
 }
 
 test "CLI ca init show and mint work and refuse overwrite" {
-    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+    provide { quic.Native, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
         let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-cli")?
         defer std.r#test.TempDir.close_quiet(move td)
         let dir: str = std.path.join(td.path(), "ca")
