@@ -450,6 +450,18 @@ priv fn h2_headers_to_text(headers: Vec<http.H2Field>) -> str {
     out
 }
 
+priv fn h2_text_to_fields(text: str) -> Vec<http.H2Field> {
+    let out: Vec<http.H2Field> = []
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        let colon: u64 = trimmed.find(":") ?? 0u64
+        if colon > 0u64 {
+            out.push(h2_field(trimmed[0..colon].trim(), trimmed[colon + 1u64..trimmed.len].trim()))
+        }
+    }
+    out
+}
+
 priv fn h2_handle_event(
     move s: H2Session,
     mut pending: Vec<H2Pending>,
@@ -1272,6 +1284,98 @@ priv fn h2_active_fd(a: H2Active) -> i32 needs { std.sys.Net } {
     }
 }
 
+priv fn h2_cleanup_waits(w: Vec<H2WaitReq>, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Fs } {
+    for item in w {
+        let H2WaitReq { iid, sid: _, method: _, scheme: _, authority: _, host: _, port: _, target: _, hdrs: _, body: _, flow } = item
+        let _ = store_intercept_resolve(ctx.store, iid, "drop", "", "")
+        let _ = store_intercept_poll(ctx.store, iid)
+        let f: Flow = flow
+        f.error = "downstream closed"
+        let _ = finish_flow(ctx, f)
+    }
+}
+
+priv fn h2_step_waits(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    ctx: ProxyCtx,
+    move waits: Vec<H2WaitReq>,
+    move acts: Vec<H2Active>,
+    move pl: Vec<H2PoolConn>,
+    move h1pl: Vec<H1PoolConn>,
+) -> (H2Session, Vec<H2WaitReq>, Vec<H2Active>, Vec<H2PoolConn>, Vec<H1PoolConn>, bool) needs {
+    std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots
+} {
+    let result: (H2Session, Vec<H2WaitReq>, Vec<H2WaitReq>, Vec<H2Active>, Vec<H2PoolConn>, Vec<H1PoolConn>, bool) = loop (
+        ds: H2Session = s,
+        rem: Vec<H2WaitReq> = waits,
+        kept: Vec<H2WaitReq> = [],
+        a: Vec<H2Active> = acts,
+        p: Vec<H2PoolConn> = pl,
+        h: Vec<H1PoolConn> = h1pl,
+        stop: bool = false,
+    ) {
+        if stop { break (ds, rem, kept, a, p, h, true) }
+        match std.Vec.try_remove<H2WaitReq>(mut rem, 0u64) {
+            Option.None => break (ds, rem, kept, a, p, h, false),
+            Option.Some { value: w } => {
+                match store_intercept_poll(ctx.store, w.iid) {
+                    Option.None => {
+                        kept.push(w)
+                        continue(ds, rem, kept, a, p, h, false)
+                    }
+                    Option.Some { value: res } => {
+                        let H2WaitReq { iid: _, sid, method, scheme, authority, host, port, target, hdrs: hdrs0, body: body0, flow } = w
+                        let action: str = res.action.clone()
+                        if action == "drop" {
+                            let body: Vec<u8> = std.bytes.of_str("dropped by interceptor\n")
+                            let (d1, _ok, pump) = h2_reply_buffered(ds, mut pending, mut ready, cap, sid, 403u16, "Content-Type: text/plain\r\n", body)
+                            let f: Flow = flow
+                            f.status = 403u16
+                            f.resp_headers = "Content-Type: text/plain"
+                            f.resp_body = "dropped by interceptor\n"
+                            f.resp_body_len = f.resp_body.len
+                            f.matched_rule = "intercept"
+                            let _ = finish_flow(ctx, f)
+                            continue(d1, rem, kept, a, p, h, pump.stop)
+                        }
+                        let mut_hdrs: str = hdrs0
+                        let mut_body: Vec<u8> = body0
+                        let f2: Flow = flow
+                        if action == "edit" {
+                            mut_hdrs = res.headers.clone()
+                            mut_body = std.bytes.of_str(res.body.clone())
+                            f2.req_headers = mut_hdrs.clone()
+                            f2.req_body = res.body.clone()
+                            f2.req_body_len = mut_body.len()
+                            f2.req_truncated = false
+                            f2.matched_rule = "intercept"
+                        }
+                        let (d2, out) = h2_start_fast_continue(ds, mut pending, mut ready, cap, sid, ctx, move method, move scheme, move authority, move target, move host, port, mut_hdrs, mut_body, move f2, p, h)
+                        match out {
+                            H2StartOut.Active { active, pool: p2, h1pool: h2p } => {
+                                let a2: Vec<H2Active> = a
+                                std.Vec.push_linear<H2Active>(mut a2, move active)
+                                continue(d2, rem, kept, a2, p2, h2p, false)
+                            }
+                            H2StartOut.Pool { pool: p2, h1pool: h2p } => continue(d2, rem, kept, a, p2, h2p, false),
+                            H2StartOut.Stopped { pool: p2, h1pool: h2p, stop: s2 } => continue(d2, rem, kept, a, p2, h2p, s2),
+                            H2StartOut.WaitReq { wait: w2, pool: p2, h1pool: h2p } => {
+                                rem.push(w2)
+                                continue(d2, rem, kept, a, p2, h2p, false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (ds_end, rem_end, kept_end, a_end, p_end, h_end, stop_end) = result
+    (ds_end, kept_end, a_end, p_end, h_end, stop_end)
+}
+
 pub fn handle_h2_connection(
     move client: BufRead,
     ctx: ProxyCtx,
@@ -1291,25 +1395,36 @@ pub fn handle_h2_connection(
     let acts0: Vec<H2Active> = std.Vec.new_linear<H2Active>()
     let pool0: Vec<H2PoolConn> = std.Vec.new_linear<H2PoolConn>()
     let h1pl0: Vec<H1PoolConn> = std.Vec.new_linear<H1PoolConn>()
-    let result: (H2Session, Vec<H2Active>, Vec<H2PoolConn>, Vec<H1PoolConn>) = loop (
+    let result: (H2Session, Vec<H2Active>, Vec<H2PoolConn>, Vec<H1PoolConn>, Vec<H2WaitReq>) = loop (
         ds: H2Session = session0,
         acts: Vec<H2Active> = acts0,
         pl: Vec<H2PoolConn> = pool0,
         h1pl: Vec<H1PoolConn> = h1pl0,
+        waits: Vec<H2WaitReq> = [],
         stop: bool = false,
     ) {
-        if stop { break (ds, acts, pl, h1pl) }
+        if stop { break (ds, acts, pl, h1pl, waits) }
+        if waits.len() > 0u64 {
+            let (dw, waits_w, aw, pw, hw, stop_w) = h2_step_waits(ds, mut pending, mut ready, BUFFER_BODY_CAP, ctx, move waits, move acts, move pl, move h1pl)
+            ds = dw
+            waits = waits_w
+            acts = aw
+            pl = pw
+            h1pl = hw
+            stop = stop_w
+        }
+        if stop { break (ds, acts, pl, h1pl, waits) }
         if ds.has_buffered() || fd_readable(ds.fd()) {
             let (d2, out) = ds.read_event()
             match out {
                 H2EventOut.Event { event } => {
                     let (d3, flags) = h2_handle_event(d2, mut pending, mut ready, event, BUFFER_BODY_CAP)
-                    if flags.goaway { break (d3, acts, pl, h1pl) }
-                    continue(d3, acts, pl, h1pl, false)
+                    if flags.goaway { break (d3, acts, pl, h1pl, waits) }
+                    continue(d3, acts, pl, h1pl, waits, false)
                 }
-                H2EventOut.Progress => continue(d2, acts, pl, h1pl, false),
-                H2EventOut.Eof => break (d2, acts, pl, h1pl),
-                H2EventOut.Error { message: _ } => break (d2, acts, pl, h1pl),
+                H2EventOut.Progress => continue(d2, acts, pl, h1pl, waits, false),
+                H2EventOut.Eof => break (d2, acts, pl, h1pl, waits),
+                H2EventOut.Error { message: _ } => break (d2, acts, pl, h1pl, waits),
             }
         }
         match ready.try_remove(0u64) {
@@ -1319,20 +1434,25 @@ pub fn handle_h2_connection(
                         let marker: bool = h2_connect_marker(item.headers) is Option.Some { .. }
                         if marker || !store_h2_fast_enabled(ctx.store) {
                             let (d2, stop2) = h2_process_stream(ds, mut pending, mut ready, BUFFER_BODY_CAP, sid, move item, ctx, scheme_hint, host_hint, port_hint, secured)
-                            continue(d2, acts, pl, h1pl, stop2)
+                            continue(d2, acts, pl, h1pl, waits, stop2)
                         }
                         let (d2, out) = h2_start_fast(ds, mut pending, mut ready, BUFFER_BODY_CAP, sid, move item, ctx, scheme_hint, host_hint, port_hint, secured, move pl, move h1pl)
                         match out {
                             H2StartOut.Active { active, pool: pl2, h1pool: hp2 } => {
                                 let a2: Vec<H2Active> = acts
                                 std.Vec.push_linear<H2Active>(mut a2, move active)
-                                continue(d2, a2, pl2, hp2, false)
+                                continue(d2, a2, pl2, hp2, waits, false)
                             }
-                            H2StartOut.Pool { pool: pl2, h1pool: hp2 } => continue(d2, acts, pl2, hp2, false),
-                            H2StartOut.Stopped { pool: pl2, h1pool: hp2, stop: stop2 } => continue(d2, acts, pl2, hp2, stop2),
+                            H2StartOut.Pool { pool: pl2, h1pool: hp2 } => continue(d2, acts, pl2, hp2, waits, false),
+                            H2StartOut.Stopped { pool: pl2, h1pool: hp2, stop: stop2 } => continue(d2, acts, pl2, hp2, waits, stop2),
+                            H2StartOut.WaitReq { wait: w2, pool: pl2, h1pool: hp2 } => {
+                                let wv: Vec<H2WaitReq> = waits
+                                wv.push(w2)
+                                continue(d2, acts, pl2, hp2, wv, false)
+                            }
                         }
                     }
-                    Option.None => continue(ds, acts, pl, h1pl, false),
+                    Option.None => continue(ds, acts, pl, h1pl, waits, false),
                 }
             }
             Option.None => (),
@@ -1352,19 +1472,21 @@ pub fn handle_h2_connection(
         let hp2: Vec<H1PoolConn> = h1pl
         let (d3, pl2, work2, scount) = h2_step_pool(d2, mut pending, mut ready, BUFFER_BODY_CAP, ctx, move pl)
         if !(work1 || work2) {
+            let short_wait: bool = waits.len() > 0u64 || (store_intercept_enabled(ctx.store, "response") && (acts2.len() > 0u64 || pl2.len() > 0u64))
             if acount > 0u64 || scount > 0u64 {
                 let wait_fds: Vec<i32> = Vec.with_capacity<i32>(2u64 + acount + scount)
                 wait_fds.push(d3.fd())
                 for i in 0..acts2.len() { wait_fds.push(h2_active_fd(acts2[i])) }
                 for i in 0..pl2.len() { wait_fds.push(pl2[i].session.fd()) }
-                h2_wait_many(wait_fds, 50_000_000u64)
+                h2_wait_many(wait_fds, if short_wait { 5_000_000u64 } else { 50_000_000u64 })
             } else {
-                h2_wait_fd(d3.fd(), 100_000_000u64)
+                h2_wait_fd(d3.fd(), if short_wait { 5_000_000u64 } else { 100_000_000u64 })
             }
         }
-        continue(d3, acts2, pl2, hp2, false)
+        continue(d3, acts2, pl2, hp2, waits, false)
     }
-    let (ds_end, acts_end, pl_end, h1pl_end) = result
+    let (ds_end, acts_end, pl_end, h1pl_end, waits_end) = result
+    h2_cleanup_waits(waits_end, ctx)
     h2_cleanup_actives(move acts_end, ctx)
     h2_cleanup_pool(move pl_end, ctx)
     h1_cleanup_pool(move h1pl_end)
@@ -3136,10 +3258,12 @@ pub linear struct H2Active {
     priv port: u16,
     priv scheme: str,
     priv keep_alive: bool = false,
+    priv wait_iid: u64 = 0u64,
 }
 
 pub linear enum H2StepOut {
     Continue { active: H2Active },
+    Wait { active: H2Active },
     Keep { conn: H1PoolConn },
     Done,
 }
@@ -3149,7 +3273,7 @@ priv fn h2_free_active_vec(move v: Vec<H2Active>) needs { std.sys.Net } {
         Result.Ok { value: _ } => (),
         Result.Err { error: bad } => {
             std.Vec.drain_with<H2Active>(move bad, |move a: H2Active| {
-                let H2Active { did: _, flow, upstream, phase: _, frame_kind: _, rem: _, dec: _, is_head: _, host: _, port: _, scheme: _, keep_alive: _ } = move a
+                let H2Active { did: _, flow, upstream, phase: _, frame_kind: _, rem: _, dec: _, is_head: _, host: _, port: _, scheme: _, keep_alive: _, wait_iid: _ } = move a
                 let _ = flow
                 match move upstream {
                     H2UpLink.H1 { br } => br.close(),
@@ -3165,7 +3289,7 @@ priv fn h2_cleanup_actives(move v: Vec<H2Active>, ctx: ProxyCtx) -> () needs { s
     loop {
         match std.Vec.try_pop<H2Active>(mut cur) {
             Option.Some { value: a } => {
-                let H2Active { did: _, flow, upstream, phase: _, frame_kind: _, rem: _, dec: _, is_head: _, host: _, port: _, scheme: _, keep_alive: _ } = move a
+                let H2Active { did: _, flow, upstream, phase: _, frame_kind: _, rem: _, dec: _, is_head: _, host: _, port: _, scheme: _, keep_alive: _, wait_iid: _ } = move a
                 match move upstream {
                     H2UpLink.H1 { br } => br.close(),
                     H2UpLink.H2 { up, uid: _ } => up.close(),
@@ -3186,7 +3310,7 @@ priv fn h2_active_step(
     ctx: ProxyCtx,
     move a: H2Active,
 ) -> (H2Session, H2StepOut) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll } {
-    let H2Active { did, flow, upstream, phase, frame_kind, rem, dec, is_head, host, port, scheme, keep_alive } = move a
+    let H2Active { did, flow, upstream, phase, frame_kind, rem, dec, is_head, host, port, scheme, keep_alive, wait_iid } = move a
     let _ = host
     let _ = port
     let _ = scheme
@@ -3197,9 +3321,76 @@ priv fn h2_active_step(
             (s, H2StepOut.Done)
         }
         H2UpLink.H1 { br } => {
+            if phase == 3u8 {
+                match store_intercept_poll(ctx.store, wait_iid) {
+                    Option.None => {
+                        return (s, H2StepOut.Wait { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: br }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } })
+                    }
+                    Option.Some { value: res } => {
+                        let action: str = res.action.clone()
+                        if action == "drop" {
+                            br.close()
+                            let msg: str = "response dropped in intercept"
+                            let body: Vec<u8> = std.bytes.of_str("${msg}\n")
+                            let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, did, 403u16, "Content-Type: text/plain\r\n", body)
+                            flow.status = 403u16
+                            flow.resp_headers = "Content-Type: text/plain"
+                            flow.resp_body = "${msg}\n"
+                            flow.resp_body_len = flow.resp_body.len
+                            flow.matched_rule = "intercept"
+                            flow.error = msg.clone()
+                            let _ = finish_flow(ctx, flow)
+                            let _ = pump
+                            return (s1, H2StepOut.Done)
+                        }
+                        if action == "edit" {
+                            if res.body.len > 0u64 {
+                                br.close()
+                                let body: Vec<u8> = std.bytes.of_str(res.body.clone())
+                                let status: u16 = flow.status
+                                let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, did, status, res.headers.clone(), body)
+                                flow.resp_headers = res.headers.clone()
+                                flow.resp_body = res.body.clone()
+                                flow.resp_body_len = res.body.len
+                                flow.resp_truncated = false
+                                flow.matched_rule = "intercept"
+                                let _ = finish_flow(ctx, flow)
+                                let _ = pump
+                                return (s1, H2StepOut.Done)
+                            }
+                            flow.resp_headers = res.headers.clone()
+                            flow.resp_content_type = header_lookup(res.headers.clone(), "content-type") ?? ""
+                            flow.matched_rule = "intercept"
+                        }
+                        let rstatus: u16 = flow.status
+                        let rheaders: str = flow.resp_headers.clone()
+                        let no_body: bool = is_head || rstatus == 204u16 || rstatus == 304u16 || (rstatus >= 100u16 && rstatus < 200u16)
+                        let forced_len: Option<u64> = if frame_kind == 1u8 && !no_body { Option.Some { value: rem } } else { Option.None }
+                        let bodyless: bool = no_body || frame_kind == 0u8 || (frame_kind == 1u8 && rem == 0u64)
+                        let fields: Vec<http.H2Field> = h2_response_fields(rstatus, rheaders, forced_len)
+                        let (s1, sent) = s.send_headers(did, move fields, bodyless)
+                        if !sent || s1.broken().len > 0u64 {
+                            br.close()
+                            flow.error = "client write failed"
+                            let _ = finish_flow(ctx, flow)
+                            return (s1, H2StepOut.Done)
+                        }
+                        if bodyless {
+                            flow.kind = if headers_contain_type(flow.resp_headers, "text/event-stream") { "sse" } else { "http" }
+                            let _ = finish_flow(ctx, flow)
+                            if keep_alive {
+                                return (s1, H2StepOut.Keep { conn: H1PoolConn { br: br, host: host, port: port, scheme: scheme } })
+                            }
+                            br.close()
+                            return (s1, H2StepOut.Done)
+                        }
+                        return (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: br }, phase: 2u8, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: 0u64 } })
+                    }
+                }
+            }
             if phase == 1u8 {
                 if !(br.has_buffered() || fd_readable(br.fd())) {
-                    return (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: br }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } })
+                    return (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: br }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } })
                 }
                 let (up2, rr) = read_response_head(br, is_head)
                 match rr {
@@ -3264,6 +3455,30 @@ priv fn h2_active_step(
                             _ => Option.None,
                         }
                         let bodyless: bool = no_body || rh.framing is Framing.Empty || (rh.framing is Framing.Sized { len: 0u64 })
+                        let fk: u8 = match rh.framing {
+                            Framing.Sized { len: _ } => 1u8,
+                            Framing.Chunked => 2u8,
+                            Framing.UntilClose => 3u8,
+                            Framing.Empty => 0u8,
+                        }
+                        let new_rem: u64 = match rh.framing {
+                            Framing.Sized { len } => len,
+                            _ => 0u64,
+                        }
+                        if store_intercept_enabled(ctx.store, "response") {
+                            let item_i: InterceptItem = InterceptItem {
+                                phase: "response-headers",
+                                method: flow.method.clone(),
+                                host: flow.host.clone(),
+                                path: flow.path.clone(),
+                                status: rstatus,
+                                headers: rheaders.clone(),
+                                body: "",
+                                created_ms: now_ms(),
+                            }
+                            let iid: u64 = store_intercept_create(ctx.store, item_i)
+                            return (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: 3u8, frame_kind: fk, rem: new_rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: reuse_ok, wait_iid: iid } })
+                        }
                         let fields: Vec<http.H2Field> = h2_response_fields(rstatus, rheaders, forced_len)
                         let (s1, sent) = s.send_headers(did, move fields, bodyless)
                         if !sent || s1.broken().len > 0u64 {
@@ -3281,26 +3496,16 @@ priv fn h2_active_step(
                             up2.close()
                             return (s1, H2StepOut.Done)
                         }
-                        let fk: u8 = match rh.framing {
-                            Framing.Sized { len: _ } => 1u8,
-                            Framing.Chunked => 2u8,
-                            Framing.UntilClose => 3u8,
-                            Framing.Empty => 0u8,
-                        }
-                        let new_rem: u64 = match rh.framing {
-                            Framing.Sized { len } => len,
-                            _ => 0u64,
-                        }
-                        (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: 2u8, frame_kind: fk, rem: new_rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: reuse_ok } })
+                        (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: 2u8, frame_kind: fk, rem: new_rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: reuse_ok, wait_iid: 0u64 } })
                     }
                 }
             } else {
                 // phase 2 streaming H1 body
                 if s.queued_out(did) > 4_194_304u64 {
-                    return (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: br }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } })
+                    return (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: br }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } })
                 }
                 if !(br.has_buffered() || fd_readable(br.fd())) {
-                    return (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: br }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } })
+                    return (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: br }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } })
                 }
                 if frame_kind == 1u8 {
                     let ask: u64 = if rem > 16_384u64 { 16_384u64 } else { rem }
@@ -3335,7 +3540,7 @@ priv fn h2_active_step(
                                 up3.close()
                                 return (s1, H2StepOut.Done)
                             }
-                            (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up3 }, phase: phase, frame_kind: frame_kind, rem: rem - take, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } })
+                            (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up3 }, phase: phase, frame_kind: frame_kind, rem: rem - take, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } })
                         }
                         IoFlow.Eof => {
                             up2.close()
@@ -3344,7 +3549,7 @@ priv fn h2_active_step(
                             let _ = finish_flow(ctx, flow)
                             (s1, H2StepOut.Done)
                         }
-                        IoFlow.WouldBlock => (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } }),
+                        IoFlow.WouldBlock => (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } }),
                         IoFlow.Error { message } => {
                             up2.close()
                             let s1: H2Session = s.reset_stream(did, http.H2Code.Internal)
@@ -3400,9 +3605,9 @@ priv fn h2_active_step(
                                             up3.close()
                                             return (s1, H2StepOut.Done)
                                         }
-                                        (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up3 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } })
+                                        (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up3 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } })
                                     } else {
-                                        (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up3 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } })
+                                        (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up3 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } })
                                     }
                                 }
                             }
@@ -3431,7 +3636,7 @@ priv fn h2_active_step(
                                 }
                             }
                         }
-                        IoFlow.WouldBlock => (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } }),
+                        IoFlow.WouldBlock => (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } }),
                         IoFlow.Error { message } => {
                             up2.close()
                             let s1: H2Session = s.reset_stream(did, http.H2Code.Internal)
@@ -3459,7 +3664,7 @@ priv fn h2_active_step(
                                 let _ = finish_flow(ctx, flow)
                                 return (s1, H2StepOut.Done)
                             }
-                            (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } })
+                            (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } })
                         }
                         IoFlow.Eof => {
                             let empty: [u8] = []
@@ -3473,7 +3678,7 @@ priv fn h2_active_step(
                             let _ = finish_flow(ctx, flow)
                             (s1, H2StepOut.Done)
                         }
-                        IoFlow.WouldBlock => (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive } }),
+                        IoFlow.WouldBlock => (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } }),
                         IoFlow.Error { message } => {
                             up2.close()
                             let s1: H2Session = s.reset_stream(did, http.H2Code.Internal)
@@ -3508,7 +3713,7 @@ priv fn h2_step_actives(
     let result: (H2Session, Vec<H2Active>, Vec<H2Active>, Vec<H1PoolConn>, bool, u64) = loop (ds: H2Session = s, rem: Vec<H2Active> = acts, kept: Vec<H2Active> = kept0, rets: Vec<H1PoolConn> = ret0, worked: bool = false, count: u64 = 0u64) {
         match std.Vec.try_pop<H2Active>(mut rem) {
             Option.Some { value: item } => {
-                if !h2_active_readable(item) {
+                if !(item.phase == 3u8 || h2_active_readable(item)) {
                     let k0: Vec<H2Active> = kept
                     std.Vec.push_linear<H2Active>(mut k0, move item)
                     continue(ds, rem, k0, rets, worked, count + 1u64)
@@ -3519,6 +3724,11 @@ priv fn h2_step_actives(
                         let k2: Vec<H2Active> = kept
                         std.Vec.push_linear<H2Active>(mut k2, move a2)
                         continue(ds2, rem, k2, rets, true, count + 1u64)
+                    }
+                    H2StepOut.Wait { active: a2 } => {
+                        let k2: Vec<H2Active> = kept
+                        std.Vec.push_linear<H2Active>(mut k2, move a2)
+                        continue(ds2, rem, k2, rets, worked, count + 1u64)
                     }
                     H2StepOut.Keep { conn } => {
                         let r2: Vec<H1PoolConn> = rets
@@ -3541,6 +3751,12 @@ pub struct H2PoolStream {
     priv did: u32,
     priv flow: Flow,
     priv headers_sent: bool,
+    priv waiting: bool = false,
+    priv wait_iid: u64 = 0u64,
+    priv wait_end: bool = false,
+    priv wait_body: Vec<u8> = [],
+    priv wait_trailers: str = "",
+    priv wait_has_trailers: bool = false,
 }
 
 pub linear struct H2PoolConn {
@@ -3556,10 +3772,25 @@ priv linear enum H2LocalTake {
     Conn { conn: H2PoolConn },
 }
 
+pub struct H2WaitReq {
+    priv iid: u64,
+    priv sid: u32,
+    priv method: str,
+    priv scheme: str,
+    priv authority: str,
+    priv host: str,
+    priv port: u16,
+    priv target: str,
+    priv hdrs: str,
+    priv body: Vec<u8>,
+    priv flow: Flow,
+}
+
 pub linear enum H2StartOut {
     Active { active: H2Active, pool: Vec<H2PoolConn>, h1pool: Vec<H1PoolConn> },
     Pool { pool: Vec<H2PoolConn>, h1pool: Vec<H1PoolConn> },
     Stopped { pool: Vec<H2PoolConn>, h1pool: Vec<H1PoolConn>, stop: bool },
+    WaitReq { wait: H2WaitReq, pool: Vec<H2PoolConn>, h1pool: Vec<H1PoolConn> },
 }
 
 priv fn h2_free_pool_empty(move v: Vec<H2PoolConn>) needs { std.sys.Net } {
@@ -3631,7 +3862,7 @@ priv fn h2_cleanup_pool(move v: Vec<H2PoolConn>, ctx: ProxyCtx) needs { std.sys.
                     h2_gpool_give(ctx.h2_pool, H2IdleConn { session: session, host: host, port: port, scheme: scheme })
                 } else {
                     for st in streams {
-                        let H2PoolStream { uid: _, did: _, flow, headers_sent: _ } = st
+                        let H2PoolStream { uid: _, did: _, flow, headers_sent: _, waiting: _, wait_iid: _, wait_end: _, wait_body: _, wait_trailers: _, wait_has_trailers: _ } = st
                         let f: Flow = flow
                         f.error = "downstream closed"
                         let _ = finish_flow(ctx, f)
@@ -3655,7 +3886,11 @@ priv fn h2_pool_finish_stream(
 ) -> H2Session needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     match streams.try_remove(idx) {
         Option.Some { value: st } => {
-            let H2PoolStream { uid: _, did, flow, headers_sent: _ } = st
+            let H2PoolStream { uid: _, did, flow, headers_sent: _, waiting, wait_iid, wait_end: _, wait_body: _, wait_trailers: _, wait_has_trailers: _ } = st
+            if waiting && wait_iid != 0u64 {
+                let _ = store_intercept_resolve(ctx.store, wait_iid, "drop", "", "")
+                let _ = store_intercept_poll(ctx.store, wait_iid)
+            }
             let f: Flow = flow
             if error.len > 0u64 {
                 f.error = error.clone()
@@ -3680,7 +3915,7 @@ priv fn h2_pool_fail_all(
     loop {
         match streams.try_pop() {
             Option.Some { value: st } => {
-                let H2PoolStream { uid: _, did, flow, headers_sent: _ } = st
+                let H2PoolStream { uid: _, did, flow, headers_sent: _, waiting: _, wait_iid: _, wait_end: _, wait_body: _, wait_trailers: _, wait_has_trailers: _ } = st
                 let f: Flow = flow
                 f.error = error.clone()
                 ds = ds.reset_stream(did, http.H2Code.Internal)
@@ -3752,6 +3987,29 @@ priv fn h2_pool_step_event(
                                     rheaders = out.headers.clone()
                                     if out.matched.len > 0u64 { streams[idx].flow.matched_rule = out.matched.clone() }
                                 }
+                                if store_intercept_enabled(ctx.store, "response") {
+                                    let item_i: InterceptItem = InterceptItem {
+                                        phase: "response-headers",
+                                        method: streams[idx].flow.method.clone(),
+                                        host: streams[idx].flow.host.clone(),
+                                        path: streams[idx].flow.path.clone(),
+                                        status: rstatus,
+                                        headers: rheaders.clone(),
+                                        body: "",
+                                        created_ms: now_ms(),
+                                    }
+                                    let iid: u64 = store_intercept_create(ctx.store, item_i)
+                                    streams[idx].flow.status = rstatus
+                                    streams[idx].flow.resp_headers = rheaders.clone()
+                                    streams[idx].flow.resp_content_type = header_lookup(rheaders.clone(), "content-type") ?? ""
+                                    streams[idx].waiting = true
+                                    streams[idx].wait_iid = iid
+                                    streams[idx].wait_end = end_stream
+                                    streams[idx].wait_body = []
+                                    streams[idx].wait_trailers = ""
+                                    streams[idx].wait_has_trailers = false
+                                    return (ds, session)
+                                }
                                 let is_head: bool = streams[idx].flow.method == "HEAD"
                                 let no_body: bool = is_head || rstatus == 204u16 || rstatus == 304u16
                                 let end_hdr: bool = end_stream || no_body
@@ -3790,6 +4048,17 @@ priv fn h2_pool_step_event(
                 Option.None => (ds, sess2),
                 Option.Some { value: idx } => {
                     let did: u32 = streams[idx].did
+                    if streams[idx].waiting {
+                        let cur_len: u64 = streams[idx].wait_body.len()
+                        if cur_len + n > BUFFER_BODY_CAP {
+                            let sr: H2Session = sess2.reset_stream(uid, http.H2Code.Cancel)
+                            let dsx: H2Session = h2_pool_finish_stream(ds, mut streams, idx, "intercepted response body exceeds 16 MiB", true, ctx)
+                            return (dsx, sr)
+                        }
+                        streams[idx].wait_body.push_bytes(bytes)
+                        if end_stream { streams[idx].wait_end = true }
+                        return (ds, sess2)
+                    }
                     if streams[idx].flow.resp_body_len < CAPTURE_CAP {
                         let room: u64 = CAPTURE_CAP - streams[idx].flow.resp_body_len
                         let take: u64 = if n > room { room } else { n }
@@ -3820,10 +4089,17 @@ priv fn h2_pool_step_event(
             match idx_opt {
                 Option.None => (ds, session),
                 Option.Some { value: idx } => {
-                    let did: u32 = streams[idx].did
-                    let (ds2, sent) = ds.send_trailers(did, move trailers)
-                    let ds3: H2Session = h2_pool_finish_stream(ds2, mut streams, idx, if sent { "" } else { "client trailer write failed" }, false, ctx)
-                    (ds3, session)
+                    if streams[idx].waiting {
+                        streams[idx].wait_trailers = h2_headers_to_text(trailers)
+                        streams[idx].wait_has_trailers = true
+                        streams[idx].wait_end = true
+                        (ds, session)
+                    } else {
+                        let did: u32 = streams[idx].did
+                        let (ds2, sent) = ds.send_trailers(did, move trailers)
+                        let ds3: H2Session = h2_pool_finish_stream(ds2, mut streams, idx, if sent { "" } else { "client trailer write failed" }, false, ctx)
+                        (ds3, session)
+                    }
                 }
             }
         }
@@ -3845,6 +4121,146 @@ priv fn h2_pool_step_event(
         }
         http.H2StreamEvent.GoAway { last: _, code: _ } => (ds, session),
     }
+}
+
+priv fn h2_pool_step_waits(
+    move ds0: H2Session,
+    move streams0: Vec<H2PoolStream>,
+    move session0: H2Session,
+    ctx: ProxyCtx,
+) -> (H2Session, Vec<H2PoolStream>, H2Session) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    let ds: H2Session = ds0
+    let session: H2Session = session0
+    let sts: Vec<H2PoolStream> = streams0
+    let i: u64 = 0u64
+    while i < sts.len() {
+        if !sts[i].waiting {
+            i += 1u64
+            continue
+        }
+        match store_intercept_poll(ctx.store, sts[i].wait_iid) {
+            Option.None => {
+                i += 1u64
+                continue
+            }
+            Option.Some { value: res } => {
+                let action: str = res.action.clone()
+                let did: u32 = sts[i].did
+                let uid: u32 = sts[i].uid
+                if action == "drop" {
+                    let body: Vec<u8> = std.bytes.of_str("response dropped in intercept\n")
+                    let fields: Vec<http.H2Field> = h2_response_fields(403u16, "Content-Type: text/plain\r\n", Option.Some { value: body.len() })
+                    let (ds1, sent) = ds.send_headers(did, move fields, false)
+                    let (ds2, okd) = if sent { ds1.send_data(did, body, true) } else { (ds1, false) }
+                    let s2: H2Session = session.reset_stream(uid, http.H2Code.Cancel)
+                    sts[i].flow.status = 403u16
+                    sts[i].flow.resp_headers = "Content-Type: text/plain"
+                    sts[i].flow.resp_content_type = "text/plain"
+                    sts[i].flow.resp_body = "response dropped in intercept\n"
+                    sts[i].flow.resp_body_len = sts[i].flow.resp_body.len
+                    sts[i].flow.matched_rule = "intercept"
+                    sts[i].flow.error = "response dropped in intercept"
+                    let err: str = if sent && okd { "" } else { "client write failed" }
+                    let ds3: H2Session = h2_pool_finish_stream(ds2, mut sts, i, err, false, ctx)
+                    ds = ds3
+                    session = s2
+                    continue
+                }
+                if action == "edit" && res.body.len > 0u64 {
+                    let body: Vec<u8> = std.bytes.of_str(res.body.clone())
+                    let status: u16 = sts[i].flow.status
+                    let fields: Vec<http.H2Field> = h2_response_fields(status, res.headers.clone(), Option.Some { value: body.len() })
+                    let (ds1, sent) = ds.send_headers(did, move fields, false)
+                    let (ds2, okd) = if sent { ds1.send_data(did, body, true) } else { (ds1, false) }
+                    let s2: H2Session = session.reset_stream(uid, http.H2Code.Cancel)
+                    sts[i].flow.resp_headers = res.headers.clone()
+                    sts[i].flow.resp_content_type = header_lookup(res.headers.clone(), "content-type") ?? ""
+                    sts[i].flow.resp_body = res.body.clone()
+                    sts[i].flow.resp_body_len = res.body.len
+                    sts[i].flow.resp_truncated = false
+                    sts[i].flow.matched_rule = "intercept"
+                    let err: str = if sent && okd { "" } else { "client write failed" }
+                    let ds3: H2Session = h2_pool_finish_stream(ds2, mut sts, i, err, false, ctx)
+                    ds = ds3
+                    session = s2
+                    continue
+                }
+                if action == "edit" {
+                    sts[i].flow.resp_headers = res.headers.clone()
+                    sts[i].flow.resp_content_type = header_lookup(res.headers.clone(), "content-type") ?? ""
+                    sts[i].flow.matched_rule = "intercept"
+                }
+                let wait_end: bool = sts[i].wait_end
+                let has_tr: bool = sts[i].wait_has_trailers
+                let blen: u64 = sts[i].wait_body.len()
+                let status: u16 = sts[i].flow.status
+                let headers_text: str = sts[i].flow.resp_headers.clone()
+                let is_head: bool = sts[i].flow.method == "HEAD"
+                let no_body: bool = is_head || status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
+                let bodyless: bool = no_body || (wait_end && blen == 0u64 && !has_tr)
+                let fields: Vec<http.H2Field> = h2_response_fields(status, headers_text, Option.None)
+                let (ds1, sent) = ds.send_headers(did, move fields, bodyless)
+                if !sent || ds1.broken().len > 0u64 {
+                    let s2: H2Session = session.reset_stream(uid, http.H2Code.Cancel)
+                    let ds2: H2Session = h2_pool_finish_stream(ds1, mut sts, i, "client write failed", false, ctx)
+                    ds = ds2
+                    session = s2
+                    continue
+                }
+                ds = ds1
+                if bodyless {
+                    let ds2: H2Session = h2_pool_finish_stream(ds, mut sts, i, "", false, ctx)
+                    ds = ds2
+                    continue
+                }
+                if blen > 0u64 {
+                    if sts[i].flow.resp_body_len < CAPTURE_CAP {
+                        let room: u64 = CAPTURE_CAP - sts[i].flow.resp_body_len
+                        let capn: u64 = if blen > room { room } else { blen }
+                        if capn > 0u64 {
+                            let part: str = std.text.from_utf8_lossy(sts[i].wait_body.view_of()[0..capn])
+                            sts[i].flow.resp_body.push(part)
+                        }
+                    }
+                    sts[i].flow.resp_body_len += blen
+                    if sts[i].flow.resp_body_len > CAPTURE_CAP { sts[i].flow.resp_truncated = true }
+                    let end_data: bool = wait_end && !has_tr
+                    let (ds2, okd) = ds.send_data(did, sts[i].wait_body.view_of(), end_data)
+                    sts[i].wait_body.clear()
+                    ds = ds2
+                    if !okd {
+                        let s2: H2Session = session.reset_stream(uid, http.H2Code.Cancel)
+                        let ds3: H2Session = h2_pool_finish_stream(ds, mut sts, i, "client write failed", false, ctx)
+                        ds = ds3
+                        session = s2
+                        continue
+                    }
+                }
+                if wait_end {
+                    if has_tr {
+                        let trs: Vec<http.H2Field> = h2_text_to_fields(sts[i].wait_trailers.clone())
+                        let (ds2, sent_tr) = ds.send_trailers(did, move trs)
+                        ds = ds2
+                        let err: str = if sent_tr { "" } else { "client trailer write failed" }
+                        let ds3: H2Session = h2_pool_finish_stream(ds, mut sts, i, err, false, ctx)
+                        ds = ds3
+                        continue
+                    }
+                    let ds2: H2Session = h2_pool_finish_stream(ds, mut sts, i, "", false, ctx)
+                    ds = ds2
+                    continue
+                }
+                sts[i].waiting = false
+                sts[i].wait_iid = 0u64
+                sts[i].wait_end = false
+                sts[i].wait_trailers = ""
+                sts[i].wait_has_trailers = false
+                sts[i].headers_sent = true
+                i += 1u64
+            }
+        }
+    }
+    (ds, sts, session)
 }
 
 priv fn h2_step_pool(
@@ -3872,6 +4288,10 @@ priv fn h2_step_pool(
                 let sess: H2Session = session
                 let sts: Vec<H2PoolStream> = streams
                 let alive: bool = true
+                let (dw0, stw0, sw0) = h2_pool_step_waits(ds, sts, sess, ctx)
+                ds = dw0
+                sts = stw0
+                sess = sw0
                 let did_read: bool = sess.has_buffered() || fd_readable(sess.fd())
                 if did_read {
                     let (sess2, out) = sess.read_event()
@@ -4087,6 +4507,56 @@ priv fn h2_start_fast(
         flow.req_content_type = header_lookup(hdrs.clone(), "content-type") ?? ""
         flow.matched_rule = out.matched.clone()
     }
+    if store_intercept_enabled(ctx.store, "request") {
+        let body_text: str = std.text.from_utf8_lossy(body.view_of())
+        let item_i: InterceptItem = InterceptItem {
+            phase: "request",
+            method: method.clone(),
+            host: host.clone(),
+            path: target.clone(),
+            status: 0u16,
+            headers: hdrs.clone(),
+            body: body_text.clone(),
+            created_ms: now_ms(),
+        }
+        let iid: u64 = store_intercept_create(ctx.store, item_i)
+        let wait: H2WaitReq = H2WaitReq {
+            iid: iid,
+            sid: sid,
+            method: method.clone(),
+            scheme: scheme.clone(),
+            authority: authority.clone(),
+            host: host.clone(),
+            port: port,
+            target: target.clone(),
+            hdrs: hdrs.clone(),
+            body: body.clone(),
+            flow: flow_clone(flow),
+        }
+        return (s, H2StartOut.WaitReq { wait: wait, pool: pool, h1pool: h1pool })
+    }
+    h2_start_fast_continue(s, mut pending, mut ready, cap, sid, ctx, move method, move scheme, move authority, move target, move host, port, move hdrs, move body, move flow, pool, h1pool)
+}
+
+priv fn h2_start_fast_continue(
+    move s: H2Session,
+    mut pending: Vec<H2Pending>,
+    mut ready: Vec<u32>,
+    cap: u64,
+    sid: u32,
+    ctx: ProxyCtx,
+    move method: str,
+    move scheme: str,
+    move authority: str,
+    move target: str,
+    move host: str,
+    port: u16,
+    move hdrs: str,
+    move body: Vec<u8>,
+    move flow: Flow,
+    move pool: Vec<H2PoolConn>,
+    move h1pool: Vec<H1PoolConn>,
+) -> (H2Session, H2StartOut) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let pool0: Vec<H2PoolConn> = pool
     let local_pair: (Vec<H2PoolConn>, H2LocalTake) = h2_local_pool_take(move pool0, host.clone(), port, scheme.clone(), body.len() == 0u64)
     let pool_after_local: Vec<H2PoolConn> = local_pair.0
@@ -4124,6 +4594,7 @@ priv fn h2_start_fast(
                         port: port,
                         scheme: scheme,
                         keep_alive: true,
+                        wait_iid: 0u64,
                     }
                     return (s, H2StartOut.Active { active: a, pool: pool_after_local, h1pool: h1pool1 })
                 }
@@ -4181,6 +4652,7 @@ priv fn h2_start_fast(
                                 port: port,
                                 scheme: scheme,
                                 keep_alive: true,
+                                wait_iid: 0u64,
                             }
                             return (s, H2StartOut.Active { active: a, pool: pool1, h1pool: h1pool1 })
                         }
@@ -4190,3 +4662,4 @@ priv fn h2_start_fast(
         }
     }
 }
+

@@ -206,7 +206,7 @@ test "H1 and H2 fast paths gate response rules and interception correctly" {
     let _del2: bool = store_delete_rule(store, 3u64)
     assert store_h2_fast_enabled(store)
     store_flags_set_ex(store, true, true, false, false, false)
-    assert !store_request_rules_fast_enabled(store) && !store_h2_fast_enabled(store)
+    assert !store_request_rules_fast_enabled(store) && store_h2_fast_enabled(store)
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
 

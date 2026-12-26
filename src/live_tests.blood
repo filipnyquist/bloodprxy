@@ -227,7 +227,7 @@ priv fn live_origin_multi(listener: std.os.Fd, count: u64) -> u64 needs { std.sy
     served
 }
 
-priv fn live_client_h2_two(port: u16, authority: str, scheme: str) -> () needs { std.sys.Net } fails { LiveError } {
+priv fn live_client_h2_two_bodies(port: u16, authority: str, scheme: str) -> (u16, str, u16, str) needs { std.sys.Net } fails { LiveError } {
     let br: BufRead = live_connect(port)?
     let cfg: http.H2Config = http.H2Config.streaming()
     let s0: H2Session = H2Session.open_client(br, cfg)
@@ -320,6 +320,11 @@ priv fn live_client_h2_two(port: u16, authority: str, scheme: str) -> () needs {
     }
     let (se, sa, sb, ba, bb) = result
     se.close()
+    (sa, ba, sb, bb)
+}
+
+priv fn live_client_h2_two(port: u16, authority: str, scheme: str) -> () needs { std.sys.Net } fails { LiveError } {
+    let (sa, ba, sb, bb) = live_client_h2_two_bodies(port, authority, scheme)?
     assert sa == 200u16 && sb == 200u16
     assert ba == "alpha" && bb == "beta"
 }
@@ -1164,6 +1169,426 @@ test "live proxy multiplexes HTTP/2 requests to a TLS HTTP/2 origin" {
             assert srv == 2u64
             assert flows.contains("\"total\":2")
             assert flows.contains("\"protocol\":\"h2\"")
+        }
+    }
+}
+
+priv fn live_resolve_two(store: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> bool needs { std.sys.Clock } {
+    let saw_two: bool = false
+    let first: bool = false
+    let second: bool = false
+    let tries: u64 = 0u64
+    while tries < 1_000u64 {
+        let list: str = store_intercept_list_json(store)
+        let has1: bool = list.contains("\"id\":1")
+        let has2: bool = list.contains("\"id\":2")
+        if has1 && has2 {
+            saw_two = true
+            if !second {
+                if store_intercept_resolve(store, 2u64, "forward", "", "") { second = true }
+            }
+            if second && !first {
+                if store_intercept_resolve(store, 1u64, "forward", "", "") { first = true }
+            }
+            if first && second { return saw_two }
+        }
+        if !first && tries >= 100u64 {
+            let _ = store_intercept_resolve(store, 1u64, "forward", "", "")
+            first = true
+        }
+        if first && !second && has2 {
+            let _ = store_intercept_resolve(store, 2u64, "forward", "", "")
+            second = true
+        }
+        if first && second { return saw_two }
+        std.sys.Clock.sleep(std.time.millis(2))
+        tries += 1u64
+    }
+    saw_two
+}
+
+test "live proxy intercepts two concurrent HTTP/2 requests independently" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let authority: str = "127.0.0.1:${origin_port}"
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        store_flags_set_ex(store, true, true, false, false, false)
+        let resolver_store = std.sync.Shared.share(store)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_multi(origin_listener, 2u64)? }
+            let resolver = fork { live_resolve_two(resolver_store) }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_h2_two(proxy_port, authority.clone(), "http")?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let resolver_res = resolver.join()
+            std.sync.Shared.release_mutex<FlowStore>(resolver_store)
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let srv: u64 = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let saw_two: bool = match resolver_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == 2u64
+            assert saw_two
+            assert flows.contains("\"total\":2")
+        }
+    }
+}
+
+test "live proxy intercepts two concurrent HTTP/2 responses independently" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let authority: str = "127.0.0.1:${origin_port}"
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        store_flags_set_ex(store, true, false, true, false, false)
+        let resolver_store = std.sync.Shared.share(store)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_multi(origin_listener, 2u64)? }
+            let resolver = fork { live_resolve_two(resolver_store) }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_h2_two(proxy_port, authority.clone(), "http")?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let resolver_res = resolver.join()
+            std.sync.Shared.release_mutex<FlowStore>(resolver_store)
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let srv: u64 = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let saw_two: bool = match resolver_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == 2u64
+            assert saw_two
+            assert flows.contains("\"total\":2")
+        }
+    }
+}
+
+test "live proxy intercepts two concurrent HTTP/2 responses from a TLS origin" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live-h2i")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let data_dir: str = td.path()
+        let ca_dir: str = std.path.join(data_dir, "ca")
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let _ca: CaAuthority = init_ca(ca_dir.clone(), "bloodprxy live CA", now, 365u64)?
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(data_dir, "flows.jsonl")
+        let upstream_ca: str = std.path.join(ca_dir.clone(), "ca.pem")
+        let store = store_new("", "", ca_dir.clone(), log_path.clone(), 1u64)
+        store_flags_set_ex(store, true, false, true, false, false)
+        let resolver_store = std.sync.Shared.share(store)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: ca_dir.clone(), log_path: log_path, upstream_ca_path: upstream_ca, upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_h2_pair(origin_listener, ca_dir.clone(), now)? }
+            let resolver = fork { live_resolve_two(resolver_store) }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let authority: str = "localhost:${origin_port}"
+            let client_res: Result<(), LiveError> = try {
+                live_client_h2_two(proxy_port, authority, "https")?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let resolver_res = resolver.join()
+            std.sync.Shared.release_mutex<FlowStore>(resolver_store)
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let srv: u64 = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let saw_two: bool = match resolver_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == 2u64
+            assert saw_two
+            assert flows.contains("\"total\":2")
+        }
+    }
+}
+
+priv fn live_resolve_two_edit_drop(store: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> bool needs { std.sys.Clock } {
+    let saw_two: bool = false
+    let first: bool = false
+    let second: bool = false
+    let tries: u64 = 0u64
+    while tries < 1_000u64 {
+        let list: str = store_intercept_list_json(store)
+        let has1: bool = list.contains("\"id\":1")
+        let has2: bool = list.contains("\"id\":2")
+        if has1 && has2 {
+            saw_two = true
+            if !second {
+                if store_intercept_resolve(store, 2u64, "drop", "", "") { second = true }
+            }
+            if second && !first {
+                if store_intercept_resolve(store, 1u64, "edit", "Content-Type: text/plain\r\nX-Edited: yes\r\n", "rewritten") { first = true }
+            }
+            if first && second { return saw_two }
+        }
+        if !first && tries >= 100u64 {
+            let _ = store_intercept_resolve(store, 1u64, "edit", "Content-Type: text/plain\r\nX-Edited: yes\r\n", "rewritten")
+            first = true
+        }
+        if first && !second && has2 {
+            let _ = store_intercept_resolve(store, 2u64, "drop", "", "")
+            second = true
+        }
+        if first && second { return saw_two }
+        std.sys.Clock.sleep(std.time.millis(2))
+        tries += 1u64
+    }
+    saw_two
+}
+
+test "live proxy applies H2 response intercept edits and drops on concurrent streams" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let authority: str = "127.0.0.1:${origin_port}"
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        store_flags_set_ex(store, true, false, true, false, false)
+        let resolver_store = std.sync.Shared.share(store)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_multi(origin_listener, 2u64)? }
+            let resolver = fork { live_resolve_two_edit_drop(resolver_store) }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(u16, str, u16, str), LiveError> = try {
+                Result.Ok(live_client_h2_two_bodies(proxy_port, authority.clone(), "http")?)
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let resolver_res = resolver.join()
+            std.sync.Shared.release_mutex<FlowStore>(resolver_store)
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            let (sa, ba, sb, bb) = match client_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let srv: u64 = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let saw_two: bool = match resolver_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == 2u64
+            assert saw_two
+            let ok_edit_a: bool = sa == 200u16 && ba == "rewritten"
+            let ok_drop_b: bool = sb == 403u16 && bb.contains("dropped in intercept")
+            let ok_drop_a: bool = sa == 403u16 && ba.contains("dropped in intercept")
+            let ok_edit_b: bool = sb == 200u16 && bb == "rewritten"
+            assert (ok_edit_a && ok_drop_b) || (ok_drop_a && ok_edit_b)
+        }
+    }
+}
+
+priv fn live_resolve_two_req_edit_drop(store: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> bool needs { std.sys.Clock } {
+    let saw_two: bool = false
+    let first: bool = false
+    let second: bool = false
+    let tries: u64 = 0u64
+    while tries < 1_000u64 {
+        let list: str = store_intercept_list_json(store)
+        let has1: bool = list.contains("\"id\":1")
+        let has2: bool = list.contains("\"id\":2")
+        if has1 && has2 {
+            saw_two = true
+            if !second {
+                if store_intercept_resolve(store, 2u64, "drop", "", "") { second = true }
+            }
+            if second && !first {
+                if store_intercept_resolve(store, 1u64, "edit", "X-Trace: edited-a\r\nContent-Type: text/plain\r\n", "") { first = true }
+            }
+            if first && second { return saw_two }
+        }
+        if !first && tries >= 100u64 {
+            let _ = store_intercept_resolve(store, 1u64, "edit", "X-Trace: edited-a\r\nContent-Type: text/plain\r\n", "")
+            first = true
+        }
+        if first && !second && has2 {
+            let _ = store_intercept_resolve(store, 2u64, "drop", "", "")
+            second = true
+        }
+        if first && second { return saw_two }
+        std.sys.Clock.sleep(std.time.millis(2))
+        tries += 1u64
+    }
+    saw_two
+}
+
+test "live proxy applies H2 request intercept edits and drops on concurrent streams" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let authority: str = "127.0.0.1:${origin_port}"
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        store_flags_set_ex(store, true, true, false, false, false)
+        let resolver_store = std.sync.Shared.share(store)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_echo_trace(origin_listener)? }
+            let resolver = fork { live_resolve_two_req_edit_drop(resolver_store) }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(u16, str, u16, str), LiveError> = try {
+                Result.Ok(live_client_h2_two_bodies(proxy_port, authority.clone(), "http")?)
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let resolver_res = resolver.join()
+            std.sync.Shared.release_mutex<FlowStore>(resolver_store)
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            let (sa, ba, sb, bb) = match client_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let seen: str = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let saw_two: bool = match resolver_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert seen == "edited-a"
+            assert saw_two
+            let ok_edit_a: bool = sa == 200u16 && ba == "edited-a"
+            let ok_drop_b: bool = sb == 403u16 && bb.contains("dropped by interceptor")
+            let ok_drop_a: bool = sa == 403u16 && ba.contains("dropped by interceptor")
+            let ok_edit_b: bool = sb == 200u16 && bb == "edited-a"
+            assert (ok_edit_a && ok_drop_b) || (ok_drop_a && ok_edit_b)
         }
     }
 }

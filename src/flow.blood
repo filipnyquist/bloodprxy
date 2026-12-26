@@ -1330,11 +1330,11 @@ pub fn store_request_rules_fast_enabled(s: std.sync.Shared<std.sync.Mutex<FlowSt
     })
 }
 
-/// H2 concurrent fast path accepts request rules and response header/status/block rules, but
-/// response body rewrites and interception need the sequential buffering path.
+/// H2 concurrent fast path accepts request rules, response header/status/block rules, and
+/// non-blocking request/response-header interception; response body rewrites still need the
+/// sequential buffering path.
 pub fn store_h2_fast_enabled(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> bool {
     std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
-        if st.intercept.enabled { return false }
         for r in st.rules {
             if r.phase == "response" && (r.action == "replace_body" || r.action == "find_replace_body") {
                 return false
