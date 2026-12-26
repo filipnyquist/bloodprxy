@@ -1098,9 +1098,18 @@ priv fn serve_h1_client_loop(
                 }
                 let secured: bool = scheme == "https"
                 let upgrade_val: str = std.text.lower(header_lookup(headers, "upgrade") ?? "")
-                let h2c_upgrade: bool = !secured && upgrade_val.contains("h2c") && !chunked && content_length <= BUFFER_BODY_CAP
+                let h2c_upgrade: bool = !secured && upgrade_val.contains("h2c") && (chunked || content_length <= BUFFER_BODY_CAP)
                 if h2c_upgrade {
-                    let body_pair: (BufRead, Vec<u8>, bool, str) = if content_length > 0u64 {
+                    let body_pair: (BufRead, Vec<u8>, bool, str) = if chunked {
+                        let (cb, body_out) = read_raw_request_body(cur2, true, 0u64, BUFFER_BODY_CAP)
+                        match body_out {
+                            RawBodyOutcome.Ok { raw: _, decoded, total: _, truncated } => {
+                                if truncated { (cb, Vec.new(), false, "chunked request body exceeds 16 MiB") }
+                                else { (cb, decoded, true, "") }
+                            }
+                            RawBodyOutcome.Error { message } => (cb, Vec.new(), false, message),
+                        }
+                    } else if content_length > 0u64 {
                         let (cb, body_out) = read_raw_request_body(cur2, false, content_length, BUFFER_BODY_CAP)
                         match body_out {
                             RawBodyOutcome.Ok { raw: _, decoded, total: _, truncated: _ } => (cb, decoded, true, ""),
