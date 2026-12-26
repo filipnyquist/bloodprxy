@@ -205,3 +205,18 @@ test "H2 fast path allows request rules and falls back for response rules or int
     assert !store_h2_fast_enabled(store)
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
+
+test "leaf cache reuses unexpired certificates and drops expired entries" {
+    let store = store_new("", "", "", "", 1u64)
+    let leaf: LeafCert = LeafCert { host: "api.test", cert_der: [1u8, 2u8], cert_pem: std.bytes.of_str("CERT"), key_pem: std.bytes.of_str("KEY") }
+    store_leaf_cache_put(store, "api.test", move leaf, 1000u64)
+    match store_leaf_cache_get(store, "api.test", 1500u64, 1000u64) {
+        Option.Some { value: got } => {
+            assert got.host == "api.test" && got.cert_der.len() == 2u64 && got.key_pem.len() == 3u64
+        }
+        Option.None => assert false,
+    }
+    assert store_leaf_cache_get(store, "api.test", 2500u64, 1000u64) is Option.None
+    assert store_leaf_cache_get(store, "api.test", 1500u64, 1000u64) is Option.None
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}

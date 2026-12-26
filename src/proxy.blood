@@ -1,6 +1,8 @@
 /// HTTP/1.1 forward proxy, CONNECT MITM, response relay, and capture integration.
 namespace bloodprxy
 
+priv const LEAF_CACHE_TTL_MS: u64 = 86_400_000u64
+
 pub struct ProxyCtx {
     pub store: std.sync.Shared<std.sync.Mutex<FlowStore>>,
     pub ca_dir: str,
@@ -875,15 +877,29 @@ priv fn handle_connect(
             }
         }
     }
-    let ca_res: Result<CaAuthority, CaError> = try { Result.Ok(load_ca(ctx.ca_dir)?) } catch { e => Result.Err(e) }
-    let ca: CaAuthority = match ca_res {
-        Result.Ok(c) => c,
-        Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "CA load failed: ${e}"),
-    }
-    let leaf_res: Result<LeafCert, CaError> = try { Result.Ok(ca.mint_leaf(auth.host, std.sys.Clock.wall(), 30u64)?) } catch { e => Result.Err(e) }
-    let leaf: LeafCert = match leaf_res {
-        Result.Ok(l) => l,
-        Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "leaf mint failed: ${e}"),
+    let now_leaf: u64 = now_ms()
+    let cached_opt: Option<LeafCert> = store_leaf_cache_get(ctx.store, auth.host.clone(), now_leaf, LEAF_CACHE_TTL_MS)
+    let leaf: LeafCert = match cached_opt {
+        Option.Some { value: l } => l,
+        Option.None => {
+            let ca_res: Result<CaAuthority, CaError> = try { Result.Ok(load_ca(ctx.ca_dir)?) } catch { e => Result.Err(e) }
+            let ca: CaAuthority = match ca_res {
+                Result.Ok(c) => c,
+                Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "CA load failed: ${e}"),
+            }
+            let leaf_res: Result<LeafCert, CaError> = try { Result.Ok(ca.mint_leaf(auth.host, std.sys.Clock.wall(), 30u64)?) } catch { e => Result.Err(e) }
+            let minted: LeafCert = match leaf_res {
+                Result.Ok(l) => l,
+                Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "leaf mint failed: ${e}"),
+            }
+            store_leaf_cache_put(ctx.store, auth.host.clone(), LeafCert {
+                host: minted.host.clone(),
+                cert_der: minted.cert_der.clone(),
+                cert_pem: minted.cert_pem.clone(),
+                key_pem: minted.key_pem.clone(),
+            }, now_leaf)
+            minted
+        }
     }
     let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try { Result.Ok(leaf.identity()?) } catch { e => Result.Err(e) }
     let identity: tls.ServerIdentity = match id_res {

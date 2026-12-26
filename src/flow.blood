@@ -236,6 +236,12 @@ pub struct FlowStore {
     pub proxy_auth: str = ""
     pub admin_auth: str = ""
     pub mcp_subscriptions: Vec<str> = []
+    pub leaf_cache: Vec<CachedLeaf> = []
+}
+
+pub struct CachedLeaf {
+    pub leaf: LeafCert,
+    pub minted_ms: u64 = 0u64,
 }
 
 pub fn store_new(proxy_addr: str, admin_addr: str, ca_dir: str, log_path: str, started_ms: u64) -> std.sync.Shared<std.sync.Mutex<FlowStore>> {
@@ -258,6 +264,56 @@ pub fn store_add_flow(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, flow: Flow)
         st.flows.push(move f)
         st.version += 1u64
         id
+    })
+}
+
+pub fn store_leaf_cache_get(
+    s: std.sync.Shared<std.sync.Mutex<FlowStore>>,
+    host: str,
+    now_ms: u64,
+    ttl_ms: u64,
+) -> Option<LeafCert> {
+    std.sync.Shared.with_mutex<FlowStore, Option<LeafCert>>(s, |mut st: FlowStore| -> Option<LeafCert> {
+        for i in 0..st.leaf_cache.len() {
+            if st.leaf_cache[i].leaf.host == host {
+                let minted: u64 = st.leaf_cache[i].minted_ms
+                let fresh: bool = now_ms >= minted && now_ms - minted <= ttl_ms
+                if fresh {
+                    let l: LeafCert = st.leaf_cache[i].leaf
+                    return Option.Some { value: LeafCert {
+                        host: l.host.clone(),
+                        cert_der: l.cert_der.clone(),
+                        cert_pem: l.cert_pem.clone(),
+                        key_pem: l.key_pem.clone(),
+                    } }
+                }
+                let _old = st.leaf_cache.try_remove(i)
+                return Option.None
+            }
+        }
+        Option.None
+    })
+}
+
+pub fn store_leaf_cache_put(
+    s: std.sync.Shared<std.sync.Mutex<FlowStore>>,
+    host: str,
+    move leaf: LeafCert,
+    now_ms: u64,
+) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        let i: u64 = 0u64
+        while i < st.leaf_cache.len() {
+            if st.leaf_cache[i].leaf.host == host {
+                let _old = st.leaf_cache.try_remove(i)
+                continue
+            }
+            i += 1u64
+        }
+        while st.leaf_cache.len() >= 512u64 {
+            let _old = st.leaf_cache.try_remove(0u64)
+        }
+        st.leaf_cache.push(CachedLeaf { leaf: leaf, minted_ms: now_ms })
     })
 }
 
