@@ -1,0 +1,1169 @@
+namespace bloodprxy
+
+@derive(Eq, Show)
+priv enum LiveError { Msg { text: str } }
+
+priv fn live_err<T: std.Show>(e: T) -> LiveError { LiveError.Msg { text: std.text.show(e) } }
+
+priv struct LiveResp {
+    pub status: u16,
+    pub headers: str,
+    pub body: str,
+}
+
+priv fn live_listen() -> std.os.Fd needs { std.sys.Net } fails { LiveError } {
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        Result.Ok { value: fd } => fd,
+        Result.Err { error: e } => fail live_err(e),
+    }
+}
+
+priv fn live_accept(listener: std.os.Fd) -> BufRead needs { std.sys.Net } fails { LiveError } {
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(listener)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        Result.Ok { value: fd } => BufRead.plain(move fd),
+        Result.Err { error: e } => fail live_err(e),
+    }
+}
+
+priv fn live_connect(port: u16) -> BufRead needs { std.sys.Net } fails { LiveError } {
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        Result.Ok { value: fd } => BufRead.plain(move fd),
+        Result.Err { error: e } => fail live_err(e),
+    }
+}
+
+priv fn live_write(move c: BufRead, text: str) -> BufRead needs { std.sys.Net } fails { LiveError } {
+    let (next, wf) = c.write(std.bytes.of_str(text).view_of())
+    match wf {
+        IoFlow.Data { .. } => next,
+        IoFlow.WouldBlock => next,
+        IoFlow.Eof => {
+            next.close()
+            fail LiveError.Msg { text: "write eof" }
+        }
+        IoFlow.Error { message } => {
+            next.close()
+            fail LiveError.Msg { text: "write failed: ${message}" }
+        },
+    }
+}
+
+priv fn live_read_resp(move c: BufRead) -> (BufRead, LiveResp) needs { std.sys.Net } fails { LiveError } {
+    let (c1, rr) = read_response_head(c, false)
+    match rr {
+        RespRead.Ok { head, raw: _ } => {
+            let status: u16 = head.status
+            let headers: str = head.headers.clone()
+            let framing: Framing = head.framing
+            let (c2, body_res) = read_full_body(c1, framing, BUFFER_BODY_CAP)
+            match body_res {
+                BodyOutcome.Ok { body, total: _, truncated: _ } => {
+                    (c2, LiveResp { status: status, headers: headers, body: std.text.from_utf8_lossy(body) })
+                }
+                BodyOutcome.Error { message } => {
+                    c2.close()
+                    fail LiveError.Msg { text: "response body failed: ${message}" }
+                }
+            }
+        }
+        RespRead.Eof => {
+            c1.close()
+            fail LiveError.Msg { text: "eof before response head" }
+        }
+        RespRead.Error { message } => {
+            c1.close()
+            fail LiveError.Msg { text: "response head failed: ${message}" }
+        }
+    }
+}
+
+priv fn live_proxy_once(listener: std.os.Fd, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(listener)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match fd_res {
+        Result.Ok { value: fd } => handle_connection(BufRead.plain(move fd), ctx),
+        Result.Err { .. } => (),
+    }
+}
+
+priv fn live_origin_keepalive(listener: std.os.Fd, body1: str, body2: str) -> u64 needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_accept(listener)?
+    let (c1, h1) = c0.read_head(65_536u64)
+    let ok1: bool = match h1 {
+        HeadFlow.Head { bytes: _ } => true,
+        _ => false,
+    }
+    if !ok1 { c1.close(); return 0u64 }
+    let c2: BufRead = live_write(c1, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body1.len}\r\nConnection: keep-alive\r\n\r\n${body1}")?
+    let (c3, h2) = c2.read_head(65_536u64)
+    let ok2: bool = match h2 {
+        HeadFlow.Head { bytes: _ } => true,
+        _ => false,
+    }
+    if !ok2 { c3.close(); return 1u64 }
+    let c4: BufRead = live_write(c3, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body2.len}\r\nConnection: close\r\n\r\n${body2}")?
+    c4.close_graceful()
+    2u64
+}
+
+priv fn live_client_keepalive(port: u16, origin_port: u16) -> () needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_connect(port)?
+    let c1: BufRead = live_write(c0, "GET http://127.0.0.1:${origin_port}/one HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nConnection: keep-alive\r\n\r\n")?
+    let (c2, r1) = live_read_resp(c1)?
+    assert r1.status == 200u16 && r1.body == "one"
+    let c3: BufRead = live_write(c2, "GET http://127.0.0.1:${origin_port}/two HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nConnection: close\r\n\r\n")?
+    let (c4, r2) = live_read_resp(c3)?
+    assert r2.status == 200u16 && r2.body == "two"
+    c4.close()
+}
+
+test "live proxy keeps HTTP/1.1 client and upstream connections alive" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_keepalive(origin_listener, "one", "two")? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_keepalive(proxy_port, origin_port)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let srv: u64 = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == 2u64
+            assert flows.contains("\"total\":2")
+        }
+    }
+}
+
+priv fn live_h2_status(headers: Vec<http.H2Field>) -> u16 {
+    let out: u16 = 0u16
+    for f in headers {
+        if std.bytes.eq(f.name.view_of(), b":status") {
+            out = (std.num.parse_u64(std.text.from_utf8_lossy(f.value.view_of())) ?? 0u64).to_u16()
+        }
+    }
+    out
+}
+
+priv fn live_origin_multi(listener: std.os.Fd, count: u64) -> u64 needs { std.sys.Net } fails { LiveError } {
+    let served: u64 = 0u64
+    while served < count {
+        let c0: BufRead = live_accept(listener)?
+        let (c1, h) = c0.read_head(65_536u64)
+        let ok: bool = match h {
+            HeadFlow.Head { bytes } => {
+                let raw: str = std.text.from_utf8_lossy(bytes)
+                let target: str = match parse_head_lenient(raw) {
+                    Option.Some { value: info } => info.target.clone(),
+                    Option.None => "/",
+                }
+                let body: str = if target.contains("/a") { "alpha" } else { "beta" }
+                let c2: BufRead = live_write(c1, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}")?
+                c2.close_graceful()
+                true
+            }
+            _ => {
+                c1.close()
+                false
+            }
+        }
+        if !ok { fail LiveError.Msg { text: "origin failed to read request" } }
+        served += 1u64
+    }
+    served
+}
+
+priv fn live_client_h2_two(port: u16, authority: str, scheme: str) -> () needs { std.sys.Net } fails { LiveError } {
+    let br: BufRead = live_connect(port)?
+    let cfg: http.H2Config = http.H2Config.streaming()
+    let s0: H2Session = H2Session.open_client(br, cfg)
+    let fa: Vec<http.H2Field> = [
+        h2_field(":method", "GET"),
+        h2_field(":scheme", scheme),
+        h2_field(":authority", authority),
+        h2_field(":path", "/a"),
+    ]
+    let (s1, ua, ok_a) = s0.open_stream(move fa, true)
+    if !ok_a {
+        s1.close()
+        fail LiveError.Msg { text: "open stream a failed" }
+    }
+    let fb: Vec<http.H2Field> = [
+        h2_field(":method", "GET"),
+        h2_field(":scheme", scheme),
+        h2_field(":authority", authority),
+        h2_field(":path", "/b"),
+    ]
+    let (s2, ub, ok_b) = s1.open_stream(move fb, true)
+    if !ok_b {
+        s2.close()
+        fail LiveError.Msg { text: "open stream b failed" }
+    }
+    let result: (H2Session, u16, u16, str, str) = loop (
+        s: H2Session = s2,
+        sa: u16 = 0u16,
+        sb: u16 = 0u16,
+        ba: std.bytes.Bytes = std.bytes.Bytes.new(),
+        bb: std.bytes.Bytes = std.bytes.Bytes.new(),
+        da: bool = false,
+        db: bool = false,
+    ) {
+        if da && db { break (s, sa, sb, std.bytes.Bytes.into_str_lossy(move ba), std.bytes.Bytes.into_str_lossy(move bb)) }
+        let (sn, ev_out) = s.read_event()
+        match ev_out {
+            H2EventOut.Event { event } => {
+                match event {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        if stream == ua {
+                            sa = live_h2_status(headers)
+                            if end_stream { da = true }
+                        } else if stream == ub {
+                            sb = live_h2_status(headers)
+                            if end_stream { db = true }
+                        }
+                        continue(sn, sa, sb, ba, bb, da, db)
+                    }
+                    http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        let n: u64 = bytes.len()
+                        if stream == ua {
+                            ba.push_bytes(bytes)
+                            if end_stream { da = true }
+                        } else if stream == ub {
+                            bb.push_bytes(bytes)
+                            if end_stream { db = true }
+                        }
+                        let sr: H2Session = sn.release_capacity(stream, n)
+                        continue(sr, sa, sb, ba, bb, da, db)
+                    }
+                    http.H2StreamEvent.Trailers { stream, trailers: _ } => {
+                        if stream == ua { da = true }
+                        if stream == ub { db = true }
+                        continue(sn, sa, sb, ba, bb, da, db)
+                    }
+                    http.H2StreamEvent.Reset { stream: _, code: _ } => {
+                        sn.close()
+                        fail LiveError.Msg { text: "stream reset" }
+                    }
+                    http.H2StreamEvent.GoAway { last: _, code: _ } => {
+                        continue(sn, sa, sb, ba, bb, da, db)
+                    }
+                    http.H2StreamEvent.Informational { stream: _, headers: _ } => {
+                        continue(sn, sa, sb, ba, bb, da, db)
+                    }
+                }
+            }
+            H2EventOut.Progress => continue(sn, sa, sb, ba, bb, da, db),
+            H2EventOut.Eof => {
+                if da && db { break (sn, sa, sb, std.bytes.Bytes.into_str_lossy(move ba), std.bytes.Bytes.into_str_lossy(move bb)) }
+                sn.close()
+                fail LiveError.Msg { text: "eof before both streams completed" }
+            }
+            H2EventOut.Error { message } => {
+                sn.close()
+                fail LiveError.Msg { text: "h2 client error: ${message}" }
+            }
+        }
+    }
+    let (se, sa, sb, ba, bb) = result
+    se.close()
+    assert sa == 200u16 && sb == 200u16
+    assert ba == "alpha" && bb == "beta"
+}
+
+test "live proxy multiplexes concurrent HTTP/2 streams" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let authority: str = "127.0.0.1:${origin_port}"
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_multi(origin_listener, 2u64)? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_h2_two(proxy_port, authority.clone(), "http")?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let srv: u64 = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == 2u64
+            assert flows.contains("\"total\":2")
+            assert flows.contains("\"protocol\":\"h2\"")
+        }
+    }
+}
+
+priv fn live_write_bytes(move c: BufRead, data: [u8]) -> BufRead needs { std.sys.Net } fails { LiveError } {
+    let (next, wf) = c.write(data)
+    match wf {
+        IoFlow.Data { .. } => next,
+        IoFlow.WouldBlock => next,
+        IoFlow.Eof => {
+            next.close()
+            fail LiveError.Msg { text: "write bytes eof" }
+        }
+        IoFlow.Error { message } => {
+            next.close()
+            fail LiveError.Msg { text: "write bytes failed: ${message}" }
+        }
+    }
+}
+
+priv fn live_read_ws_frame(move c: BufRead) -> (BufRead, str) needs { std.sys.Net } fails { LiveError } {
+    let out: (BufRead, str) = loop (cur: BufRead = c, rx: std.bytes.Bytes = std.bytes.Bytes.new()) {
+        if rx.len() > 0u64 {
+            match http.ws_decode_frame(rx.view_of(), 65_536u64) {
+                http.WsDecoded.Frame { frame, consumed: _ } => {
+                    let payload: str = std.text.from_utf8_lossy(frame.payload.view_of())
+                    break (cur, payload)
+                }
+                http.WsDecoded.Incomplete => (),
+                http.WsDecoded.Malformed => {
+                    cur.close()
+                    fail LiveError.Msg { text: "malformed websocket frame" }
+                }
+                http.WsDecoded.TooLarge { len: _, max: _ } => {
+                    cur.close()
+                    fail LiveError.Msg { text: "websocket frame too large" }
+                }
+            }
+        }
+        let (next, flow) = cur.read_some(4096u64)
+        match flow {
+            IoFlow.Data { bytes } => {
+                rx.push_bytes(bytes)
+                continue(next, rx)
+            }
+            IoFlow.WouldBlock => continue(next, rx),
+            IoFlow.Eof => {
+                next.close()
+                fail LiveError.Msg { text: "eof before websocket frame" }
+            }
+            IoFlow.Error { message } => {
+                next.close()
+                fail LiveError.Msg { text: "websocket read failed: ${message}" }
+            }
+        }
+    }
+    out
+}
+
+priv fn live_origin_ws(listener: std.os.Fd) -> str needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_accept(listener)?
+    let (c1, h) = c0.read_head(65_536u64)
+    let up_ok: bool = match h {
+        HeadFlow.Head { bytes } => {
+            let raw: str = std.text.from_utf8_lossy(bytes)
+            raw.contains("Upgrade: websocket")
+        }
+        _ => false,
+    }
+    if !up_ok {
+        c1.close()
+        fail LiveError.Msg { text: "websocket upgrade header missing" }
+    }
+    let c2: BufRead = live_write(c1, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")?
+    let (c3, got) = live_read_ws_frame(c2)?
+    let reply: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, std.bytes.of_str("world").view_of(), Option.None)
+    let c4: BufRead = live_write_bytes(c3, reply.view_of())?
+    let (c5, _f) = c4.read_some(16u64)
+    c5.close()
+    got
+}
+
+priv fn live_client_ws(port: u16, origin_port: u16) -> () needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_connect(port)?
+    let req: str = "GET http://127.0.0.1:${origin_port}/ws HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let c1: BufRead = live_write(c0, req)?
+    let (c2, h) = c1.read_head(65_536u64)
+    let switched: bool = match h {
+        HeadFlow.Head { bytes } => std.text.from_utf8_lossy(bytes).contains("101 Switching Protocols"),
+        _ => false,
+    }
+    if !switched {
+        c2.close()
+        fail LiveError.Msg { text: "proxy did not return 101" }
+    }
+    let frame: std.bytes.Bytes = http.ws_encode_frame(true, 1u8, std.bytes.of_str("hello").view_of(), Option.None)
+    let c3: BufRead = live_write_bytes(c2, frame.view_of())?
+    let (c4, got) = live_read_ws_frame(c3)?
+    c4.close()
+    assert got == "world"
+}
+
+test "live proxy relays WebSocket upgrades and frames through a loopback origin" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_ws(origin_listener)? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_ws(proxy_port, origin_port)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let got: str = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert got == "hello"
+            assert flows.contains("\"kind\":\"ws\"")
+        }
+    }
+}
+
+priv fn live_origin_echo_trace(listener: std.os.Fd) -> str needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_accept(listener)?
+    let (c1, h) = c0.read_head(65_536u64)
+    let trace: str = match h {
+        HeadFlow.Head { bytes } => {
+            let raw: str = std.text.from_utf8_lossy(bytes)
+            let hdrs: str = header_block_of_head(raw)
+            header_lookup(hdrs, "x-trace") ?? "missing"
+        }
+        _ => {
+            c1.close()
+            fail LiveError.Msg { text: "origin read failed" }
+        }
+    }
+    let c2: BufRead = live_write(c1, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${trace.len}\r\nConnection: close\r\n\r\n${trace}")?
+    c2.close_graceful()
+    trace
+}
+
+priv fn live_client_rules(port: u16, origin_port: u16) -> () needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_connect(port)?
+    let req: str = "GET http://127.0.0.1:${origin_port}/rules HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nConnection: close\r\n\r\n"
+    let c1: BufRead = live_write(c0, req)?
+    let (c2, r) = live_read_resp(c1)?
+    c2.close()
+    assert r.status == 200u16
+    assert r.body == "two"
+    assert std.text.lower(r.headers).contains("x-resp: two")
+}
+
+test "live proxy applies request and response rules in order" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        let _r1: u64 = store_add_rule(store, Rule { name: "first set", phase: "request", action: "set_header", match_path: "/rules", header_name: "X-Trace", header_value: "one" })
+        let _r2: u64 = store_add_rule(store, Rule { name: "disabled set", enabled: false, phase: "request", action: "set_header", match_path: "/rules", header_name: "X-Trace", header_value: "disabled" })
+        let _r3: u64 = store_add_rule(store, Rule { name: "second set", phase: "request", action: "set_header", match_path: "/rules", header_name: "X-Trace", header_value: "two" })
+        let _r4: u64 = store_add_rule(store, Rule { name: "other path", phase: "request", action: "set_header", match_path: "/other", header_name: "X-Trace", header_value: "other" })
+        let _r5: u64 = store_add_rule(store, Rule { name: "resp one", phase: "response", action: "set_header", match_path: "/rules", header_name: "X-Resp", header_value: "one" })
+        let _r6: u64 = store_add_rule(store, Rule { name: "resp two", phase: "response", action: "set_header", match_path: "/rules", header_name: "X-Resp", header_value: "two" })
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_echo_trace(origin_listener)? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_rules(proxy_port, origin_port)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            let detail: str = store_flow_json(st, 1u64) ?? ""
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let seen: str = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert seen == "two"
+            assert flows.contains("\"total\":1")
+            assert detail.contains("resp two")
+        }
+    }
+}
+
+priv fn live_resolve_intercepts(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, origin_port: u16) -> bool needs { std.sys.Clock } {
+    let req_done: bool = false
+    let resp_done: bool = false
+    let tries: u64 = 0u64
+    while tries < 1_000u64 && !resp_done {
+        let list: str = store_intercept_list_json(store)
+        if !req_done && list.contains("\"id\":1") {
+            let hdrs: str = "Host: 127.0.0.1:${origin_port}\r\nContent-Type: text/plain\r\nX-Edit: yes\r\n"
+            if store_intercept_resolve(store, 1u64, "edit", hdrs, "edited-body") { req_done = true }
+        }
+        if req_done && !resp_done && list.contains("\"id\":2") {
+            let hdrs2: str = "Content-Type: text/plain\r\nX-Resp-Edit: yes\r\n"
+            if store_intercept_resolve(store, 2u64, "edit", hdrs2, "edited-response") { resp_done = true }
+        }
+        if resp_done { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+        tries += 1u64
+    }
+    resp_done
+}
+
+priv fn live_origin_intercept(listener: std.os.Fd) -> bool needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_accept(listener)?
+    let (c1, h) = c0.read_head(65_536u64)
+    let checked: bool = match h {
+        HeadFlow.Head { bytes } => {
+            let raw: str = std.text.from_utf8_lossy(bytes)
+            let hdrs: str = header_block_of_head(raw)
+            let edit_hdr: bool = std.text.lower(hdrs).contains("x-edit: yes")
+            let framing: LenientHeadInfo = match parse_head_lenient(raw) {
+                Option.Some { value: info } => info,
+                Option.None => LenientHeadInfo { method: "", target: "", chunked: false, content_length: 0u64, keep_alive: false },
+            }
+            let (c2, body_res) = read_raw_request_body(c1, framing.chunked, framing.content_length, BUFFER_BODY_CAP)
+            match body_res {
+                RawBodyOutcome.Ok { raw: _, decoded, total: _, truncated: _ } => {
+                    let body_text: str = std.text.from_utf8_lossy(decoded)
+                    let ok: bool = edit_hdr && body_text == "edited-body"
+                    let c3: BufRead = live_write(c2, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 15\r\nConnection: close\r\n\r\norigin-response")?
+                    c3.close_graceful()
+                    ok
+                }
+                RawBodyOutcome.Error { message } => {
+                    c2.close()
+                    fail LiveError.Msg { text: "origin body failed: ${message}" }
+                }
+            }
+        }
+        _ => {
+            c1.close()
+            fail LiveError.Msg { text: "origin head failed" }
+        }
+    }
+    checked
+}
+
+priv fn live_client_intercept(port: u16, origin_port: u16) -> () needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_connect(port)?
+    let req: str = "POST http://127.0.0.1:${origin_port}/intercept HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\noriginal"
+    let c1: BufRead = live_write(c0, req)?
+    let (c2, r) = live_read_resp(c1)?
+    c2.close()
+    assert r.status == 200u16
+    assert r.body == "edited-response"
+    assert std.text.lower(r.headers).contains("x-resp-edit: yes")
+}
+
+test "live proxy pauses for request and response interception and applies edits" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        store_flags_set_ex(store, true, true, true, false, false)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let resolver_store = std.sync.Shared.share(store)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_intercept(origin_listener)? }
+            let resolver = fork { live_resolve_intercepts(resolver_store, origin_port) }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_intercept(proxy_port, origin_port)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let resolver_res = resolver.join()
+            std.sync.Shared.release_mutex<FlowStore>(resolver_store)
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let ok_origin: bool = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let resolved: bool = match resolver_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert resolved
+            assert ok_origin
+            assert flows.contains("\"total\":1")
+        }
+    }
+}
+
+priv fn live_origin_stale(listener: std.os.Fd) -> u64 needs { std.sys.Net } fails { LiveError } {
+    let a0: BufRead = live_accept(listener)?
+    let (a1, h1) = a0.read_head(65_536u64)
+    let got1: bool = match h1 {
+        HeadFlow.Head { bytes: _ } => true,
+        _ => false,
+    }
+    if !got1 {
+        a1.close()
+        fail LiveError.Msg { text: "stale origin first head failed" }
+    }
+    let a2: BufRead = live_write(a1, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nstale")?
+    a2.close_graceful()
+    let b0: BufRead = live_accept(listener)?
+    let (b1, h2) = b0.read_head(65_536u64)
+    let got2: bool = match h2 {
+        HeadFlow.Head { bytes: _ } => true,
+        _ => false,
+    }
+    if !got2 {
+        b1.close()
+        fail LiveError.Msg { text: "stale origin second head failed" }
+    }
+    let b2: BufRead = live_write(b1, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh")?
+    b2.close_graceful()
+    2u64
+}
+
+priv fn live_client_stale(port: u16, origin_port: u16) -> () needs { std.sys.Clock, std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_connect(port)?
+    let c1: BufRead = live_write(c0, "GET http://127.0.0.1:${origin_port}/first HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nConnection: keep-alive\r\n\r\n")?
+    let (c2, r1) = live_read_resp(c1)?
+    assert r1.status == 200u16 && r1.body == "stale"
+    std.sys.Clock.sleep(std.time.millis(50))
+    let c3: BufRead = live_write(c2, "GET http://127.0.0.1:${origin_port}/second HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nConnection: close\r\n\r\n")?
+    let (c4, r2) = live_read_resp(c3)?
+    assert r2.status == 200u16 && r2.body == "fresh"
+    c4.close()
+}
+
+test "live proxy recovers when a pooled HTTP/1.1 upstream connection goes stale" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_stale(origin_listener)? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_stale(proxy_port, origin_port)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let srv: u64 = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == 2u64
+            assert flows.contains("\"total\":2")
+        }
+    }
+}
+
+priv fn live_proxy_n(listener: std.os.Fd, ctx: ProxyCtx, count: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let i: u64 = 0u64
+    while i < count {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.accept(listener)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match fd_res {
+            Result.Ok { value: fd } => handle_connection(BufRead.plain(move fd), ctx),
+            Result.Err { .. } => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn live_admin_n(listener: std.os.Fd, ctx: ProxyCtx, count: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
+    let i: u64 = 0u64
+    while i < count {
+        let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok(std.sys.Net.accept(listener)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match fd_res {
+            Result.Ok { value: fd } => handle_admin(BufRead.plain(move fd), ctx),
+            Result.Err { .. } => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn live_origin_once(listener: std.os.Fd, body: str) -> u64 needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_accept(listener)?
+    let (c1, h) = c0.read_head(65_536u64)
+    let ok: bool = match h {
+        HeadFlow.Head { bytes: _ } => true,
+        _ => false,
+    }
+    if !ok {
+        c1.close()
+        fail LiveError.Msg { text: "origin once head failed" }
+    }
+    let c2: BufRead = live_write(c1, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}")?
+    c2.close_graceful()
+    1u64
+}
+
+priv fn live_client_proxy_auth(port: u16, origin_port: u16) -> () needs { std.sys.Net } fails { LiveError } {
+    let u0: BufRead = live_connect(port)?
+    let u1: BufRead = live_write(u0, "GET http://127.0.0.1:${origin_port}/auth HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nConnection: close\r\n\r\n")?
+    let (u2, ur) = live_read_resp(u1)?
+    u2.close()
+    assert ur.status == 407u16
+    assert std.text.lower(ur.headers).contains("proxy-authenticate: basic")
+    let a0: BufRead = live_connect(port)?
+    let tok: str = auth_token("user:pass")
+    let a1: BufRead = live_write(a0, "GET http://127.0.0.1:${origin_port}/auth HTTP/1.1\r\nHost: 127.0.0.1:${origin_port}\r\nProxy-Authorization: Basic ${tok}\r\nConnection: close\r\n\r\n")?
+    let (a2, ar) = live_read_resp(a1)?
+    a2.close()
+    assert ar.status == 200u16
+    assert ar.body == "authorized"
+}
+
+priv fn live_client_admin_auth(port: u16) -> () needs { std.sys.Net } fails { LiveError } {
+    let u0: BufRead = live_connect(port)?
+    let u1: BufRead = live_write(u0, "GET /api/flows HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+    let (u2, ur) = live_read_resp(u1)?
+    u2.close()
+    assert ur.status == 401u16
+    assert std.text.lower(ur.headers).contains("www-authenticate: basic")
+    let a0: BufRead = live_connect(port)?
+    let tok: str = auth_token("admin:secret")
+    let a1: BufRead = live_write(a0, "GET /api/flows HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Basic ${tok}\r\nConnection: close\r\n\r\n")?
+    let (a2, ar) = live_read_resp(a1)?
+    a2.close()
+    assert ar.status == 200u16
+    assert ar.body.contains("\"total\"")
+}
+
+test "live proxy and admin enforce Basic auth" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = td.path()
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let admin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move admin_listener)
+        let admin_port: u16 = std.sys.Net.local_port(admin_listener)?
+        let log_path: str = std.path.join(dir, "flows.jsonl")
+        let store = store_new("", "", dir.clone(), log_path.clone(), 1u64)
+        store_set_auth(store, "user:pass", "admin:secret")
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: dir.clone(), log_path: log_path, upstream_ca_path: "", upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_once(origin_listener, "authorized")? }
+            let proxy = fork { live_proxy_n(proxy_listener, ctx, 2u64) }
+            let client_res: Result<(), LiveError> = try {
+                live_client_proxy_auth(proxy_port, origin_port)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let admin = fork { live_admin_n(admin_listener, ctx, 2u64) }
+            let admin_res: Result<(), LiveError> = try {
+                live_client_admin_auth(admin_port)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = admin.join()
+            let srv_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            match admin_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let srv: u64 = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == 1u64
+        }
+    }
+}
+
+priv fn live_origin_h2_pair(listener: std.os.Fd, ca_dir: str, now: std.time.Timestamp) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Random } fails { LiveError } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(listener)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let fd: std.os.Fd = match fd_res {
+        Result.Ok { value: f } => f,
+        Result.Err { error: e } => fail live_err(e),
+    }
+    let ca_res: Result<CaAuthority, CaError> = try {
+        Result.Ok(load_ca(ca_dir)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let authority: CaAuthority = match ca_res {
+        Result.Ok { value: a } => a,
+        Result.Err { error: e } => {
+            std.sys.Net.close_quiet(move fd)
+            fail live_err(e)
+        }
+    }
+    let leaf_res: Result<LeafCert, CaError> = try {
+        Result.Ok(authority.mint_leaf("localhost", now, 30u64)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let leaf: LeafCert = match leaf_res {
+        Result.Ok { value: l } => l,
+        Result.Err { error: e } => {
+            std.sys.Net.close_quiet(move fd)
+            fail live_err(e)
+        }
+    }
+    let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try {
+        Result.Ok(leaf.identity()?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let identity: tls.ServerIdentity = match id_res {
+        Result.Ok { value: i } => i,
+        Result.Err { error: e } => {
+            std.sys.Net.close_quiet(move fd)
+            fail live_err(e)
+        }
+    }
+    let alpn: Vec<str> = ["h2"]
+    let est_res: Result<TlsEstablished, ConnError> = try {
+        Result.Ok(tls_accept(move fd, identity, std.bytes.Bytes.new(), move alpn)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let est: TlsEstablished = match est_res {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => fail live_err(e),
+    }
+    let br: BufRead = BufRead.from_established(est)
+    let cfg: http.H2Config = http.H2Config.streaming()
+    cfg.max_body = 1_048_576u64
+    let s0: H2Session = H2Session.open(br, cfg)
+    let collected: (H2Session, u32, str, u32, str) = loop (
+        s: H2Session = s0,
+        id1: u32 = 0u32,
+        path1: str = "",
+        id2: u32 = 0u32,
+        path2: str = "",
+    ) {
+        if id1 != 0u32 && id2 != 0u32 { break (s, id1, path1, id2, path2) }
+        let (sn, out) = s.read_event()
+        match out {
+            H2EventOut.Event { event } => {
+                match event {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream: _ } => {
+                        let p: str = ""
+                        for f in headers {
+                            if std.bytes.eq(f.name.view_of(), b":path") { p = std.text.from_utf8_lossy(f.value.view_of()) }
+                        }
+                        if id1 == 0u32 { continue(sn, stream, p, id2, path2) }
+                        if id2 == 0u32 { continue(sn, id1, path1, stream, p) }
+                        continue(sn, id1, path1, id2, path2)
+                    }
+                    http.H2StreamEvent.Data { stream, bytes, end_stream: _ } => {
+                        let sr: H2Session = sn.release_capacity(stream, bytes.len())
+                        continue(sr, id1, path1, id2, path2)
+                    }
+                    _ => continue(sn, id1, path1, id2, path2),
+                }
+            }
+            H2EventOut.Progress => continue(sn, id1, path1, id2, path2),
+            H2EventOut.Eof => {
+                sn.close()
+                fail LiveError.Msg { text: "h2 origin eof before two requests" }
+            }
+            H2EventOut.Error { message } => {
+                sn.close()
+                fail LiveError.Msg { text: "h2 origin error: ${message}" }
+            }
+        }
+    }
+    let (s1, id1, path1, id2, path2) = collected
+    let body1: str = if path1.contains("/a") { "alpha" } else { "beta" }
+    let body2: str = if path2.contains("/a") { "alpha" } else { "beta" }
+    let fields1: Vec<http.H2Field> = h2_response_fields(200u16, "Content-Type: text/plain\r\n", Option.Some { value: body1.len })
+    let (s2, okh1) = s1.send_headers(id1, move fields1, false)
+    if !okh1 { s2.close(); fail LiveError.Msg { text: "h2 origin send headers 1 failed" } }
+    let (s3, okd1) = s2.send_data(id1, std.bytes.of_str(body1).view_of(), true)
+    if !okd1 { s3.close(); fail LiveError.Msg { text: "h2 origin send data 1 failed" } }
+    let fields2: Vec<http.H2Field> = h2_response_fields(200u16, "Content-Type: text/plain\r\n", Option.Some { value: body2.len })
+    let (s4, okh2) = s3.send_headers(id2, move fields2, false)
+    if !okh2 { s4.close(); fail LiveError.Msg { text: "h2 origin send headers 2 failed" } }
+    let (s5, okd2) = s4.send_data(id2, std.bytes.of_str(body2).view_of(), true)
+    if !okd2 { s5.close(); fail LiveError.Msg { text: "h2 origin send data 2 failed" } }
+    std.sys.Clock.sleep(std.time.millis(50))
+    s5.close()
+    2u64
+}
+
+test "live proxy multiplexes HTTP/2 requests to a TLS HTTP/2 origin" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live-h2")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let data_dir: str = td.path()
+        let ca_dir: str = std.path.join(data_dir, "ca")
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let _ca: CaAuthority = init_ca(ca_dir.clone(), "bloodprxy live CA", now, 365u64)?
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(data_dir, "flows.jsonl")
+        let upstream_ca: str = std.path.join(ca_dir.clone(), "ca.pem")
+        let store = store_new("", "", ca_dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: ca_dir.clone(), log_path: log_path, upstream_ca_path: upstream_ca, upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_h2_pair(origin_listener, ca_dir.clone(), now)? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let authority: str = "localhost:${origin_port}"
+            let client_res: Result<(), LiveError> = try {
+                live_client_h2_two(proxy_port, authority, "https")?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let srv_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            match client_res { Result.Ok(_) => (), Result.Err(e) => fail e }
+            let srv: u64 = match srv_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert srv == 2u64
+            assert flows.contains("\"total\":2")
+            assert flows.contains("\"protocol\":\"h2\"")
+        }
+    }
+}

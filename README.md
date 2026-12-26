@@ -184,6 +184,7 @@ src/conn.blood              # blocking plain/TLS connection, TLS 1.3 handshakes,
 src/httputil.blood          # HTTP/1.1 parsing and rewriting helpers
 src/body.blood              # request/response body reading, streaming relay, tunnel + WS frame capture
 src/alpn_tests.blood        # TLS ALPN h2 / http/1.1 loopback tests
+src/live_tests.blood        # live loopback proxy/origin tests (H1, H2, WS, rules, intercept, auth, stale pool)
 src/flow.blood              # flow model, shared store, rules, intercept queue, MCP metadata, HAR export
 src/auth.blood              # optional Basic auth for proxy and admin listeners
 src/wsintercept.blood       # WebSocket frame buffering and per-frame interception
