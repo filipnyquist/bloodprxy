@@ -1276,7 +1276,7 @@ pub fn handle_h2_connection(
                 match h2_take_pending(mut pending, sid) {
                     Option.Some { value: item } => {
                         let marker: bool = h2_connect_marker(item.headers) is Option.Some { .. }
-                        if marker || !store_h2_fast_enabled(ctx.store) {
+                        if marker || !store_request_rules_fast_enabled(ctx.store) {
                             let (d2, stop2) = h2_process_stream(ds, mut pending, mut ready, BUFFER_BODY_CAP, sid, move item, ctx, scheme_hint, host_hint, port_hint, secured)
                             continue(d2, acts, pl, h1pl, stop2)
                         }

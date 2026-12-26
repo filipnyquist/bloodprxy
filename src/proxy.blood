@@ -1162,7 +1162,7 @@ priv fn serve_h1_client_loop(
                     handle_h2_connection(c5, ctx, host, port, false)
                     break
                 }
-                let fast: bool = store_fast_path_enabled(ctx.store)
+                let fast: bool = store_request_rules_fast_enabled(ctx.store)
                 let upgrade: bool = header_lookup(headers, "upgrade") is Option.Some { .. }
                 if fast && !upgrade {
                     match exchange_transparent_keep(cur2, ctx, host, port, scheme, up_target, raw, method, secured, chunked, content_length, keep_alive) {
@@ -1389,21 +1389,55 @@ priv fn exchange_transparent_keep(
         req_content_type: header_lookup(headers, "content-type") ?? "",
         source: "proxy",
     }
-    let (client, body_out) = read_raw_request_body(client, chunked, content_length, CAPTURE_CAP)
-    let raw_body: Vec<u8> = match body_out {
+    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host.clone(), method.clone(), target.clone())
+    let body_cap: u64 = if rules_need_body(req_rules.clone()) { BUFFER_BODY_CAP } else { CAPTURE_CAP }
+    let (client, body_out) = read_raw_request_body(client, chunked, content_length, body_cap)
+    let body_pair: (Vec<u8>, Vec<u8>) = match body_out {
         RawBodyOutcome.Error { message } => {
             return h1_transparent_fail(client, ctx, flow, 400u16, "bad request body: ${message}")
         }
         RawBodyOutcome.Ok { raw, decoded, total, truncated } => {
-            flow.req_body = std.text.from_utf8_lossy(decoded)
+            let take: u64 = if decoded.len() > CAPTURE_CAP { CAPTURE_CAP } else { decoded.len() }
+            flow.req_body = std.text.from_utf8_lossy(decoded[0..take])
             flow.req_body_len = total
-            flow.req_truncated = truncated
-            raw
+            flow.req_truncated = truncated || total > CAPTURE_CAP
+            (raw, decoded)
         }
     }
-    let host_present: bool = header_lookup(headers, "host") is Option.Some { .. }
-    let host_header: str = header_lookup(headers, "host") ?? host_for_header(host, port)
-    let upstream_bytes: Vec<u8> = build_raw_upstream_request(raw_head, method, target, host_header, host_present, raw_body.view_of())
+    let (raw_body, decoded_body) = body_pair
+    let hdrs: str = headers.clone()
+    let body: Vec<u8> = decoded_body
+    if req_rules.len() > 0u64 {
+        let out: RuleOutcome = apply_rules(req_rules.clone(), headers.clone(), std.text.from_utf8_lossy(body.view_of()), 0u16)
+        if out.blocked {
+            let resp: Vec<u8> = build_synthetic_response(out.status, "text/plain", out.body.clone())
+            flow.status = out.status
+            flow.resp_headers = "Content-Type: text/plain"
+            flow.resp_body = out.body.clone()
+            flow.resp_body_len = out.body.len
+            flow.error = "blocked by rule ${out.matched}"
+            flow.matched_rule = out.matched.clone()
+            reply_then_close(client, resp)
+            let _ = finish_flow(ctx, flow)
+            return H1KeepOut.Closed
+        }
+        hdrs = out.headers.clone()
+        body = std.bytes.of_str(out.body.clone())
+        let cap_len: u64 = if body.len() > CAPTURE_CAP { CAPTURE_CAP } else { body.len() }
+        flow.req_headers = hdrs.clone()
+        flow.req_body = std.text.from_utf8_lossy(body[0..cap_len])
+        flow.req_body_len = body.len()
+        flow.req_truncated = body.len() > CAPTURE_CAP
+        flow.req_content_type = header_lookup(hdrs.clone(), "content-type") ?? ""
+        flow.matched_rule = out.matched.clone()
+    }
+    let host_present: bool = header_lookup(hdrs.clone(), "host") is Option.Some { .. }
+    let host_header: str = header_lookup(hdrs.clone(), "host") ?? host_for_header(host, port)
+    let upstream_bytes: Vec<u8> = if req_rules.len() > 0u64 {
+        build_upstream_request_keepalive(method.clone(), target.clone(), host_header, hdrs.clone(), body.view_of())
+    } else {
+        build_raw_upstream_request(raw_head, method, target, host_header, host_present, raw_body.view_of())
+    }
     let take: H1PoolTake = h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone())
     let from_pool: bool = take is H1PoolTake.Conn { .. }
     let opened: UpstreamResult = match take {
@@ -1444,7 +1478,7 @@ priv fn exchange_transparent_keep(
             flow.resp_headers = resp_head.headers.clone()
             flow.resp_content_type = header_lookup(resp_head.headers, "content-type") ?? ""
             let resp_reuse: bool = response_reusable(resp_raw.clone(), resp_head.headers.clone(), resp_head.framing, resp_head.status)
-            let req_reuse: bool = h1_request_reusable(raw_head, headers)
+            let req_reuse: bool = h1_request_reusable(raw_head, hdrs)
             let (client, wf2) = client.write(std.bytes.of_str(resp_raw).view_of())
             match wf2 {
                 IoFlow.Error { message } => {
