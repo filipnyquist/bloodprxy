@@ -1187,21 +1187,76 @@ pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Cl
     serve_h1_client_loop(sniffed, ctx)
 }
 
-pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
-    let serving: bool = true
+priv const H1_HANDLERS_PER_WORKER: u64 = 8u64
+
+priv fn close_queued_client(move c: BufRead) needs { std.sys.Net } {
+    c.close()
+}
+
+priv fn proxy_accept_producer(listener_raw: i32, move sink_box: std.sync.Shared<std.sync.Mutex<std.sync.Sink<BufRead>>>) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     loop {
-        if !serving { break }
         let fd_res: Result<std.os.Fd, std.sys.IoError> = accept_raw(listener_raw)
         match fd_res {
             Result.Ok(fd) => {
                 let client: BufRead = BufRead.plain(fd)
-                handle_connection(client, ctx)
+                let sent: bool = std.sync.Shared.with_mutex<std.sync.Sink<BufRead>, bool>(sink_box, |mut sink: std.sync.Sink<BufRead>| -> bool {
+                    match sink.send(move client) {
+                        Result.Ok { value: _ } => true,
+                        Result.Err { error: err } => match err {
+                            std.sync.SendError.Full { item } => {
+                                close_queued_client(move item)
+                                false
+                            }
+                            std.sync.SendError.Closed { item } => {
+                                close_queued_client(move item)
+                                false
+                            }
+                        },
+                    }
+                })
+                if !sent { break }
             }
-            Result.Err(_) => {
-                continue
-            }
+            Result.Err(_) => continue,
         }
     }
+    std.sync.Shared.release_mutex_with<std.sync.Sink<BufRead>>(move sink_box, |move sink: std.sync.Sink<BufRead>| {
+        std.sync.Sink.release(move sink)
+    })
+}
+
+priv fn proxy_conn_handler(r: std.sync.Receiver<BufRead>, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+    let rr: std.sync.Receiver<BufRead> = r.share()
+    loop {
+        let rec: Result<BufRead, std.sync.ChannelClosed> = try {
+            Result.Ok(rr.recv()?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match rec {
+            Result.Ok { value: client } => handle_connection(client, ctx),
+            Result.Err { .. } => break,
+        }
+    }
+    std.sync.Receiver.release(move rr)
+}
+
+pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let ch: std.sync.Channel<BufRead> = std.sync.Channel.new<BufRead>(64u64)
+    let sink: std.sync.Sink<BufRead> = ch.sink()
+    let sink_box: std.sync.Shared<std.sync.Mutex<std.sync.Sink<BufRead>>> = std.sync.Shared.new_mutex<std.sync.Sink<BufRead>>(sink)
+    scope {
+        let acceptor = fork { proxy_accept_producer(listener_raw, sink_box.share()) }
+        ch.with_receiver(|r: std.sync.Receiver<BufRead>| -> () {
+            std.tasks.for_n_unordered(H1_HANDLERS_PER_WORKER, H1_HANDLERS_PER_WORKER, |i: u64| -> () {
+                proxy_conn_handler(r, ctx)
+            })
+        })
+        let _ = acceptor.join()
+    }
+    std.sync.Shared.release_mutex_with<std.sync.Sink<BufRead>>(move sink_box, |move sink: std.sync.Sink<BufRead>| {
+        std.sync.Sink.release(move sink)
+    })
+    std.sync.Channel.close_drain<BufRead>(move ch, |move c: BufRead| { close_queued_client(move c) })
 }
 
 pub fn replay_flow(

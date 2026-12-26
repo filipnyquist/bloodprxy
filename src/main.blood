@@ -160,7 +160,7 @@ priv fn cli_ensure_ca(cfg: Config, dir: str) -> () needs { std.sys.Clock, std.sy
     }
 }
 
-priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, exporter_workers: u64, admin_workers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, exporter_workers: u64, admin_workers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     if wi < exporter_workers {
         run_clickhouse_exporter(ctx.store, ch_url)
     } else if wi < exporter_workers + admin_workers {
