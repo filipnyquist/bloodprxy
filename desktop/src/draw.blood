@@ -747,10 +747,10 @@ priv fn draw_server(s: AppState, mut v: ui.View<Msg>) {
         v.col("scope", ui.Box { w: .Fixed { pt: 380.0 }, h: .Fill, style: scope_card }) { mut v =>
             v.scroll("scope_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
                 v.text_box("title", "CAPTURE SCOPE", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_BOLD))
-                v.text_box("hint", "Comma-separated host patterns. Empty captures all traffic.", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
+                v.text_box("hint", "Comma-separated hosts or suffixes (leading *. wildcard). Empty captures all.", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
                 labeled_input(mut v, "scope_in", "Scope", s.scope_text.clone(), .Fill, true, |move x| Msg.ScopeText(x))
                 v.text_box("tls_lbl", "TLS PASSTHROUGH", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_BOLD))
-                v.text_box("tls_hint", "Hosts left as opaque CONNECT tunnels (no MITM).", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
+                v.text_box("tls_hint", "Hosts or suffixes left as opaque CONNECT tunnels (no MITM).", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
                 labeled_input(mut v, "pass_in", "Passthrough hosts", s.passthrough_text.clone(), .Fill, true, |move x| Msg.PassthroughText(x))
                 let save_st = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0, fill: true }
                 ui.kit.button(mut v, "save_scope", "Save scope", save_st, .Dark, Msg.SaveScope)

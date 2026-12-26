@@ -220,3 +220,17 @@ test "leaf cache reuses unexpired certificates and drops expired entries" {
     assert store_leaf_cache_get(store, "api.test", 1500u64, 1000u64) is Option.None
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
+
+test "capture scope and TLS passthrough match host boundaries and wildcards" {
+    let store = store_new("", "", "", "", 1u64)
+    store_set_scope(store, ["example.test", "*.wild.test"], ["pinned.test"])
+    assert store_scope_allowed(store, "example.test")
+    assert store_scope_allowed(store, "API.Example.Test")
+    assert store_scope_allowed(store, "api.wild.test")
+    assert !store_scope_allowed(store, "other.test")
+    assert !store_scope_allowed(store, "badexample.test")
+    assert !store_scope_allowed(store, "wild.test")
+    assert store_tls_passthrough(store, "PINNED.TEST")
+    assert !store_tls_passthrough(store, "evilpinned.test")
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}

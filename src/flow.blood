@@ -714,11 +714,27 @@ pub fn store_scope_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
     })
 }
 
+priv fn host_pattern_matches(host: str, pattern: str) -> bool {
+    let h: str = std.text.lower(host.trim())
+    let p: str = std.text.lower(pattern.trim())
+    if p.len == 0u64 { return false }
+    if p == "*" { return true }
+    if p.starts_with("*.") {
+        let suffix: str = p[2u64..p.len].clone()
+        if suffix.len == 0u64 || h.len <= suffix.len + 1u64 { return false }
+        if !h.ends_with(suffix) { return false }
+        return h.byte(h.len - suffix.len - 1u64) == 46u8
+    }
+    if h == p { return true }
+    if h.len <= p.len + 1u64 { return false }
+    h.ends_with(p) && h.byte(h.len - p.len - 1u64) == 46u8
+}
+
 pub fn store_scope_allowed(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: str) -> bool {
     std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
         if st.scope.len() == 0u64 { return true }
         for pat in st.scope {
-            if lower_contains(host, pat) { return true }
+            if host_pattern_matches(host, pat) { return true }
         }
         false
     })
@@ -727,7 +743,7 @@ pub fn store_scope_allowed(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: 
 pub fn store_tls_passthrough(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: str) -> bool {
     std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
         for pat in st.tls_passthrough {
-            if lower_contains(host, pat) { return true }
+            if host_pattern_matches(host, pat) { return true }
         }
         false
     })
