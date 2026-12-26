@@ -1098,10 +1098,25 @@ priv fn serve_h1_client_loop(
                 }
                 let secured: bool = scheme == "https"
                 let upgrade_val: str = std.text.lower(header_lookup(headers, "upgrade") ?? "")
-                let h2c_upgrade: bool = !secured && upgrade_val.contains("h2c") && !chunked && content_length == 0u64
+                let h2c_upgrade: bool = !secured && upgrade_val.contains("h2c") && !chunked && content_length <= BUFFER_BODY_CAP
                 if h2c_upgrade {
+                    let body_pair: (BufRead, Vec<u8>, bool, str) = if content_length > 0u64 {
+                        let (cb, body_out) = read_raw_request_body(cur2, false, content_length, BUFFER_BODY_CAP)
+                        match body_out {
+                            RawBodyOutcome.Ok { raw: _, decoded, total: _, truncated: _ } => (cb, decoded, true, ""),
+                            RawBodyOutcome.Error { message } => (cb, Vec.new(), false, message),
+                        }
+                    } else {
+                        (cur2, Vec.new(), true, "")
+                    }
+                    let (body_after, up_body, body_ok, body_err) = body_pair
+                    if !body_ok {
+                        let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad request body: ${body_err}\n")
+                        reply_then_close(body_after, resp)
+                        break
+                    }
                     let resp101: Vec<u8> = std.bytes.of_str("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n")
-                    let (c3, wf) = cur2.write(resp101.view_of())
+                    let (c3, wf) = body_after.write(resp101.view_of())
                     match wf {
                         IoFlow.Error { message: _ } => { c3.close(); break }
                         IoFlow.Eof => { c3.close(); break }
@@ -1113,7 +1128,7 @@ priv fn serve_h1_client_loop(
                         break
                     }
                     let authority: str = header_lookup(headers, "host") ?? host_for_header(host, port)
-                    let syn: Vec<u8> = h2c_upgrade_request_frame(method.clone(), scheme.clone(), authority, up_target.clone(), headers.clone())
+                    let syn: Vec<u8> = h2c_upgrade_request_with_body(method.clone(), scheme.clone(), authority, up_target.clone(), headers.clone(), up_body.view_of())
                     let combined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(acc.len() + syn.len() + 64u64)
                     combined.push_bytes(acc[0..frame_end])
                     combined.push_bytes(syn.view_of())

@@ -355,10 +355,23 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                         }
                     }
                 }
-            } else if path.starts_with("/api/rules/") && method == "DELETE" {
+            } else if path.starts_with("/api/rules/") && (method == "DELETE" || method == "PUT") {
                 let parts: Vec<str> = path.split("/")
                 let id: u64 = if parts.len() > 3u64 { std.num.parse_u64(parts[3]) ?? 0u64 } else { 0u64 }
-                let ok: bool = store_delete_rule(ctx.store, id)
+                let ok: bool = false
+                if method == "DELETE" {
+                    ok = store_delete_rule(ctx.store, id)
+                } else {
+                    let r: RuleArgs = std.json.decode<RuleArgs>(body_text) ?? RuleArgs {}
+                    let rule: Rule = Rule {
+                        id: id, name: r.name, enabled: r.enabled, phase: r.phase,
+                        match_host: r.match_host, match_method: r.match_method,
+                        match_path: r.match_path, action: r.action,
+                        header_name: r.header_name, header_value: r.header_value,
+                        find: r.find, replace: r.replace, status: r.status,
+                    }
+                    ok = store_update_rule(ctx.store, id, rule)
+                }
                 if ok { let _saved: bool = store_save_state_default(ctx.store) }
                 let ok_s: str = if ok { "true" } else { "false" }
                 out_body = "{\"ok\":${ok_s}}"

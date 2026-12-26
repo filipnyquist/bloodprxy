@@ -138,6 +138,11 @@ priv fn desktop_execute_command(
         exec_note(bus, true, "Rule created", "Rule create failed", r)
         return
     }
+    if kind == "rule_update" {
+        let r: HttpReply = api_send(admin_addr, "PUT", "/api/rules/${cmd.id}", cmd.payload, token)
+        exec_note(bus, true, "Rule updated", "Rule update failed", r)
+        return
+    }
     if kind == "rule_delete" {
         let r: HttpReply = api_send(admin_addr, "DELETE", "/api/rules/${cmd.id}", "", token)
         exec_note(bus, true, "Rule deleted", "Rule delete failed", r)

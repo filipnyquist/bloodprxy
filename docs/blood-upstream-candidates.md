@@ -139,3 +139,22 @@ present.
 **Tests:** compile a throwaway package with `Dep { name: "ui", source: .Blood, allow_ffi: true,
 allow_callbacks: ["blood_ui_live_relayout_cb"] }` on Linux with Wayland/XCB headers and a wgpu
 header on the include path; assert the link succeeds without stripping compiler flags.
+
+## Candidate 9 — `pkg/ui`: `SharedDocument` has no public text read-back
+
+**Where:** `pkg/ui/editor.blood` (`SharedDocument`).
+
+**Problem:** `View.editor` edits a caller-owned `SharedDocument`, and `Scene.edit_document` updates
+its private document, but the type exposes no public method to read the committed text back.
+Downstream apps that want to attach a multiline editor to an API-backed form (for example editing
+an intercepted HTTP header/body or a WebSocket payload in `bloodprxy.desktop`) cannot obtain the
+edited string without reimplementing the document layer or forking the UI package.
+
+**Suggested API:** `pub fn SharedDocument.text(s: SharedDocument) -> str` (and optionally
+`rev` / `len`) returning the committed document text, plus a way to observe committed changes from
+`View.editor` / `update` (revision in state or an edit message). Keep the no-copy read path for
+callers that only inspect length/rev.
+
+**Tests:** create a `SharedDocument`, mount a pane, apply an edit through
+`Scene.edit_document`, assert `text()` returns the new string and that the returned revision
+tracks the edit.

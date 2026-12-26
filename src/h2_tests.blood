@@ -471,7 +471,7 @@ test "H2 client shim scans extended CONNECT setting and rewrites marked upstream
 
 test "h2c upgrade frame encodes the initial request as stream 1" {
     let headers: str = "Host: example.test:8080\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\nX-Test: yes\r\n"
-    let frame: Vec<u8> = h2c_upgrade_request_frame("GET", "http", "example.test:8080", "/hello?x=1", headers)
+    let frame: Vec<u8> = h2c_upgrade_request_with_body("GET", "http", "example.test:8080", "/hello?x=1", headers, [])
     assert frame.len() > 9u64
     assert frame[3u64] == 1u8
     assert frame[4u64] == 0x5u8
@@ -502,4 +502,31 @@ test "h2c upgrade frame encodes the initial request as stream 1" {
     }
     assert method == "GET" && scheme == "http" && authority == "example.test:8080" && path == "/hello?x=1"
     assert extra == "yes" && !saw_upgrade && !saw_settings && !saw_connection
+}
+
+test "h2c upgrade frames carry a Content-Length body as stream 1 DATA" {
+    let headers: str = "Host: example.test\r\nContent-Length: 5\r\nContent-Type: text/plain\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n"
+    let body: Vec<u8> = std.bytes.of_str("hello")
+    let frames: Vec<u8> = h2c_upgrade_request_with_body("POST", "http", "example.test", "/echo", headers, body.view_of())
+    assert frames.len() > 9u64
+    assert frames[3u64] == 1u8 && frames[4u64] == 0x4u8
+    let hlen: u64 = (frames[0u64].to_u64() << 16u64) | (frames[1u64].to_u64() << 8u64) | frames[2u64].to_u64()
+    let hp: http.Hpack = http.Hpack.new()
+    let dec: Vec<http.H2Field> = hp.decode(frames[9u64..9u64 + hlen]) ?? fail H2TestError.Msg { text: "decode post upgrade headers" }
+    let method: str = ""
+    let path: str = ""
+    for i in 0..dec.len() {
+        let n: str = std.text.from_utf8_lossy(dec[i].name.view_of())
+        let v: str = std.text.from_utf8_lossy(dec[i].value.view_of())
+        if n == ":method" { method = v.clone() }
+        if n == ":path" { path = v.clone() }
+    }
+    assert method == "POST" && path == "/echo"
+    let data_at: u64 = 9u64 + hlen
+    assert frames[data_at + 3u64] == 0u8
+    assert frames[data_at + 4u64] == 0x1u8
+    assert frames[data_at + 8u64] == 1u8
+    let dlen: u64 = (frames[data_at].to_u64() << 16u64) | (frames[data_at + 1u64].to_u64() << 8u64) | frames[data_at + 2u64].to_u64()
+    assert dlen == 5u64
+    assert std.bytes.eq(frames[data_at + 9u64..data_at + 14u64], body.view_of())
 }

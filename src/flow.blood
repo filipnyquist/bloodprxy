@@ -169,6 +169,7 @@ pub struct InterceptItem {
     pub status: u16 = 0u16
     pub headers: str = ""
     pub body: str = ""
+    pub body_b64: str = ""
     pub resolved: bool = false
     pub action: str = ""
     pub edit_headers: str = ""
@@ -186,6 +187,7 @@ pub fn intercept_item_clone(i: InterceptItem) -> InterceptItem {
         status: i.status,
         headers: i.headers.clone(),
         body: i.body.clone(),
+        body_b64: i.body_b64.clone(),
         resolved: i.resolved,
         action: i.action.clone(),
         edit_headers: i.edit_headers.clone(),
@@ -555,6 +557,21 @@ pub fn store_add_rule(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, rule: Rule)
         st.rules.push(move r)
         st.version += 1u64
         id
+    })
+}
+
+pub fn store_update_rule(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, id: u64, rule: Rule) -> bool {
+    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
+        for i in 0..st.rules.len() {
+            if st.rules[i].id == id {
+                let updated: Rule = rule_clone(rule)
+                updated.id = id
+                st.rules[i] = move updated
+                st.version += 1u64
+                return true
+            }
+        }
+        false
     })
 }
 

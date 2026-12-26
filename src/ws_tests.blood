@@ -68,3 +68,32 @@ test "WebSocket frame interception edits and drops frames for selected direction
         let _ = std.sync.Shared.release_mutex<FlowStore>(store2)
     }
 }
+
+test "WebSocket frame interception supports binary-safe base64 edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.tasks.PoolTasks } {
+        let store = store_new("", "", "", "", 1u64)
+        store_flags_set_ex(store, true, false, false, true, false)
+        let frame: std.bytes.Bytes = http.ws_encode_frame(true, 2u8, std.bytes.of_str("hello").view_of(), Option.Some { value: [1u8, 2u8, 3u8, 4u8] })
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let log: str = ""
+        let frames: u64 = 0u64
+        let raw_edit: Vec<u8> = [0u8, 255u8, 1u8, 254u8, 65u8, 10u8, 13u8]
+        let b64: str = std.enc.base64_str(raw_edit.view_of(), std.enc.Base64.Standard)
+        scope {
+            let resolver = fork { ws_test_resolve(store, "edit_b64", b64.clone()) }
+            let out: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf, store, "h.test", "/ws", mut log, mut frames)
+            let _ = resolver.join()
+            assert out.dropped == 0u64 && out.forward.len() > 0u64
+            assert log.contains("[edited -> 7 bytes]")
+            match http.ws_decode_frame(out.forward.view_of(), 4096u64) {
+                http.WsDecoded.Frame { frame: edited, consumed: _ } => {
+                    assert edited.opcode == 2u8 && edited.fin && edited.masked
+                    assert edited.payload.len() == 7u64
+                    assert std.bytes.eq(edited.payload.view_of(), raw_edit.view_of())
+                }
+                _ => assert false,
+            }
+        }
+        let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+    }
+}

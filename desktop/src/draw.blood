@@ -591,6 +591,9 @@ priv fn draw_rules(s: AppState, mut v: ui.View<Msg>) {
                                 v.text_box("match", rule_match_text(r), .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_MONO))
                                 v.text_box("detail", rule_detail_text(r), .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_REGULAR))
                             }
+                            chip(mut v, "enabled", if r.enabled { "Enabled" } else { "Disabled" }, r.enabled, COL_OK, Msg.ToggleRule(r.id))
+                            let ed = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 7.0 }
+                            ui.kit.button(mut v, "edit", "Edit", ed, .Dark, Msg.EditRule(r.id))
                             let del = ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 7.0 }
                             ui.kit.button(mut v, "del", "Delete", del, .Dark, Msg.DeleteRule(r.id))
                         }
@@ -632,7 +635,8 @@ const RULE_ACTIONS: [str; 6] = ["block", "set_status", "set_header", "remove_hea
 
 priv fn draw_rule_form(s: AppState, mut v: ui.View<Msg>) {
     v.scroll("rule_form_scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
-        v.text_box("title", "NEW RULE", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_BOLD))
+        let form_title: str = if s.editing_rule != 0u64 { "EDIT RULE #${s.editing_rule}" } else { "NEW RULE" }
+        v.text_box("title", form_title, .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_BOLD))
         labeled_input(mut v, "r_name", "Name", s.rule_name.clone(), .Fill, false, |move x| Msg.RuleName(x))
         v.col("phase", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
             v.text_box("lbl", "PHASE", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_BOLD))
@@ -676,8 +680,17 @@ priv fn draw_rule_form(s: AppState, mut v: ui.View<Msg>) {
         if s.rule_action == "block" || s.rule_action == "set_status" {
             labeled_input(mut v, "r_status", "Status code", s.rule_status.clone(), .Fixed { pt: 110.0 }, true, |move x| Msg.RuleStatus(x))
         }
-        let create_st = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0, fill: true }
-        ui.kit.button(mut v, "create_rule", "Create rule", create_st, .Dark, Msg.CreateRule)
+        let create_st = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0, fill: s.editing_rule == 0u64 }
+        if s.editing_rule != 0u64 {
+            v.row("form_actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                let save_st = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0 }
+                let cancel_st = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0 }
+                ui.kit.button(mut v, "save_rule", "Save rule", save_st, .Dark, Msg.CreateRule)
+                ui.kit.button(mut v, "cancel_rule", "Cancel", cancel_st, .Dark, Msg.CancelRuleEdit)
+            }
+        } else {
+            ui.kit.button(mut v, "create_rule", "Create rule", create_st, .Dark, Msg.CreateRule)
+        }
     }
 }
 

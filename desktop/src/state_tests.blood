@@ -33,6 +33,16 @@ test "desktop update applies polled admin snapshots and queues actions" {
     assert c2.kind == "toggle" && c2.payload.contains("\"enabled\":false")
     let c3: UiCommand = match bus_take_cmd(bus) { Option.Some { value: v } => v, Option.None => UiCommand {} }
     assert c3.kind == "rule_create" && c3.payload.contains("\"action\":\"block\"")
+    update(mut state, Msg.ToggleRule(1u64), mut cmds, bus)
+    let c4: UiCommand = match bus_take_cmd(bus) { Option.Some { value: v } => v, Option.None => UiCommand {} }
+    assert c4.kind == "rule_update" && c4.id == 1u64 && c4.payload.contains("\"enabled\":false")
+    update(mut state, Msg.EditRule(1u64), mut cmds, bus)
+    assert state.editing_rule == 1u64 && state.rule_name == "Block admin" && state.rule_match_path == "/admin"
+    update(mut state, Msg.RuleName("Block admin v2"), mut cmds, bus)
+    update(mut state, Msg.CreateRule, mut cmds, bus)
+    let c5: UiCommand = match bus_take_cmd(bus) { Option.Some { value: v } => v, Option.None => UiCommand {} }
+    assert c5.kind == "rule_update" && c5.id == 1u64 && c5.payload.contains("Block admin v2") && c5.payload.contains("\"/admin\"")
+    assert state.editing_rule == 0u64 && state.rule_name == ""
     let none_left = bus_take_cmd(bus)
     assert none_left is Option.None
     std.sync.Shared.release_mutex(move bus)

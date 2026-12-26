@@ -293,9 +293,11 @@ async function renderIntercept(view, top) {
   for (const it of items) {
     const hdr = el('textarea', { rows: 6 }, it.headers || '');
     const body = el('textarea', { rows: 6 }, it.body || '');
-    const resolve = async (action) => {
+    const isWs = (it.phase || '').startsWith('ws-');
+    const b64 = isWs ? el('textarea', { rows: 4, class: 'mono' }, it.body_b64 || '') : null;
+    const resolve = async (action, overrideBody) => {
       try {
-        await send('/api/intercept/' + it.id + '/resolve', 'POST', { action, headers: hdr.value, body: body.value });
+        await send('/api/intercept/' + it.id + '/resolve', 'POST', { action, headers: hdr.value, body: overrideBody === undefined ? body.value : overrideBody });
         toast(action === 'drop' ? 'Dropped' : 'Forwarded');
         render();
       } catch (e) { toast(e.message, true); }
@@ -306,10 +308,12 @@ async function renderIntercept(view, top) {
         el('div', { class: 'row' },
           el('button', { class: 'btn primary sm', on: { click: () => resolve('forward') } }, 'Forward'),
           el('button', { class: 'btn sm', on: { click: () => resolve('edit') } }, 'Edit & Forward'),
+          isWs ? el('button', { class: 'btn sm', on: { click: () => resolve('edit_b64', b64.value) } }, 'Edit base64') : null,
           el('button', { class: 'btn danger sm', on: { click: () => resolve('drop') } }, 'Drop'))),
       el('div', { class: 'grid2' },
         el('div', { class: 'stack' }, el('label', {}, 'Headers', hdr)),
         el('div', { class: 'stack' }, el('label', {}, 'Body', body))),
+      isWs ? el('div', { class: 'stack', style: { marginTop: '10px' } }, el('label', {}, 'Binary-safe base64 payload (used by Edit base64)'), b64) : null,
     ));
   }
 }
@@ -393,10 +397,19 @@ async function renderRules(view, top) {
   const list = el('div', { class: 'card pad' }, el('h2', {}, 'Rules (' + rules.length + ')'));
   if (rules.length === 0) list.append(el('div', { class: 'empty' }, el('strong', {}, 'No rules yet'), 'Create a rule to block, rewrite headers, or replace bodies.'));
   for (const r of rules) {
+    const toggle = async () => {
+      const body = {
+        name: r.name, phase: r.phase, action: r.action, match_host: r.match_host || '', match_method: r.match_method || '', match_path: r.match_path || '',
+        header_name: r.header_name || '', header_value: r.header_value || '', find: r.find || '', replace: r.replace || '', status: r.status || 0, enabled: r.enabled === false,
+      };
+      try { await send('/api/rules/' + r.id, 'PUT', body); toast(r.enabled === false ? 'Rule enabled' : 'Rule disabled'); render(); } catch (e) { toast(e.message, true); }
+    };
     list.append(el('div', { class: 'item' },
       el('div', { class: 'item-top' },
-        el('div', { class: 'row' }, badge(r.phase), el('strong', {}, r.name || ('rule #' + r.id)), el('span', { class: 'mono muted' }, r.action), el('span', { class: 'mono faint' }, [r.match_host, r.match_method, r.match_path].filter(Boolean).join(' · ') || 'all traffic')),
-        el('button', { class: 'btn danger sm', on: { click: async () => { try { await send('/api/rules/' + r.id, 'DELETE'); toast('Rule deleted'); render(); } catch (e) { toast(e.message, true); } } } }, 'Delete')),
+        el('div', { class: 'row' }, badge(r.phase), el('strong', {}, r.name || ('rule #' + r.id)), el('span', { class: 'mono muted' }, r.action), el('span', { class: 'chip' + (r.enabled === false ? '' : ' ok') }, r.enabled === false ? 'disabled' : 'enabled'), el('span', { class: 'mono faint' }, [r.match_host, r.match_method, r.match_path].filter(Boolean).join(' · ') || 'all traffic')),
+        el('div', { class: 'row' },
+          el('button', { class: 'btn sm', on: { click: toggle } }, r.enabled === false ? 'Enable' : 'Disable'),
+          el('button', { class: 'btn danger sm', on: { click: async () => { try { await send('/api/rules/' + r.id, 'DELETE'); toast('Rule deleted'); render(); } catch (e) { toast(e.message, true); } } } }, 'Delete'))),
       el('div', { class: 'mono faint' }, r.action === 'set_header' ? r.header_name + ': ' + r.header_value : r.action === 'remove_header' ? 'remove ' + r.header_name : r.action === 'block' ? 'status ' + (r.status || 403) : r.action === 'set_status' ? 'status ' + r.status : (r.find ? r.find + ' → ' + r.replace : JSON.stringify(r.replace).slice(0, 120))),
     ));
   }

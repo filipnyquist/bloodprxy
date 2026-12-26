@@ -103,6 +103,7 @@ pub fn ws_intercept_feed(
                     status: 0u16,
                     headers: headers,
                     body: std.text.from_utf8_lossy(frame.payload.view_of()),
+                    body_b64: std.enc.base64_str(frame.payload.view_of(), std.enc.Base64.Standard),
                     created_ms: now_ms(),
                 }
                 let iid: u64 = store_intercept_create(store, item)
@@ -113,26 +114,44 @@ pub fn ws_intercept_feed(
                     if frames < 200u64 {
                         log.push("[${direction}] opcode=${frame.opcode} len=${n} ${preview} [dropped]\n")
                     }
-                } else if action == "edit" {
-                    let new_bytes: Vec<u8> = std.bytes.of_str(res.body)
-                    let mask_res: Result<Option<[u8; 4]>, ConnError> = try {
-                        if frame.masked {
-                            let seed: [u8; 32] = random32()?
-                            Result.Ok(Option.Some { value: [seed[0], seed[1], seed[2], seed[3]] })
+                } else if action == "edit" || action == "edit_b64" {
+                    let dec_res: Result<Vec<u8>, std.Malformed> = try {
+                        if action == "edit_b64" {
+                            Result.Ok(std.enc.base64_decode_vec(std.bytes.of_str(res.body).view_of(), std.enc.Base64.Standard)?)
                         } else {
-                            Result.Ok(Option.None)
+                            Result.Ok(std.bytes.of_str(res.body))
                         }
                     } catch {
                         e => Result.Err(e)
                     }
-                    let mask_opt: Option<[u8; 4]> = match mask_res {
-                        Result.Ok(m) => m,
-                        Result.Err(_) => Option.Some { value: [0x12u8, 0x34u8, 0x56u8, 0x78u8] },
-                    }
-                    let encoded: std.bytes.Bytes = http.ws_encode_frame(frame.fin, frame.opcode, new_bytes.view_of(), mask_opt)
-                    out.push_bytes(encoded.view_of())
-                    if frames < 200u64 {
-                        log.push("[${direction}] opcode=${frame.opcode} len=${n} ${preview} [edited -> ${new_bytes.len()} bytes]\n")
+                    match dec_res {
+                        Result.Ok { value: new_bytes } => {
+                            let mask_res: Result<Option<[u8; 4]>, ConnError> = try {
+                                if frame.masked {
+                                    let seed: [u8; 32] = random32()?
+                                    Result.Ok(Option.Some { value: [seed[0], seed[1], seed[2], seed[3]] })
+                                } else {
+                                    Result.Ok(Option.None)
+                                }
+                            } catch {
+                                e => Result.Err(e)
+                            }
+                            let mask_opt: Option<[u8; 4]> = match mask_res {
+                                Result.Ok(m) => m,
+                                Result.Err(_) => Option.Some { value: [0x12u8, 0x34u8, 0x56u8, 0x78u8] },
+                            }
+                            let encoded: std.bytes.Bytes = http.ws_encode_frame(frame.fin, frame.opcode, new_bytes.view_of(), mask_opt)
+                            out.push_bytes(encoded.view_of())
+                            if frames < 200u64 {
+                                log.push("[${direction}] opcode=${frame.opcode} len=${n} ${preview} [edited -> ${new_bytes.len()} bytes]\n")
+                            }
+                        }
+                        Result.Err { error: _ } => {
+                            if frames < 200u64 {
+                                log.push("[${direction}] opcode=${frame.opcode} len=${n} ${preview} [bad base64 edit; forwarded original]\n")
+                            }
+                            out.push_bytes(buf.view_range(0u64, consumed))
+                        }
                     }
                 } else {
                     out.push_bytes(buf.view_range(0u64, consumed))

@@ -39,6 +39,7 @@ pub struct AppState {
     pub rule_find: str = "",
     pub rule_replace: str = "",
     pub rule_status: str = "451",
+    pub editing_rule: u64 = 0u64,
     pub toast: str = "",
     pub toast_ok: bool = true,
     pub toast_rev: u64 = 0u64,
@@ -76,6 +77,9 @@ pub enum Msg {
     RulePhase(u64),
     RuleAction(str),
     CreateRule,
+    EditRule(u64),
+    CancelRuleEdit,
+    ToggleRule(u64),
     DeleteRule(u64),
     ScopeText(str),
     PassthroughText(str),
@@ -331,6 +335,17 @@ pub fn update(
         Msg.CreateRule => {
             let st: u64 = std.num.parse_u64(s.rule_status.trim()) ?? 0u64
             let status16: u16 = if st > 999u64 { 999u16 } else { st.to_u16() }
+            let enabled: bool = true
+            if s.editing_rule != 0u64 {
+                let found: bool = false
+                for i in 0..s.rules.len() {
+                    if s.rules[i].id == s.editing_rule {
+                        enabled = s.rules[i].enabled
+                        found = true
+                    }
+                }
+                let _ = found
+            }
             let payload: RulePayload = RulePayload {
                 name: s.rule_name.clone(),
                 phase: s.rule_phase.clone(),
@@ -343,10 +358,68 @@ pub fn update(
                 find: s.rule_find.clone(),
                 replace: s.rule_replace.clone(),
                 status: status16,
-                enabled: true,
+                enabled: enabled,
             }
-            bus_push(bus, UiCommand { kind: "rule_create", payload: std.json.encode<RulePayload>(payload), ..UiCommand {} })
-            s.rule_name = ""
+            if s.editing_rule != 0u64 {
+                bus_push(bus, UiCommand {
+                    kind: "rule_update",
+                    id: s.editing_rule,
+                    payload: std.json.encode<RulePayload>(payload),
+                    ..UiCommand {}
+                })
+            } else {
+                bus_push(bus, UiCommand { kind: "rule_create", payload: std.json.encode<RulePayload>(payload), ..UiCommand {} })
+            }
+            reset_rule_form(mut s)
+            s.editing_rule = 0u64
+        }
+        Msg.EditRule(id) => {
+            let idx_opt: Option<u64> = Option.None
+            for i in 0..s.rules.len() {
+                if s.rules[i].id == id { idx_opt = Option.Some { value: i } }
+            }
+            match idx_opt {
+                Option.Some { value: idx } => {
+                    let r: RuleView = s.rules[idx]
+                    s.rule_name = r.name.clone()
+                    s.rule_phase = r.phase.clone()
+                    s.rule_action = r.action.clone()
+                    s.rule_match_host = r.match_host.clone()
+                    s.rule_match_method = r.match_method.clone()
+                    s.rule_match_path = r.match_path.clone()
+                    s.rule_header_name = r.header_name.clone()
+                    s.rule_header_value = r.header_value.clone()
+                    s.rule_find = r.find.clone()
+                    s.rule_replace = r.replace.clone()
+                    s.rule_status = "${r.status}"
+                    s.editing_rule = id
+                }
+                Option.None => (),
+            }
+        }
+        Msg.CancelRuleEdit => {
+            reset_rule_form(mut s)
+            s.editing_rule = 0u64
+        }
+        Msg.ToggleRule(id) => {
+            let idx_opt: Option<u64> = Option.None
+            for i in 0..s.rules.len() {
+                if s.rules[i].id == id { idx_opt = Option.Some { value: i } }
+            }
+            match idx_opt {
+                Option.Some { value: idx } => {
+                    let now: bool = !s.rules[idx].enabled
+                    let payload: RulePayload = rule_payload(s.rules[idx], now)
+                    s.rules[idx].enabled = now
+                    bus_push(bus, UiCommand {
+                        kind: "rule_update",
+                        id: id,
+                        payload: std.json.encode<RulePayload>(payload),
+                        ..UiCommand {}
+                    })
+                }
+                Option.None => (),
+            }
         }
         Msg.DeleteRule(id) => {
             bus_push(bus, UiCommand { kind: "rule_delete", id: id, ..UiCommand {} })
@@ -370,6 +443,37 @@ pub fn update(
         Msg.ClearToast(rev) => {
             if s.toast_rev == rev { s.toast = "" }
         }
+    }
+}
+
+priv fn reset_rule_form(mut s: AppState) {
+    s.rule_name = ""
+    s.rule_phase = "request"
+    s.rule_action = "block"
+    s.rule_match_host = ""
+    s.rule_match_method = ""
+    s.rule_match_path = ""
+    s.rule_header_name = ""
+    s.rule_header_value = ""
+    s.rule_find = ""
+    s.rule_replace = ""
+    s.rule_status = "451"
+}
+
+priv fn rule_payload(r: RuleView, enabled: bool) -> RulePayload {
+    RulePayload {
+        name: r.name.clone(),
+        phase: r.phase.clone(),
+        action: r.action.clone(),
+        match_host: r.match_host.clone(),
+        match_method: r.match_method.clone(),
+        match_path: r.match_path.clone(),
+        header_name: r.header_name.clone(),
+        header_value: r.header_value.clone(),
+        find: r.find.clone(),
+        replace: r.replace.clone(),
+        status: r.status,
+        enabled: enabled,
     }
 }
 
