@@ -92,7 +92,7 @@ priv fn live_read_resp(move c: BufRead) -> (BufRead, LiveResp) needs { std.sys.N
     }
 }
 
-priv fn live_proxy_once(listener: std.os.Fd, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn live_proxy_once(listener: std.os.Fd, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
         Result.Ok(std.sys.Net.accept(listener)?)
     } catch {
@@ -137,7 +137,7 @@ priv fn live_client_keepalive(port: u16, origin_port: u16) -> () needs { std.sys
 
 test "live proxy keeps HTTP/1.1 client and upstream connections alive" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -331,7 +331,7 @@ priv fn live_client_h2_two(port: u16, authority: str, scheme: str) -> () needs {
 
 test "live proxy multiplexes concurrent HTTP/2 streams" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -485,7 +485,7 @@ priv fn live_client_ws(port: u16, origin_port: u16) -> () needs { std.sys.Net } 
 
 test "live proxy relays WebSocket upgrades and frames through a loopback origin" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -569,7 +569,7 @@ priv fn live_client_rules(port: u16, origin_port: u16) -> () needs { std.sys.Net
 
 test "live proxy applies request and response rules in order" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -698,7 +698,7 @@ priv fn live_client_intercept(port: u16, origin_port: u16) -> () needs { std.sys
 
 test "live proxy pauses for request and response interception and applies edits" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -799,7 +799,7 @@ priv fn live_client_stale(port: u16, origin_port: u16) -> () needs { std.sys.Clo
 
 test "live proxy recovers when a pooled HTTP/1.1 upstream connection goes stale" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -851,7 +851,7 @@ test "live proxy recovers when a pooled HTTP/1.1 upstream connection goes stale"
     }
 }
 
-priv fn live_proxy_n(listener: std.os.Fd, ctx: ProxyCtx, count: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn live_proxy_n(listener: std.os.Fd, ctx: ProxyCtx, count: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let i: u64 = 0u64
     while i < count {
         let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
@@ -933,7 +933,7 @@ priv fn live_client_admin_auth(port: u16) -> () needs { std.sys.Net } fails { Li
 
 test "live proxy and admin enforce Basic auth" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -1115,7 +1115,7 @@ priv fn live_origin_h2_pair(listener: std.os.Fd, ca_dir: str, now: std.time.Time
 
 test "live proxy multiplexes HTTP/2 requests to a TLS HTTP/2 origin" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -1209,7 +1209,7 @@ priv fn live_resolve_two(store: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> b
 
 test "live proxy intercepts two concurrent HTTP/2 requests independently" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -1271,7 +1271,7 @@ test "live proxy intercepts two concurrent HTTP/2 requests independently" {
 
 test "live proxy intercepts two concurrent HTTP/2 responses independently" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -1333,7 +1333,7 @@ test "live proxy intercepts two concurrent HTTP/2 responses independently" {
 
 test "live proxy intercepts two concurrent HTTP/2 responses from a TLS origin" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -1433,7 +1433,7 @@ priv fn live_resolve_two_edit_drop(store: std.sync.Shared<std.sync.Mutex<FlowSto
 
 test "live proxy applies H2 response intercept edits and drops on concurrent streams" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -1531,7 +1531,7 @@ priv fn live_resolve_two_req_edit_drop(store: std.sync.Shared<std.sync.Mutex<Flo
 
 test "live proxy applies H2 request intercept edits and drops on concurrent streams" {
     provide {
-        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
         std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
     } {
@@ -1589,6 +1589,426 @@ test "live proxy applies H2 request intercept edits and drops on concurrent stre
             let ok_drop_a: bool = sa == 403u16 && ba.contains("dropped by interceptor")
             let ok_edit_b: bool = sb == 200u16 && bb == "edited-a"
             assert (ok_edit_a && ok_drop_b) || (ok_drop_a && ok_edit_b)
+        }
+    }
+}
+
+priv fn live_origin_tls_once(listener: std.os.Fd, ca_dir: str, now: std.time.Timestamp, body: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Random } fails { LiveError } {
+    let fd_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(listener)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let fd: std.os.Fd = match fd_res { Result.Ok { value: f } => f, Result.Err { error: e } => fail live_err(e) }
+    let ca_res: Result<CaAuthority, CaError> = try { Result.Ok(load_ca(ca_dir)?) } catch { e => Result.Err(e) }
+    let authority: CaAuthority = match ca_res {
+        Result.Ok { value: a } => a,
+        Result.Err { error: e } => { std.sys.Net.close_quiet(move fd); fail live_err(e) }
+    }
+    let leaf_res: Result<LeafCert, CaError> = try { Result.Ok(authority.mint_leaf("localhost", now, 30u64)?) } catch { e => Result.Err(e) }
+    let leaf: LeafCert = match leaf_res {
+        Result.Ok { value: l } => l,
+        Result.Err { error: e } => { std.sys.Net.close_quiet(move fd); fail live_err(e) }
+    }
+    let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try { Result.Ok(leaf.identity()?) } catch { e => Result.Err(e) }
+    let identity: tls.ServerIdentity = match id_res {
+        Result.Ok { value: i } => i,
+        Result.Err { error: e } => { std.sys.Net.close_quiet(move fd); fail live_err(e) }
+    }
+    let est_res: Result<TlsEstablished, ConnError> = try {
+        Result.Ok(tls_accept(move fd, identity, std.bytes.Bytes.new(), ["http/1.1"])?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let est: TlsEstablished = match est_res { Result.Ok { value: v } => v, Result.Err { error: e } => fail live_err(e) }
+    let br: BufRead = BufRead.from_established(est)
+    let (c1, h) = br.read_head(65_536u64)
+    let ok: bool = match h { HeadFlow.Head { bytes: _ } => true, _ => false }
+    if !ok { c1.close(); return false }
+    let c2: BufRead = live_write(c1, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}")?
+    c2.close_graceful()
+    true
+}
+
+priv fn live_tls_inner_request(raw_fd: i32, ca_pem_path: str, host: str, port: u16, now: std.time.Timestamp) -> Result<(u16, str), LiveError> needs { std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let pem_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok(std.sys.Fs.read(ca_pem_path)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let pem: Vec<u8> = match pem_res {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err(live_err(e)),
+    }
+    let roots_res: Result<tls.TrustStore, str> = try {
+        Result.Ok(tls.TrustStore.from_pem(pem.view_of())?)
+    } catch {
+        e => Result.Err("trust: ${e}")
+    }
+    let roots: tls.TrustStore = match roots_res {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err(LiveError.Msg { text: e }),
+    }
+    let fd: std.os.Fd = std.os.from_raw(raw_fd)
+    let est_res: Result<TlsEstablished, ConnError> = try {
+        Result.Ok(tls_connect(move fd, host.clone(), move roots, std.bytes.Bytes.new(), now, ["http/1.1"])?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let est: TlsEstablished = match est_res {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => return Result.Err(live_err(e)),
+    }
+    let br: BufRead = BufRead.from_established(est)
+    let req: str = "GET /inner HTTP/1.1\r\nHost: ${host}:${port}\r\nConnection: close\r\n\r\n"
+    let (br2, wf) = br.write(std.bytes.of_str(req).view_of())
+    match wf {
+        IoFlow.Error { message } => { br2.close(); return Result.Err(LiveError.Msg { text: message }) }
+        IoFlow.Eof => { br2.close(); return Result.Err(LiveError.Msg { text: "write eof" }) }
+        _ => (),
+    }
+    let resp_res: Result<(BufRead, LiveResp), LiveError> = try {
+        Result.Ok(live_read_resp(br2)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match resp_res {
+        Result.Ok { value: pair } => {
+            let (br3, r) = pair
+            br3.close()
+            Result.Ok((r.status, r.body))
+        }
+        Result.Err { error: e } => Result.Err(e),
+    }
+}
+
+priv struct LiveH2Frame {
+    pub kind: u8 = 0u8,
+    pub flags: u8 = 0u8,
+    pub stream: u32 = 0u32,
+    pub payload: Vec<u8> = [],
+}
+
+priv fn live_h2_frame_append(mut out: std.bytes.Bytes, kind: u8, flags: u8, stream: u32, payload: [u8]) {
+    let len: u64 = payload.len()
+    out.push_byte(((len >> 16u64) & 255u64).to_u8())
+    out.push_byte(((len >> 8u64) & 255u64).to_u8())
+    out.push_byte((len & 255u64).to_u8())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_byte(((stream >> 24u32) & 255u32).to_u8())
+    out.push_byte(((stream >> 16u32) & 255u32).to_u8())
+    out.push_byte(((stream >> 8u32) & 255u32).to_u8())
+    out.push_byte((stream & 255u32).to_u8())
+    out.push_bytes(payload)
+}
+
+priv fn live_h2_write_frame(move c: BufRead, kind: u8, flags: u8, stream: u32, payload: [u8]) -> (BufRead, bool) needs { std.sys.Net } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 16u64)
+    live_h2_frame_append(mut out, kind, flags, stream, payload)
+    let (c2, wf) = c.write(out.view_of())
+    match wf {
+        IoFlow.Error { .. } => (c2, false),
+        IoFlow.Eof => (c2, false),
+        _ => (c2, true),
+    }
+}
+
+priv fn live_h2_next_frame(rx: std.bytes.Bytes) -> Option<(LiveH2Frame, std.bytes.Bytes)> {
+    if rx.len() < 9u64 { return Option.None }
+    let flen: u64 = (rx.byte(0u64).to_u64() << 16u64) | (rx.byte(1u64).to_u64() << 8u64) | rx.byte(2u64).to_u64()
+    let total: u64 = 9u64 + flen
+    if rx.len() < total { return Option.None }
+    let kind: u8 = rx.byte(3u64)
+    let flags: u8 = rx.byte(4u64)
+    let stream: u32 = (rx.byte(5u64).to_u32() << 24u32) | (rx.byte(6u64).to_u32() << 16u32) | (rx.byte(7u64).to_u32() << 8u32) | rx.byte(8u64).to_u32()
+    let payload: Vec<u8> = if flen > 0u64 { std.slice.to_vec(rx.view_range(9u64, total)) } else { Vec.new() }
+    let rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    if rx.len() > total { rest.push_bytes(rx.view_range(total, rx.len())) }
+    Option.Some { value: (LiveH2Frame { kind: kind, flags: flags, stream: stream, payload: payload }, rest) }
+}
+
+priv fn live_h2_read_frame(move c: BufRead, move rx: std.bytes.Bytes) -> (BufRead, std.bytes.Bytes, Option<LiveH2Frame>) needs { std.sys.Net } fails { LiveError } {
+    let out: (BufRead, std.bytes.Bytes, Option<LiveH2Frame>) = loop (cc: BufRead = c, bb: std.bytes.Bytes = rx) {
+        match live_h2_next_frame(bb) {
+            Option.Some { value: pair } => {
+                let (fr, rest) = pair
+                break (cc, rest, Option.Some { value: fr })
+            }
+            Option.None => (),
+        }
+        let (cn, flow) = cc.read_some(16_384u64)
+        match flow {
+            IoFlow.Data { bytes } => {
+                bb.push_bytes(bytes)
+                continue(cn, bb)
+            }
+            IoFlow.WouldBlock => continue(cn, bb),
+            IoFlow.Eof => break (cn, bb, Option.None),
+            IoFlow.Error { message } => {
+                cn.close()
+                fail LiveError.Msg { text: "h2 frame read failed: ${message}" }
+            }
+        }
+    }
+    out
+}
+
+priv fn live_raw_h2_connect(proxy_port: u16, authority: str) -> (BufRead, std.bytes.Bytes, u16) needs { std.sys.Net } fails { LiveError } {
+    let c0: BufRead = live_connect(proxy_port)?
+    let pre: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    pre.push_bytes(std.bytes.of_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").view_of())
+    live_h2_frame_append(mut pre, 4u8, 0u8, 0u32, [])
+    let (c1, wf) = c0.write(pre.view_of())
+    match wf {
+        IoFlow.Error { message } => { c1.close(); fail LiveError.Msg { text: message } }
+        IoFlow.Eof => { c1.close(); fail LiveError.Msg { text: "preface write eof" } }
+        _ => (),
+    }
+    let fields: Vec<http.H2Field> = [
+        h2_field(":method", "CONNECT"),
+        h2_field(":authority", authority),
+    ]
+    let block: std.bytes.Bytes = std.bytes.Bytes.new()
+    http.hpack_encode_stateless(fields, mut block)
+    let (c2, okh) = live_h2_write_frame(c1, 1u8, 0x4u8, 1u32, block.view_of())
+    if !okh { c2.close(); fail LiveError.Msg { text: "CONNECT headers write failed" } }
+    let cur: BufRead = c2
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let found: bool = false
+    let status: u16 = 0u16
+    while !found {
+        let (cn, rxn, fopt) = live_h2_read_frame(move cur, move rx)?
+        cur = cn
+        rx = rxn
+        match fopt {
+            Option.None => { cur.close(); fail LiveError.Msg { text: "CONNECT eof before response headers" } }
+            Option.Some { value: fr } => {
+                if fr.kind == 4u8 && (fr.flags & 1u8) == 0u8 {
+                    let (ca, ok) = live_h2_write_frame(cur, 4u8, 1u8, 0u32, [])
+                    if !ok { ca.close(); fail LiveError.Msg { text: "settings ack failed" } }
+                    cur = ca
+                } else if fr.kind == 1u8 && fr.stream == 1u32 {
+                    let hp: http.Hpack = http.Hpack.new()
+                    let dec_res: Result<Vec<http.H2Field>, http.HpackError> = try {
+                        Result.Ok(hp.decode(fr.payload.view_of())?)
+                    } catch {
+                        e => Result.Err(e)
+                    }
+                    match dec_res {
+                        Result.Ok { value: fs } => {
+                            status = live_h2_status(fs)
+                            found = true
+                        }
+                        Result.Err { error: _ } => { cur.close(); fail LiveError.Msg { text: "CONNECT response decode failed" } }
+                    }
+                } else if fr.kind == 3u8 || fr.kind == 7u8 {
+                    cur.close()
+                    fail LiveError.Msg { text: "CONNECT reset before response" }
+                }
+            }
+        }
+    }
+    (cur, rx, status)
+}
+
+priv fn live_h2_client_frame(move cc: BufRead, move bb: BufRead, fr: LiveH2Frame, uid: u32) -> (BufRead, BufRead, bool) needs { std.sys.Net } {
+    let end_flag: bool = (fr.flags & 1u8) != 0u8
+    if fr.kind == 0u8 {
+        if fr.stream == uid && fr.payload.len() > 0u64 {
+            let (bb2, wf) = bb.write(fr.payload.view_of())
+            match wf {
+                IoFlow.Error { .. } => return (cc, bb2, true),
+                IoFlow.Eof => return (cc, bb2, true),
+                _ => return (cc, bb2, end_flag),
+            }
+        }
+        return (cc, bb, end_flag)
+    }
+    if fr.kind == 4u8 && (fr.flags & 1u8) == 0u8 {
+        let (cc2, ok) = live_h2_write_frame(cc, 4u8, 1u8, 0u32, [])
+        return (cc2, bb, !ok)
+    }
+    if fr.kind == 6u8 {
+        let (cc2, ok) = live_h2_write_frame(cc, 6u8, 1u8, 0u32, fr.payload.view_of())
+        return (cc2, bb, !ok)
+    }
+    if fr.kind == 3u8 || fr.kind == 7u8 {
+        return (cc, bb, true)
+    }
+    (cc, bb, false)
+}
+
+priv fn live_client_h2_connect_mitm(proxy_port: u16, authority: str, ca_pem_path: str, now: std.time.Timestamp, host: str, origin_port: u16) -> (u16, str) needs { std.os.Libc, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { LiveError } {
+    let (c0, rx0, status) = live_raw_h2_connect(proxy_port, authority)?
+    if status != 200u16 {
+        c0.close()
+        return (status, "")
+    }
+    let pair_res: Result<(std.os.Fd, std.os.Fd), std.os.Errno> = try {
+        Result.Ok(std.os.unix_pair()?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let pair: (std.os.Fd, std.os.Fd) = match pair_res {
+        Result.Ok { value: p } => p,
+        Result.Err { error: e } => { c0.close(); fail live_err(e) }
+    }
+    let (client_fd, bridge_fd) = pair
+    let raw_client: i32 = std.os.into_raw(move client_fd)
+    let bridge0: BufRead = BufRead.plain(move bridge_fd)
+    let child_host: str = host.clone()
+    let child_ca: str = ca_pem_path.clone()
+    let out: (u16, str) = scope {
+        let child = fork { live_tls_inner_request(raw_client, child_ca, child_host, origin_port, now) }
+        let cfd: i32 = c0.fd()
+        let bfd: i32 = bridge0.fd()
+        let poller_res: Result<std.sys.Poller, std.sys.IoError> = try {
+            let pol: std.sys.Poller = std.sys.Poll.open()?
+            std.sys.Poll.register(mut pol, cfd, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+            std.sys.Poll.register(mut pol, bfd, std.sys.Token { raw: 2u64 }, std.sys.Interest.of(.Readable))?
+            Result.Ok(pol)
+        } catch {
+            e => Result.Err(e)
+        }
+        let poller: std.sys.Poller = match poller_res {
+            Result.Ok { value: p } => p,
+            Result.Err { error: e } => {
+                c0.close()
+                bridge0.close()
+                let _ = child.join_ok()
+                fail live_err(e)
+            }
+        }
+        let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+        let relay_res: (BufRead, BufRead) = loop (
+            cc: BufRead = c0,
+            bb: BufRead = bridge0,
+            rx: std.bytes.Bytes = rx0,
+            done: bool = false,
+        ) {
+            if done { break (cc, bb) }
+            match live_h2_next_frame(rx) {
+                Option.Some { value: pairf } => {
+                    let (fr, rest) = pairf
+                    rx = rest
+                    let (cc2, bb2, d2) = live_h2_client_frame(cc, bb, fr, 1u32)
+                    continue(cc2, bb2, rx, d2)
+                }
+                Option.None => (),
+            }
+            let n: u64 = try {
+                std.sys.Poll.wait(mut poller, mut events, Option.Some { value: 250_000_000u64 })?
+            } catch {
+                std.sys.IoError { .. } => 0u64
+            }
+            if n == 0u64 { continue(cc, bb, rx, false) }
+            let t1: bool = false
+            let t2: bool = false
+            for ev in events {
+                if ev.readable && ev.token.raw == 1u64 { t1 = true }
+                if ev.readable && ev.token.raw == 2u64 { t2 = true }
+                if ev.hangup || ev.error { t1 = true; t2 = true }
+            }
+            if t1 {
+                let (cn, rf) = cc.read_some(16_384u64)
+                cc = cn
+                match rf {
+                    IoFlow.Data { bytes } => rx.push_bytes(bytes),
+                    IoFlow.Eof => { done = true }
+                    IoFlow.Error { .. } => { done = true }
+                    IoFlow.WouldBlock => (),
+                }
+            }
+            if t2 {
+                let (bn, rf) = bb.read_some(16_384u64)
+                bb = bn
+                match rf {
+                    IoFlow.Data { bytes } => {
+                        let (c2, ok) = live_h2_write_frame(cc, 0u8, 0u8, 1u32, bytes.view_of())
+                        cc = c2
+                        if !ok { done = true }
+                    }
+                    IoFlow.Eof => {
+                        let (c2, _ok) = live_h2_write_frame(cc, 0u8, 1u8, 1u32, [])
+                        cc = c2
+                        done = true
+                    }
+                    IoFlow.Error { .. } => { done = true }
+                    IoFlow.WouldBlock => (),
+                }
+            }
+            continue(cc, bb, rx, done)
+        }
+        let (c_end, b_end) = relay_res
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        b_end.close()
+        c_end.close()
+        let child_val = child.join_ok()
+        match child_val {
+            Result.Ok { value: pair_out } => pair_out,
+            Result.Err { error: e } => fail e,
+        }
+    }
+    return out
+}
+
+test "live proxy MITMs HTTP/2 classic CONNECT with inner TLS" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live,
+        std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+    } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-live-h2c")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let data_dir: str = td.path()
+        let ca_dir: str = std.path.join(data_dir, "ca")
+        let now: std.time.Timestamp = std.sys.Clock.wall()
+        let _ca: CaAuthority = init_ca(ca_dir.clone(), "bloodprxy live CA", now, 365u64)?
+        let origin_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move origin_listener)
+        let origin_port: u16 = std.sys.Net.local_port(origin_listener)?
+        let proxy_listener: std.os.Fd = live_listen()?
+        defer std.sys.Net.close_quiet(move proxy_listener)
+        let proxy_port: u16 = std.sys.Net.local_port(proxy_listener)?
+        let log_path: str = std.path.join(data_dir, "flows.jsonl")
+        let ca_pem_path: str = std.path.join(ca_dir.clone(), "ca.pem")
+        let store = store_new("", "", ca_dir.clone(), log_path.clone(), 1u64)
+        let h1_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
+        let h1_sink: std.sync.Sink<H1PoolReq> = h1_ch.sink()
+        let h1_pool = h1_pool_client_new(move h1_sink)
+        let h2_ch: std.sync.Channel<H2GPoolReq> = std.sync.Channel.new<H2GPoolReq>(0u64)
+        let h2_sink: std.sync.Sink<H2GPoolReq> = h2_ch.sink()
+        let h2_pool = h2_gpool_client_new(move h2_sink)
+        let ctx: ProxyCtx = ProxyCtx { store: store, ca_dir: ca_dir.clone(), log_path: log_path, upstream_ca_path: ca_pem_path.clone(), upstream_proxy: "", h1_pool: h1_pool, h2_pool: h2_pool }
+        scope {
+            let h1t = fork { h1_pool_task(h1_ch) }
+            let h2t = fork { h2_gpool_task(h2_ch) }
+            let origin = fork { live_origin_tls_once(origin_listener, ca_dir.clone(), now, "mitm-inner")? }
+            let proxy = fork { live_proxy_once(proxy_listener, ctx) }
+            let authority: str = "localhost:${origin_port}"
+            let inner_res: Result<(u16, str), LiveError> = try {
+                Result.Ok(live_client_h2_connect_mitm(proxy_port, authority, ca_pem_path.clone(), now, "localhost", origin_port)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            let _ = proxy.join()
+            let origin_res = origin.join()
+            let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
+            h1_pool_release_client(move hp1)
+            h2_gpool_release_client(move hp2)
+            let _ = h1t.join()
+            let _ = h2t.join()
+            std.sync.Channel.close_drain<H1PoolReq>(move h1_ch, |move r: H1PoolReq| { h1_pool_drop_req_public(move r) })
+            std.sync.Channel.close_drain<H2GPoolReq>(move h2_ch, |move r: H2GPoolReq| { h2_gpool_drop_req_public(move r) })
+            let flows: str = store_flows_json(st, "", "", "", 10u64, 0u64)
+            std.sync.Shared.release_mutex<FlowStore>(st)
+            let (istatus, ibody) = match inner_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            let origin_ok: bool = match origin_res { Result.Ok(v) => v, Result.Err(e) => fail e }
+            assert origin_ok
+            assert istatus == 200u16 && ibody == "mitm-inner"
+            assert flows.contains("\"path\":\"/inner\"")
         }
     }
 }

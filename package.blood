@@ -4,6 +4,7 @@ Package {
     src: "src"
     entry: "bloodprxy.main"
     caps: [.Clock, .Fs, .Net, .Random, .Stdio, .Env, .Process, .Scheduler]
+    ffi: Ffi {}
     test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "tls", source: .Blood, caps: [.Fs] }

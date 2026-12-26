@@ -82,7 +82,9 @@ CONNECT is enabled.
 
 **Tests:** add wire-level tests in `pkg/http/h2_stream_tests.blood` for classic CONNECT
 (`:scheme`/`:path` rejected), extended CONNECT gating on the setting, data both directions, half
-close, reset, and connection flow-control accounting for tunnel streams.
+close, reset, and connection flow-control accounting for tunnel streams. Note that
+`H2Conn.open_stream` on the client role also rejects CONNECT (`meta.connect` fails `Protocol`),
+so a downstream client test of CONNECT MITM currently needs raw HEADERS/DATA frames.
 
 ## Candidate 5 — `pkg/http`: raw-socket H2 adapter / helper
 
@@ -158,3 +160,24 @@ callers that only inspect length/rev.
 **Tests:** create a `SharedDocument`, mount a pane, apply an edit through
 `Scene.edit_document`, assert `text()` returns the new string and that the returned revision
 tracks the edit.
+
+
+## Candidate 10 — `std.sys.Unix` is not `Shareable` across parallel worker closures
+
+**Where:** `std/sys/unix.blood` (`std.sys.Unix` service) and `compiler/own` service wiring.
+
+**Problem:** A library function that needs `std.sys.Unix` cannot be called from a
+`std.tasks.parallel_for` / `par_map` closure (`std.sys.Unix` is not a shareable service), even
+though `std.sys.Unix.pair()` is a useful local IPC/socketpair primitive for tunnel bridges and
+tests. Inside `bloodprxy`, the HTTP/2 CONNECT MITM bridge spawns a child task from a proxy worker
+that runs under `parallel_for`, so it had to call `std.os.unix_pair` through `std.os.Libc`
+(inline `provide { std.os.Libc }`) and declare `ffi: Ffi {}` in `package.blood` solely to satisfy
+the service check.
+
+**Suggested API:** make `std.sys.Unix.Live` `Shareable` (it holds no mutable state; every op is
+stateless over FDs) or expose a `std.sys.Net.socketpair`/`std.sys.Unix` op on the already
+shareable `Net` service.
+
+**Tests:** a test that calls a helper needing `std.sys.Unix` from `std.tasks.par_map` with
+`PoolTasks`, creates a socketpair, and round-trips bytes; plus `blood check` on a package using
+`std.sys.Unix.pair()` in parallel workers without an `ffi` declaration.

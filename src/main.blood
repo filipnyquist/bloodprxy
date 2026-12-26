@@ -160,7 +160,7 @@ priv fn cli_ensure_ca(cfg: Config, dir: str) -> () needs { std.sys.Clock, std.sy
     }
 }
 
-priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, exporter_workers: u64, admin_workers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, exporter_workers: u64, admin_workers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     if wi < exporter_workers {
         run_clickhouse_exporter(ctx.store, ch_url)
     } else if wi < exporter_workers + admin_workers {
@@ -170,7 +170,7 @@ priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_ur
     }
 }
 
-priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { CliError } {
+priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } fails { CliError } {
     let data_dir: str = cfg.data_dir.clone()
     let proxy_addr: str = cfg.proxy_addr.clone()
     let admin_addr: str = cfg.admin_addr.clone()
@@ -334,7 +334,7 @@ priv fn cli_run_mcp(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Env, std.
     0u8
 }
 
-priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { CliError } {
+priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } fails { CliError } {
     let cfg: Config = cli_load_config()?
     if args.len() == 0u64 {
         cli_write(USAGE)?
@@ -356,7 +356,7 @@ priv fn cli_run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sy
     fail cli_msg("unknown command '${cmd}'; run 'bloodprxy help'")
 }
 
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     match try { cli_run(args)? } {
         Result.Ok(code) => code,
         Result.Err(e) => {
@@ -368,6 +368,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys
 
 pub fn main() -> u8 {
     provide {
+        std.os.Libc,
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.Random.Live,
@@ -378,6 +379,7 @@ pub fn main() -> u8 {
         std.sys.Poll.Live,
         std.sys.TlsRoots.Live,
         std.tasks.PoolTasks,
+        std.sys.Unix.Live,
     } {
         run_cli(std.os.args())
     }

@@ -13,6 +13,14 @@ pub struct ProxyCtx {
     pub h2_pool: std.sync.Shared<std.sync.Mutex<H2GPoolClient>>,
 }
 
+/// Releases a cloned proxy context owned by a child MITM tunnel task.
+pub fn proxy_ctx_release(move ctx: ProxyCtx) needs { std.sys.Net } {
+    let ProxyCtx { store, h1_pool, h2_pool, .. } = ctx
+    h1_pool_release_client(move h1_pool)
+    h2_gpool_release_client(move h2_pool)
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}
+
 @derive(Eq, Show)
 pub enum ReqRead {
     Ok { method: str, raw: str, target: str, chunked: bool, content_length: u64, keep_alive: bool },
@@ -799,7 +807,7 @@ priv fn serve_h1_mitm_loop(
     ctx: ProxyCtx,
     auth: Authority,
     alpn: str,
-) -> () needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> () needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let _done: () = loop (cur: BufRead = client) {
         let (cur2, rr) = read_request_head(cur)
         match rr {
@@ -829,13 +837,94 @@ priv fn serve_h1_mitm_loop(
     }
 }
 
+priv fn mitm_leaf_identity(ctx: ProxyCtx, host: str) -> Result<tls.ServerIdentity, str> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let now_leaf: u64 = now_ms()
+    let cached_opt: Option<LeafCert> = store_leaf_cache_get(ctx.store, host.clone(), now_leaf, LEAF_CACHE_TTL_MS)
+    let leaf: LeafCert = match cached_opt {
+        Option.Some { value: l } => l,
+        Option.None => {
+            let ca_res: Result<CaAuthority, CaError> = try { Result.Ok(load_ca(ctx.ca_dir)?) } catch { e => Result.Err(e) }
+            let ca: CaAuthority = match ca_res {
+                Result.Ok { value: c } => c,
+                Result.Err { error: e } => return Result.Err("CA load failed: ${e}"),
+            }
+            let leaf_res: Result<LeafCert, CaError> = try { Result.Ok(ca.mint_leaf(host.clone(), std.sys.Clock.wall(), 30u64)?) } catch { e => Result.Err(e) }
+            let minted: LeafCert = match leaf_res {
+                Result.Ok { value: l } => l,
+                Result.Err { error: e } => return Result.Err("leaf mint failed: ${e}"),
+            }
+            store_leaf_cache_put(ctx.store, host.clone(), LeafCert {
+                host: minted.host.clone(),
+                cert_der: minted.cert_der.clone(),
+                cert_pem: minted.cert_pem.clone(),
+                key_pem: minted.key_pem.clone(),
+            }, now_leaf)
+            minted
+        }
+    }
+    let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try { Result.Ok(leaf.identity()?) } catch { e => Result.Err(e) }
+    match id_res {
+        Result.Ok { value: id } => Result.Ok(id),
+        Result.Err { error: e } => Result.Err("leaf identity failed: ${e}"),
+    }
+}
+
+/// Runs the inner TLS MITM server on an already-established CONNECT byte stream (used by the
+/// HTTP/2 classic CONNECT bridge); the caller has already sent the 200 response.
+priv fn mitm_serve_client(
+    move client: BufRead,
+    ctx: ProxyCtx,
+    host: str,
+    port: u16,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
+    let id_res: Result<tls.ServerIdentity, str> = mitm_leaf_identity(ctx, host.clone())
+    let identity: tls.ServerIdentity = match id_res {
+        Result.Ok { value: id } => id,
+        Result.Err { error: _ } => {
+            client.close()
+            return
+        }
+    }
+    let (cfd, leftover) = client.into_plain_parts()
+    let tls_res: Result<TlsEstablished, ConnError> = try {
+        Result.Ok(tls_accept(cfd, identity, leftover, ["h2", "http/1.1"])?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match tls_res {
+        Result.Err { error: _ } => (),
+        Result.Ok { value: est } => {
+            let negotiated: str = match est.alpn {
+                Option.Some { value } => value.clone(),
+                Option.None => "",
+            }
+            let tls_client: BufRead = BufRead.from_established(est)
+            if negotiated == "h2" {
+                handle_h2_connection(tls_client, ctx, host.clone(), port, true)
+            } else {
+                serve_h1_mitm_loop(tls_client, ctx, Authority { host: host.clone(), port: port }, "http/1.1")
+            }
+        }
+    }
+}
+
+pub fn mitm_stream_task(
+    move client: BufRead,
+    move ctx: ProxyCtx,
+    host: str,
+    port: u16,
+) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
+    mitm_serve_client(client, ctx, host, port)
+    proxy_ctx_release(move ctx)
+}
+
 priv fn handle_connect(
     move client: BufRead,
     ctx: ProxyCtx,
     auth: Authority,
     raw_head: str,
     alpn_hint: str,
-) -> Flow needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> Flow needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let started: u64 = now_ms()
     let headers: str = header_block_of_head(raw_head)
     let flow: Flow = Flow {
@@ -877,34 +966,10 @@ priv fn handle_connect(
             }
         }
     }
-    let now_leaf: u64 = now_ms()
-    let cached_opt: Option<LeafCert> = store_leaf_cache_get(ctx.store, auth.host.clone(), now_leaf, LEAF_CACHE_TTL_MS)
-    let leaf: LeafCert = match cached_opt {
-        Option.Some { value: l } => l,
-        Option.None => {
-            let ca_res: Result<CaAuthority, CaError> = try { Result.Ok(load_ca(ctx.ca_dir)?) } catch { e => Result.Err(e) }
-            let ca: CaAuthority = match ca_res {
-                Result.Ok(c) => c,
-                Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "CA load failed: ${e}"),
-            }
-            let leaf_res: Result<LeafCert, CaError> = try { Result.Ok(ca.mint_leaf(auth.host, std.sys.Clock.wall(), 30u64)?) } catch { e => Result.Err(e) }
-            let minted: LeafCert = match leaf_res {
-                Result.Ok(l) => l,
-                Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "leaf mint failed: ${e}"),
-            }
-            store_leaf_cache_put(ctx.store, auth.host.clone(), LeafCert {
-                host: minted.host.clone(),
-                cert_der: minted.cert_der.clone(),
-                cert_pem: minted.cert_pem.clone(),
-                key_pem: minted.key_pem.clone(),
-            }, now_leaf)
-            minted
-        }
-    }
-    let id_res: Result<tls.ServerIdentity, tls.ServerConfigError> = try { Result.Ok(leaf.identity()?) } catch { e => Result.Err(e) }
+    let id_res: Result<tls.ServerIdentity, str> = mitm_leaf_identity(ctx, auth.host.clone())
     let identity: tls.ServerIdentity = match id_res {
-        Result.Ok(id) => id,
-        Result.Err(e) => return fail_with_response(client, ctx, flow, 502u16, "leaf identity failed: ${e}"),
+        Result.Ok { value: id } => id,
+        Result.Err { error: msg } => return fail_with_response(client, ctx, flow, 502u16, msg),
     }
     let est_resp: Vec<u8> = std.bytes.of_str("HTTP/1.1 200 Connection Established\r\nProxy-Agent: bloodprxy/0.1\r\n\r\n")
     let (c2, wf) = client.write(est_resp.view_of())
@@ -1047,7 +1112,7 @@ priv fn h2c_read_preface_settings(move c: BufRead) -> (BufRead, Vec<u8>, u64, bo
 priv fn serve_h1_client_loop(
     move client: BufRead,
     ctx: ProxyCtx,
-) -> () needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+) -> () needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let _done: () = loop (cur: BufRead = client) {
         let (cur2, rr) = read_request_head(cur)
         match rr {
@@ -1178,7 +1243,7 @@ priv fn serve_h1_client_loop(
     }
 }
 
-pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let (sniffed, is_h2c) = sniff_h2c_preface(client)
     if is_h2c {
         handle_h2_connection(sniffed, ctx, "", 0u16, false)
@@ -1224,7 +1289,7 @@ priv fn proxy_accept_producer(listener_raw: i32, move sink_box: std.sync.Shared<
     })
 }
 
-priv fn proxy_conn_handler(r: std.sync.Receiver<BufRead>, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
+priv fn proxy_conn_handler(r: std.sync.Receiver<BufRead>, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let rr: std.sync.Receiver<BufRead> = r.share()
     loop {
         let rec: Result<BufRead, std.sync.ChannelClosed> = try {
@@ -1240,7 +1305,7 @@ priv fn proxy_conn_handler(r: std.sync.Receiver<BufRead>, ctx: ProxyCtx) needs {
     std.sync.Receiver.release(move rr)
 }
 
-pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let ch: std.sync.Channel<BufRead> = std.sync.Channel.new<BufRead>(64u64)
     let sink: std.sync.Sink<BufRead> = ch.sink()
     let sink_box: std.sync.Shared<std.sync.Mutex<std.sync.Sink<BufRead>>> = std.sync.Shared.new_mutex<std.sync.Sink<BufRead>>(sink)
