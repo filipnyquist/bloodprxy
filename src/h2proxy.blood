@@ -1317,7 +1317,7 @@ pub fn handle_h2_connection(
                 match h2_take_pending(mut pending, sid) {
                     Option.Some { value: item } => {
                         let marker: bool = h2_connect_marker(item.headers) is Option.Some { .. }
-                        if marker || !store_request_rules_fast_enabled(ctx.store) {
+                        if marker || !store_h2_fast_enabled(ctx.store) {
                             let (d2, stop2) = h2_process_stream(ds, mut pending, mut ready, BUFFER_BODY_CAP, sid, move item, ctx, scheme_hint, host_hint, port_hint, secured)
                             continue(d2, acts, pl, h1pl, stop2)
                         }
@@ -1768,11 +1768,35 @@ priv fn h2_up_stream(
     uid: u32,
     is_head: bool,
     move prefix: H2UpState,
+    apply_response_rules: bool,
     mut flow: Flow,
 ) -> (H2Session, bool) needs {
     std.sys.Clock, std.sys.Fs, std.sys.Net
 } {
-    let pref: (H2Session, H2Session, bool, bool, bool, str) = h2_forward_prefix(d, mut pending, mut ready, dcap, did, up, is_head, move prefix, mut flow)
+    let p: H2UpState = prefix
+    if apply_response_rules && p.headers_received && p.status >= 200u16 {
+        let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", flow.host.clone(), flow.method.clone(), flow.path.clone())
+        if resp_rules.len() > 0u64 {
+            let out: RuleOutcome = apply_rules(resp_rules, p.headers.clone(), "", p.status)
+            if out.blocked {
+                up.close()
+                let rule_body: Vec<u8> = std.bytes.of_str(out.body)
+                let (d1, _ok, pump) = h2_reply_buffered(d, mut pending, mut ready, dcap, did, out.status, "Content-Type: text/plain\r\n", rule_body)
+                flow.status = out.status
+                flow.resp_headers = "Content-Type: text/plain"
+                flow.resp_body = out.body.clone()
+                flow.resp_body_len = out.body.len
+                flow.error = "blocked by rule ${out.matched}"
+                flow.matched_rule = out.matched.clone()
+                let _ = finish_flow(ctx, flow)
+                return (d1, pump.stop)
+            }
+            p.status = out.status
+            p.headers = out.headers.clone()
+            if out.matched.len > 0u64 { flow.matched_rule = out.matched.clone() }
+        }
+    }
+    let pref: (H2Session, H2Session, bool, bool, bool, str) = h2_forward_prefix(d, mut pending, mut ready, dcap, did, up, is_head, move p, mut flow)
     let (d_pref, u_pref, completed0, pstop0, preset0, err0) = pref
     if err0.len > 0u64 {
         if flow.status == 0u16 && !pstop0 && !preset0 {
@@ -2074,7 +2098,7 @@ priv fn h2_process_upstream(
         return h2_reply_rules_buffered(s, mut pending, mut ready, dcap, did, ctx, method, host, target, status, rh, btext, tr, resp_rules, intercept_resp, mut flow)
     }
     let is_head: bool = method == "HEAD"
-    h2_up_stream(s, mut pending, mut ready, dcap, did, ctx, up1, uid, is_head, move st1, mut flow)
+    h2_up_stream(s, mut pending, mut ready, dcap, did, ctx, up1, uid, is_head, move st1, false, mut flow)
 }
 
 // ── HTTP/2 CONNECT and RFC 8441 WebSocket-over-H2 tunnels ────────────────────
@@ -2692,7 +2716,7 @@ priv fn h2_up_stream_headers(
     }
     stv.status = final_status
     stv.headers = mut_headers
-    h2_up_stream(s, mut pending, mut ready, dcap, did, ctx, up_h, uid, is_head, move stv, mut flow)
+    h2_up_stream(s, mut pending, mut ready, dcap, did, ctx, up_h, uid, is_head, move stv, false, mut flow)
 }
 
 priv fn h2_ws_response_fields_status(status: u16, headers: str) -> Vec<http.H2Field> {
@@ -3208,17 +3232,39 @@ priv fn h2_active_step(
                         (s1, H2StepOut.Done)
                     }
                     RespRead.Ok { head: rh, raw: resp_raw } => {
-                        let reuse_ok: bool = response_reusable(resp_raw, rh.headers.clone(), rh.framing, rh.status)
-                        flow.status = rh.status
-                        flow.resp_headers = rh.headers.clone()
-                        flow.resp_content_type = header_lookup(rh.headers, "content-type") ?? ""
-                        let no_body: bool = is_head || rh.status == 204u16 || rh.status == 304u16 || (rh.status >= 100u16 && rh.status < 200u16)
+                        let rstatus: u16 = rh.status
+                        let rheaders: str = rh.headers.clone()
+                        let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", flow.host.clone(), flow.method.clone(), flow.path.clone())
+                        if resp_rules.len() > 0u64 {
+                            let out: RuleOutcome = apply_rules(resp_rules, rh.headers.clone(), "", rh.status)
+                            if out.blocked {
+                                up2.close()
+                                let rule_body: Vec<u8> = std.bytes.of_str(out.body)
+                                let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, did, out.status, "Content-Type: text/plain\r\n", rule_body)
+                                flow.status = out.status
+                                flow.resp_headers = "Content-Type: text/plain"
+                                flow.resp_body = out.body.clone()
+                                flow.resp_body_len = out.body.len
+                                flow.error = "blocked by rule ${out.matched}"
+                                flow.matched_rule = out.matched.clone()
+                                let _ = finish_flow(ctx, flow)
+                                return (s1, H2StepOut.Done)
+                            }
+                            rstatus = out.status
+                            rheaders = out.headers.clone()
+                            if out.matched.len > 0u64 { flow.matched_rule = out.matched.clone() }
+                        }
+                        let reuse_ok: bool = response_reusable(resp_raw, rheaders.clone(), rh.framing, rstatus)
+                        flow.status = rstatus
+                        flow.resp_headers = rheaders.clone()
+                        flow.resp_content_type = header_lookup(rheaders.clone(), "content-type") ?? ""
+                        let no_body: bool = is_head || rstatus == 204u16 || rstatus == 304u16 || (rstatus >= 100u16 && rstatus < 200u16)
                         let forced_len: Option<u64> = match rh.framing {
                             Framing.Sized { len } => if no_body { Option.None } else { Option.Some { value: len } },
                             _ => Option.None,
                         }
                         let bodyless: bool = no_body || rh.framing is Framing.Empty || (rh.framing is Framing.Sized { len: 0u64 })
-                        let fields: Vec<http.H2Field> = h2_response_fields(rh.status, rh.headers, forced_len)
+                        let fields: Vec<http.H2Field> = h2_response_fields(rstatus, rheaders, forced_len)
                         let (s1, sent) = s.send_headers(did, move fields, bodyless)
                         if !sent || s1.broken().len > 0u64 {
                             up2.close()
@@ -3675,13 +3721,44 @@ priv fn h2_pool_step_event(
                                 let (ds2, _ok) = ds.send_headers_status(did, status, htxt, Option.None, false)
                                 (ds2, session)
                             } else {
+                                let rstatus: u16 = status
+                                let rheaders: str = htxt.clone()
+                                let r_host: str = streams[idx].flow.host.clone()
+                                let r_method: str = streams[idx].flow.method.clone()
+                                let r_path: str = streams[idx].flow.path.clone()
+                                let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", r_host, r_method, r_path)
+                                if resp_rules.len() > 0u64 {
+                                    let out: RuleOutcome = apply_rules(resp_rules, htxt.clone(), "", status)
+                                    if out.blocked {
+                                        let did: u32 = streams[idx].did
+                                        let out_body: str = out.body.clone()
+                                        streams[idx].flow.status = out.status
+                                        streams[idx].flow.resp_headers = "Content-Type: text/plain"
+                                        streams[idx].flow.resp_content_type = "text/plain"
+                                        streams[idx].flow.resp_body = out_body.clone()
+                                        streams[idx].flow.resp_body_len = out_body.len
+                                        streams[idx].flow.matched_rule = out.matched.clone()
+                                        streams[idx].flow.error = "blocked by rule ${out.matched}"
+                                        let fields: Vec<http.H2Field> = h2_response_fields(out.status, "Content-Type: text/plain\r\n", Option.Some { value: out_body.len })
+                                        let body_bytes: Vec<u8> = std.bytes.of_str(out_body)
+                                        let (ds2, sent) = ds.send_headers(did, move fields, false)
+                                        let (ds3, data_ok) = if sent { ds2.send_data(did, body_bytes, true) } else { (ds2, false) }
+                                        let session2: H2Session = session.reset_stream(uid, http.H2Code.Cancel)
+                                        let err: str = if sent && data_ok { "" } else { "client write failed" }
+                                        let ds4: H2Session = h2_pool_finish_stream(ds3, mut streams, idx, err, false, ctx)
+                                        return (ds4, session2)
+                                    }
+                                    rstatus = out.status
+                                    rheaders = out.headers.clone()
+                                    if out.matched.len > 0u64 { streams[idx].flow.matched_rule = out.matched.clone() }
+                                }
                                 let is_head: bool = streams[idx].flow.method == "HEAD"
-                                let no_body: bool = is_head || status == 204u16 || status == 304u16
+                                let no_body: bool = is_head || rstatus == 204u16 || rstatus == 304u16
                                 let end_hdr: bool = end_stream || no_body
-                                let fields: Vec<http.H2Field> = h2_response_fields(status, htxt.clone(), Option.None)
-                                streams[idx].flow.status = status
-                                streams[idx].flow.resp_headers = htxt.clone()
-                                streams[idx].flow.resp_content_type = header_lookup(htxt, "content-type") ?? ""
+                                let fields: Vec<http.H2Field> = h2_response_fields(rstatus, rheaders.clone(), Option.None)
+                                streams[idx].flow.status = rstatus
+                                streams[idx].flow.resp_headers = rheaders.clone()
+                                streams[idx].flow.resp_content_type = header_lookup(rheaders.clone(), "content-type") ?? ""
                                 let did: u32 = streams[idx].did
                                 let (ds2, sent) = ds.send_headers(did, move fields, end_hdr)
                                 if !sent || ds2.broken().len > 0u64 {
@@ -3892,7 +3969,7 @@ priv fn h2_send_pooled_fast(
     }
     if streams.len() == 0u64 && (st1.headers_received || st1.complete) {
         let is_head: bool = method == "HEAD"
-        let (s1, stop) = h2_up_stream(s, mut pending, mut ready, cap, sid, ctx, up1, uid, is_head, move st1, mut flow)
+        let (s1, stop) = h2_up_stream(s, mut pending, mut ready, cap, sid, ctx, up1, uid, is_head, move st1, true, mut flow)
         return (s1, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: stop })
     }
     let mut_st: Vec<H2PoolStream> = streams
