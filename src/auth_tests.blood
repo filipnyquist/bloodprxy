@@ -32,6 +32,7 @@ test "upstream proxy parser accepts host, scheme, auth, and redacts credentials"
     let p3: UpstreamProxy = parse_upstream_proxy("proxy.internal") ?? fail std.NotFound {}
     assert p3.port == 8080u16
     assert parse_upstream_proxy("http://") is Option.None
-    assert redact_upstream_proxy("http://user:pass@proxy.internal:8888") == "***@proxy.internal:8888"
-    assert redact_upstream_proxy("proxy.internal:3128") == "proxy.internal:3128"
+    assert redact_url_credentials("http://user:pass@proxy.internal:8888") == "***@proxy.internal:8888"
+    assert redact_url_credentials("clickhouse://user:pass@db:9000/default") == "***@db:9000/default"
+    assert redact_url_credentials("proxy.internal:3128") == "proxy.internal:3128"
 }

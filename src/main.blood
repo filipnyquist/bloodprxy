@@ -227,7 +227,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     if proxy_auth.len > 0u64 && !proxy_auth.contains(":") { fail cli_msg("--proxy-auth must be USER:PASS") }
     if admin_auth.len > 0u64 && !admin_auth.contains(":") { fail cli_msg("--admin-auth must be USER:PASS") }
     if upstream_proxy.len > 0u64 && parse_upstream_proxy(upstream_proxy) is Option.None {
-        fail cli_msg("bad --upstream-proxy '${redact_upstream_proxy(upstream_proxy)}' (expected [http://][USER:PASS@]HOST:PORT)")
+        fail cli_msg("bad --upstream-proxy '${redact_url_credentials(upstream_proxy)}' (expected [http://][USER:PASS@]HOST:PORT)")
     }
     cli_ensure_ca(cfg, data_dir)?
     let proxy_sock: std.sys.SocketAddr = try {
@@ -261,7 +261,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let proxy_workers: u64 = split.proxy
     cli_write("bloodprxy proxy listening on ${proxy_addr}\nweb ui / mcp: http://${admin_addr}/\nCA certificate: ${data_dir}/ca.pem\n")?
     if ch_url.len() > 0u64 {
-        cli_write("ClickHouse export: ${ch_url}\n")?
+        cli_write("ClickHouse export: ${redact_url_credentials(ch_url)}\n")?
     } else {
         cli_write("ClickHouse export: disabled (set BLOODPROXY_CLICKHOUSE_URL or --clickhouse)\n")?
     }
@@ -269,7 +269,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     cli_write("workers: admin=${admin_workers} proxy=${proxy_workers}${ch_note}\n")?
     let started: u64 = now_ms()
     if upstream_proxy.len > 0u64 {
-        cli_write("Upstream proxy: ${redact_upstream_proxy(upstream_proxy)}\n")?
+        cli_write("Upstream proxy: ${redact_url_credentials(upstream_proxy)}\n")?
     }
     let store: std.sync.Shared<std.sync.Mutex<FlowStore>> = store_new(proxy_addr.clone(), admin_addr.clone(), data_dir.clone(), log_path.clone(), started)
     store_set_auth(store, proxy_auth.clone(), admin_auth.clone())
@@ -280,7 +280,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     if ch_url.len() > 0u64 {
         store_clickhouse_status(store, "connecting")
     }
-    store_set_upstream_proxy(store, redact_upstream_proxy(upstream_proxy))
+    store_set_upstream_proxy(store, redact_url_credentials(upstream_proxy))
     let h1_req_ch: std.sync.Channel<H1PoolReq> = std.sync.Channel.new<H1PoolReq>(0u64)
     let h1_pool_sink: std.sync.Sink<H1PoolReq> = h1_req_ch.sink()
     let h1_pool_sh: std.sync.Shared<std.sync.Mutex<H1PoolClient>> = h1_pool_client_new(move h1_pool_sink)

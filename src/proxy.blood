@@ -289,7 +289,7 @@ pub fn parse_upstream_proxy(raw: str) -> Option<UpstreamProxy> {
     }
 }
 
-pub fn redact_upstream_proxy(raw: str) -> str {
+pub fn redact_url_credentials(raw: str) -> str {
     let at: u64 = raw.find("@") ?? return raw.clone()
     "***@${raw[at + 1u64..raw.len]}"
 }

@@ -170,7 +170,7 @@ The desktop process runs the admin poller in a background task and the UI in the
 
 - The CA private key is stored in `<data-dir>/ca.key` with mode `0600` and is never printed.
 - `ca init` refuses to overwrite an existing CA; `proxy` auto-creates one only when the CA is missing.
-- Admin UI/MCP default to loopback only; optional HTTP Basic auth protects the proxy and admin listeners, but plain HTTP endpoints expose Basic credentials to anyone who can sniff the loopback/network path. Upstream proxy credentials are redacted from status/startup output. Captured HTML is shown as escaped text (never rendered unsandboxed in the UI).
+- Admin UI/MCP default to loopback only; optional HTTP Basic auth protects the proxy and admin listeners, but plain HTTP endpoints expose Basic credentials to anyone who can sniff the loopback/network path. Upstream proxy and ClickHouse credentials are redacted from status/startup output. Captured HTML is shown as escaped text (never rendered unsandboxed in the UI).
 
 ## Layout
 
