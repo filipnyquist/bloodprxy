@@ -11,6 +11,9 @@ pub const DEFAULT_LEAF_VALIDITY_DAYS: u64 = 30u64
 pub const WORKERS_DEFAULT: u64 = 20u64
 pub const WORKERS_MIN: u64 = 4u64
 pub const WORKERS_MAX: u64 = 64u64
+pub const H1_HANDLERS_DEFAULT: u64 = 8u64
+pub const H1_HANDLERS_MIN: u64 = 1u64
+pub const H1_HANDLERS_MAX: u64 = 128u64
 
 @derive(Eq, Show, Copy)
 pub struct WorkerSplit {

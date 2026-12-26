@@ -18,7 +18,7 @@ test "CLI version help and unknown command report through capture" {
         let proxy_help: u8 = run_cli(["proxy", "--help"])
         assert proxy_help == 0u8
         let ph: str = std.sys.Stdio.Capture.stdout_text()?
-        assert ph.contains("--proxy-auth USER:PASS") && ph.contains("--upstream-proxy") && ph.contains("BLOODPROXY_UPSTREAM_PROXY")
+        assert ph.contains("--proxy-auth USER:PASS") && ph.contains("--upstream-proxy") && ph.contains("BLOODPROXY_UPSTREAM_PROXY") && ph.contains("--h1-handlers N") && ph.contains("BLOODPROXY_H1_HANDLERS")
         std.sys.Stdio.Capture.clear_stdout()
         let mcp_help: u8 = run_cli(["mcp-stdio", "--help"])
         assert mcp_help == 0u8
@@ -30,6 +30,12 @@ test "CLI version help and unknown command report through capture" {
         assert bad_code == 1u8
         let err: str = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("unknown command")
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let h1_bad: u8 = run_cli(["proxy", "--h1-handlers", "0"])
+        assert h1_bad == 1u8
+        let h1_err: str = std.sys.Stdio.Capture.stderr_text()?
+        assert h1_err.contains("--h1-handlers must be between 1 and 128")
     }
 }
 

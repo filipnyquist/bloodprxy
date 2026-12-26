@@ -1252,8 +1252,6 @@ pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Cl
     serve_h1_client_loop(sniffed, ctx)
 }
 
-priv const H1_HANDLERS_PER_WORKER: u64 = 8u64
-
 priv fn close_queued_client(move c: BufRead) needs { std.sys.Net } {
     c.close()
 }
@@ -1305,14 +1303,15 @@ priv fn proxy_conn_handler(r: std.sync.Receiver<BufRead>, ctx: ProxyCtx) needs {
     std.sync.Receiver.release(move rr)
 }
 
-pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
+pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx, handlers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
+    let hcount: u64 = if handlers == 0u64 { H1_HANDLERS_DEFAULT } else { handlers }
     let ch: std.sync.Channel<BufRead> = std.sync.Channel.new<BufRead>(64u64)
     let sink: std.sync.Sink<BufRead> = ch.sink()
     let sink_box: std.sync.Shared<std.sync.Mutex<std.sync.Sink<BufRead>>> = std.sync.Shared.new_mutex<std.sync.Sink<BufRead>>(sink)
     scope {
         let acceptor = fork { proxy_accept_producer(listener_raw, sink_box.share()) }
         ch.with_receiver(|r: std.sync.Receiver<BufRead>| -> () {
-            std.tasks.for_n_unordered(H1_HANDLERS_PER_WORKER, H1_HANDLERS_PER_WORKER, |_i: u64| -> () {
+            std.tasks.for_n_unordered(hcount, hcount, |_i: u64| -> () {
                 proxy_conn_handler(r, ctx)
             })
         })

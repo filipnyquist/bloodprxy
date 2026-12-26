@@ -1,6 +1,6 @@
 namespace bloodprxy
 
-const PROXY_USAGE: str = "Usage: bloodprxy proxy [OPTIONS]\n\n  --data-dir DIR                 data directory (default .bloodprxy)\n  --proxy-addr IP:PORT           proxy listener (default 127.0.0.1:8080)\n  --admin-addr IP:PORT           admin/UI/MCP listener (default 127.0.0.1:8081)\n  --upstream-ca PEM              extra/replacement upstream trust roots\n  --clickhouse URL               enable ClickHouse export\n  --workers N                    worker count 4..64 (default 20)\n  --proxy-auth USER:PASS         require Basic auth on the proxy listener\n  --admin-auth USER:PASS         require Basic auth on admin/UI/MCP\n  --upstream-proxy URL           tunnel upstream traffic via an HTTP proxy (CONNECT)\n  -h, --help                     show this help\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR,\n             BLOODPROXY_CLICKHOUSE_URL, BLOODPROXY_UPSTREAM_CA, BLOODPROXY_AUTH,\n             BLOODPROXY_ADMIN_AUTH, BLOODPROXY_UPSTREAM_PROXY\n"
+const PROXY_USAGE: str = "Usage: bloodprxy proxy [OPTIONS]\n\n  --data-dir DIR                 data directory (default .bloodprxy)\n  --proxy-addr IP:PORT           proxy listener (default 127.0.0.1:8080)\n  --admin-addr IP:PORT           admin/UI/MCP listener (default 127.0.0.1:8081)\n  --upstream-ca PEM              extra/replacement upstream trust roots\n  --clickhouse URL               enable ClickHouse export\n  --workers N                    worker count 4..64 (default 20)\n  --h1-handlers N                HTTP/1.1 handler slots per proxy worker 1..128 (default 8)\n  --proxy-auth USER:PASS         require Basic auth on the proxy listener\n  --admin-auth USER:PASS         require Basic auth on admin/UI/MCP\n  --upstream-proxy URL           tunnel upstream traffic via an HTTP proxy (CONNECT)\n  -h, --help                     show this help\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR,\n             BLOODPROXY_CLICKHOUSE_URL, BLOODPROXY_UPSTREAM_CA, BLOODPROXY_AUTH,\n             BLOODPROXY_ADMIN_AUTH, BLOODPROXY_UPSTREAM_PROXY, BLOODPROXY_H1_HANDLERS\n"
 
 const MCP_USAGE: str = "Usage: bloodprxy mcp-stdio [--admin-addr IP:PORT] [--admin-auth USER:PASS]\n\nEnvironment: BLOODPROXY_ADMIN_ADDR, BLOODPROXY_ADMIN_AUTH\n"
 
@@ -160,13 +160,25 @@ priv fn cli_ensure_ca(cfg: Config, dir: str) -> () needs { std.sys.Clock, std.sy
     }
 }
 
-priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, exporter_workers: u64, admin_workers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
+priv fn cli_parse_h1_handlers(label: str, raw: str) -> u64 fails { CliError } {
+    let n: u64 = try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        _ => fail cli_msg("${label} must be a decimal number")
+    }
+    if n < H1_HANDLERS_MIN || n > H1_HANDLERS_MAX {
+        fail cli_msg("${label} must be between ${H1_HANDLERS_MIN} and ${H1_HANDLERS_MAX}")
+    }
+    n
+}
+
+priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, exporter_workers: u64, admin_workers: u64, h1_handlers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     if wi < exporter_workers {
         run_clickhouse_exporter(ctx.store, ch_url)
     } else if wi < exporter_workers + admin_workers {
         admin_accept_loop(admin_raw, ctx)
     } else {
-        proxy_accept_loop(proxy_raw, ctx)
+        proxy_accept_loop(proxy_raw, ctx, h1_handlers)
     }
 }
 
@@ -179,6 +191,11 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let proxy_auth: str = std.sys.Env.var_non_empty("BLOODPROXY_AUTH") ?? ""
     let admin_auth: str = std.sys.Env.var_non_empty("BLOODPROXY_ADMIN_AUTH") ?? ""
     let upstream_proxy: str = std.sys.Env.var_non_empty("BLOODPROXY_UPSTREAM_PROXY") ?? ""
+    let h1_env: Option<str> = std.sys.Env.var_non_empty("BLOODPROXY_H1_HANDLERS")
+    let h1_handlers: u64 = match h1_env {
+        Option.Some { value: raw } => cli_parse_h1_handlers("BLOODPROXY_H1_HANDLERS", raw.clone())?,
+        Option.None => H1_HANDLERS_DEFAULT,
+    }
     let workers: u64 = WORKERS_DEFAULT
     let i: u64 = 1u64
     while i < args.len() {
@@ -210,6 +227,9 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
             i += 2u64
         } else if flag == "--upstream-proxy" && i + 1u64 < args.len() {
             upstream_proxy = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--h1-handlers" && i + 1u64 < args.len() {
+            h1_handlers = cli_parse_h1_handlers("--h1-handlers", args[i + 1u64].clone())?
             i += 2u64
         } else if flag == "--workers" && i + 1u64 < args.len() {
             let n: u64 = try {
@@ -266,7 +286,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
         cli_write("ClickHouse export: disabled (set BLOODPROXY_CLICKHOUSE_URL or --clickhouse)\n")?
     }
     let ch_note: str = if ch_url.len() > 0u64 { " (1 exporter)" } else { "" }
-    cli_write("workers: admin=${admin_workers} proxy=${proxy_workers}${ch_note}\n")?
+    cli_write("workers: admin=${admin_workers} proxy=${proxy_workers} h1-handlers=${h1_handlers}${ch_note}\n")?
     let started: u64 = now_ms()
     if upstream_proxy.len > 0u64 {
         cli_write("Upstream proxy: ${redact_url_credentials(upstream_proxy)}\n")?
@@ -292,7 +312,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
         let h1_pool_task = fork { h1_pool_task(h1_req_ch) }
         let h2_pool_task = fork { h2_gpool_task(h2_req_ch) }
         std.tasks.parallel_for(workers, |wi: u64| -> () {
-            cli_worker(wi, admin_raw, proxy_raw, ctx, ch_url, exporter_workers, admin_workers)
+            cli_worker(wi, admin_raw, proxy_raw, ctx, ch_url, exporter_workers, admin_workers, h1_handlers)
         })
         let ProxyCtx { store: st, h1_pool: hp1, h2_pool: hp2, .. } = ctx
         h1_pool_release_client(move hp1)
