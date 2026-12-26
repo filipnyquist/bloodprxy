@@ -1247,7 +1247,7 @@ pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx) needs { std.sys.Clock
     scope {
         let acceptor = fork { proxy_accept_producer(listener_raw, sink_box.share()) }
         ch.with_receiver(|r: std.sync.Receiver<BufRead>| -> () {
-            std.tasks.for_n_unordered(H1_HANDLERS_PER_WORKER, H1_HANDLERS_PER_WORKER, |i: u64| -> () {
+            std.tasks.for_n_unordered(H1_HANDLERS_PER_WORKER, H1_HANDLERS_PER_WORKER, |_i: u64| -> () {
                 proxy_conn_handler(r, ctx)
             })
         })
