@@ -480,7 +480,7 @@ async function renderRepeater(view, top) {
   };
   const doSend = async () => {
     try {
-      const out = await send('/api/replay', 'POST', { id: r.id, method: r.method, path: r.path, body: r.body });
+      const out = await send('/api/replay', 'POST', { id: r.id, method: r.method, path: r.path, body: r.body, headers: r.headers });
       S.repeater.result = out;
       toast('Replay complete · status ' + out.status);
       await refreshAll();

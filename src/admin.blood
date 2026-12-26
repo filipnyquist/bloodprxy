@@ -23,6 +23,7 @@ pub struct ReplayReq {
     pub method: str = ""
     pub path: str = ""
     pub body: str = ""
+    pub headers: str = ""
 }
 
 priv fn hex_val(b: u8) -> Option<u8> {
@@ -328,7 +329,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                 }
             } else if path == "/api/replay" && method == "POST" {
                 let r: ReplayReq = std.json.decode<ReplayReq>(body_text) ?? ReplayReq {}
-                match replay_flow(ctx, r.id, r.method, r.path, r.body) {
+                match replay_flow(ctx, r.id, r.method, r.path, r.body, r.headers) {
                     Option.Some { value: f } => out_body = std.json.encode<Flow>(f),
                     Option.None => {
                         status = 404u16
@@ -339,7 +340,8 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                 let parts: Vec<str> = path.split("/")
                 let id: u64 = if parts.len() > 3u64 { std.num.parse_u64(parts[3]) ?? 0u64 } else { 0u64 }
                 if parts.len() > 4u64 && parts[4] == "replay" && method == "POST" {
-                    match replay_flow(ctx, id, "", "", "") {
+                    let r: ReplayReq = std.json.decode<ReplayReq>(body_text) ?? ReplayReq { id: id }
+                    match replay_flow(ctx, id, r.method, r.path, r.body, r.headers) {
                         Option.Some { value: f } => out_body = std.json.encode<Flow>(f),
                         Option.None => {
                             status = 404u16

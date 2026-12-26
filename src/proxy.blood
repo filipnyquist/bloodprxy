@@ -1194,6 +1194,7 @@ pub fn replay_flow(
     method_override: str,
     target_override: str,
     body_override: str,
+    headers_override: str,
 ) -> Option<Flow> needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
     let src_opt: Option<Flow> = store_flow_clone(ctx.store, id)
     let src: Flow = match src_opt {
@@ -1204,7 +1205,7 @@ pub fn replay_flow(
     let target: str = if target_override.len > 0u64 { target_override.clone() } else { src.path.clone() }
     let body_text: str = if body_override.len > 0u64 { body_override.clone() } else { src.req_body.clone() }
     let body: Vec<u8> = std.bytes.of_str(body_text.clone())
-    let headers: str = src.req_headers.clone()
+    let headers: str = if headers_override.len > 0u64 { headers_override.clone() } else { src.req_headers.clone() }
     let host_header: str = header_lookup(headers, "host") ?? host_for_header(src.host, src.port)
     let req_bytes: Vec<u8> = build_upstream_request(method, target, host_header, headers.clone(), body.view_of())
     let flow: Flow = Flow {

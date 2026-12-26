@@ -54,7 +54,7 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Std
                 mut state,
                 |_s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>| {
                     sh.window(ui.app.MAIN, "bloodprxy desktop", 1320.0, 840.0)
-                    sh.every("desktop_poll", std.time.millis(160i64), Msg.Tick)
+                    sh.every("desktop_poll", std.time.millis(200i64), Msg.Tick)
                 },
                 |_w: ui.app.Main, s: AppState, mut v: ui.View<Msg>| { draw(s, mut v) },
                 |mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>| { update(mut s, move msg, mut cmds, bus) },
