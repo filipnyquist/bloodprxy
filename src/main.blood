@@ -1,6 +1,10 @@
 namespace bloodprxy
 
-const USAGE: str = "bloodprxy ${VERSION}\n\nUsage:\n  bloodprxy proxy [--data-dir DIR] [--proxy-addr IP:PORT] [--admin-addr IP:PORT]\n                  [--upstream-ca PEM] [--clickhouse URL] [--workers N]\n  bloodprxy mcp-stdio [--admin-addr IP:PORT]\n  bloodprxy version\n  bloodprxy ca init [DATA_DIR]\n  bloodprxy ca show [DATA_DIR]\n  bloodprxy ca mint <host> [DATA_DIR]\n  bloodprxy tls-probe [--data-dir DIR] [--host HOST] [--port PORT]\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR,\n             BLOODPROXY_CLICKHOUSE_URL, BLOODPROXY_UPSTREAM_CA\n"
+const PROXY_USAGE: str = "Usage: bloodprxy proxy [OPTIONS]\n\n  --data-dir DIR                 data directory (default .bloodprxy)\n  --proxy-addr IP:PORT           proxy listener (default 127.0.0.1:8080)\n  --admin-addr IP:PORT           admin/UI/MCP listener (default 127.0.0.1:8081)\n  --upstream-ca PEM              extra/replacement upstream trust roots\n  --clickhouse URL               enable ClickHouse export\n  --workers N                    worker count 4..64 (default 20)\n  --proxy-auth USER:PASS         require Basic auth on the proxy listener\n  --admin-auth USER:PASS         require Basic auth on admin/UI/MCP\n  --upstream-proxy URL           tunnel upstream traffic via an HTTP proxy (CONNECT)\n  -h, --help                     show this help\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR,\n             BLOODPROXY_CLICKHOUSE_URL, BLOODPROXY_UPSTREAM_CA, BLOODPROXY_AUTH,\n             BLOODPROXY_ADMIN_AUTH, BLOODPROXY_UPSTREAM_PROXY\n"
+
+const MCP_USAGE: str = "Usage: bloodprxy mcp-stdio [--admin-addr IP:PORT] [--admin-auth USER:PASS]\n\nEnvironment: BLOODPROXY_ADMIN_ADDR, BLOODPROXY_ADMIN_AUTH\n"
+
+const USAGE: str = "bloodprxy ${VERSION}\n\nUsage:\n  bloodprxy proxy [OPTIONS]                  forward proxy + admin UI/MCP (see: bloodprxy proxy --help)\n  bloodprxy mcp-stdio [OPTIONS]             stdio bridge to /mcp\n  bloodprxy version\n  bloodprxy ca init [DATA_DIR]\n  bloodprxy ca show [DATA_DIR]\n  bloodprxy ca mint <host> [DATA_DIR]\n  bloodprxy tls-probe [--data-dir DIR] [--host HOST] [--port PORT]\n\nRun `bloodprxy proxy --help` or `bloodprxy mcp-stdio --help` for options.\n"
 
 @derive(Eq)
 pub enum CliError {
@@ -179,6 +183,10 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let i: u64 = 1u64
     while i < args.len() {
         let flag: str = args[i].clone()
+        if flag == "--help" || flag == "-h" {
+            cli_write(PROXY_USAGE)?
+            return 0u8
+        }
         if flag == "--data-dir" && i + 1u64 < args.len() {
             data_dir = args[i + 1u64].clone()
             i += 2u64
@@ -304,6 +312,10 @@ priv fn cli_run_mcp(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Env, std.
     let i: u64 = 1u64
     while i < args.len() {
         let flag: str = args[i].clone()
+        if flag == "--help" || flag == "-h" {
+            cli_write(MCP_USAGE)?
+            return 0u8
+        }
         if flag == "--admin-addr" && i + 1u64 < args.len() {
             admin_addr = args[i + 1u64].clone()
             i += 2u64

@@ -83,7 +83,7 @@ bloodprxy mcp-stdio
 /tmp/bloodprxy-desktop --admin-addr 127.0.0.1:8081
 ```
 
-Environment variables: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_ADMIN_ADDR`, `BLOODPROXY_CLICKHOUSE_URL`, `BLOODPROXY_UPSTREAM_CA`; the desktop addon also reads `BLOODPROXY_ADMIN_ADDR` and `BLOODPROXY_ADMIN_AUTH`.
+Environment variables: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_ADMIN_ADDR`, `BLOODPROXY_CLICKHOUSE_URL`, `BLOODPROXY_UPSTREAM_CA`, `BLOODPROXY_AUTH`, `BLOODPROXY_ADMIN_AUTH`, `BLOODPROXY_UPSTREAM_PROXY`. Run `bloodprxy proxy --help` or `bloodprxy mcp-stdio --help` for the full option list; the desktop addon reads `BLOODPROXY_ADMIN_ADDR` and `BLOODPROXY_ADMIN_AUTH`.
 
 ### MCP
 

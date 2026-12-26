@@ -14,6 +14,17 @@ test "CLI version help and unknown command report through capture" {
         assert help_out.contains("bloodprxy ca init")
         assert help_out.contains("bloodprxy tls-probe")
 
+        std.sys.Stdio.Capture.clear_stdout()
+        let proxy_help: u8 = run_cli(["proxy", "--help"])
+        assert proxy_help == 0u8
+        let ph: str = std.sys.Stdio.Capture.stdout_text()?
+        assert ph.contains("--proxy-auth USER:PASS") && ph.contains("--upstream-proxy") && ph.contains("BLOODPROXY_UPSTREAM_PROXY")
+        std.sys.Stdio.Capture.clear_stdout()
+        let mcp_help: u8 = run_cli(["mcp-stdio", "--help"])
+        assert mcp_help == 0u8
+        let mh: str = std.sys.Stdio.Capture.stdout_text()?
+        assert mh.contains("mcp-stdio") && mh.contains("--admin-auth")
+
         std.sys.Stdio.Capture.clear_stderr()
         let bad_code: u8 = run_cli(["nonsense"])
         assert bad_code == 1u8
