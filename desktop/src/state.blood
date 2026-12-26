@@ -19,6 +19,10 @@ pub struct AppState {
     pub rules: Vec<RuleView> = [],
     pub intercept: InterceptView = InterceptView {},
     pub selected_intercept: u64 = 0u64,
+    pub intercept_edit_id: u64 = 0u64,
+    pub intercept_edit_headers: str = "",
+    pub intercept_edit_body: str = "",
+    pub intercept_edit_body_b64: str = "",
     pub scope: ScopeView = ScopeView {},
     pub scope_text: str = "",
     pub passthrough_text: str = "",
@@ -63,6 +67,10 @@ pub enum Msg {
     ReplaySelected,
     SelectIntercept(u64),
     ToggleIntercept(u64),
+    InterceptHeaders(str),
+    InterceptBody(str),
+    InterceptBodyB64(str),
+    ResetInterceptEdit,
     ResolveInterceptForward(u64),
     ResolveInterceptDrop(u64),
     RuleName(str),
@@ -127,13 +135,106 @@ priv fn toggle_intercept_flag(
     bus_push(bus, UiCommand { kind: "toggle", payload: std.json.encode<TogglePayload>(payload), ..UiCommand {} })
 }
 
-priv fn resolve_intercept(
+priv fn intercept_edit_escape(text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0u64
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if c.c == '\\' {
+            out.push("\\\\")
+        } else if c.c == '\r' {
+            if at < text.len {
+                let n = std.text.decode_char(text, at)
+                if n.c == '\n' { at += n.len }
+            }
+            out.push("\\n")
+        } else if c.c == '\n' {
+            out.push("\\n")
+        } else if c.c == '\t' {
+            out.push("\\t")
+        } else if c.c >= 32u32 && c.c != 127u32 {
+            out.push_char(c.c)
+        }
+    }
+    out
+}
+
+priv fn intercept_edit_unescape(text: str, crlf: bool) -> str {
+    let out: str = ""
+    let at: u64 = 0u64
+    while at < text.len {
+        let c = std.text.decode_char(text, at)
+        at += c.len
+        if c.c == '\\' && at < text.len {
+            let n = std.text.decode_char(text, at)
+            at += n.len
+            if n.c == 'n' {
+                if crlf { out.push("\r\n") } else { out.push("\n") }
+            } else if n.c == 'r' {
+                out.push("\r")
+            } else if n.c == 't' {
+                out.push("\t")
+            } else if n.c == '\\' {
+                out.push("\\")
+            } else {
+                out.push("\\")
+                out.push_char(n.c)
+            }
+        } else if c.c == '\\' {
+            out.push("\\")
+        } else {
+            out.push_char(c.c)
+        }
+    }
+    out
+}
+
+priv fn sync_intercept_draft(mut s: AppState) {
+    if s.selected_intercept == 0u64 {
+        s.intercept_edit_id = 0u64
+        s.intercept_edit_headers = ""
+        s.intercept_edit_body = ""
+        s.intercept_edit_body_b64 = ""
+        return
+    }
+    if s.intercept_edit_id == s.selected_intercept { return }
+    let loaded: bool = false
+    for i in 0..s.intercept.items.len() {
+        if s.intercept.items[i].id == s.selected_intercept {
+            let it: InterceptItemView = s.intercept.items[i]
+            s.intercept_edit_id = it.id
+            s.intercept_edit_headers = intercept_edit_escape(it.headers.clone())
+            s.intercept_edit_body = intercept_edit_escape(it.body.clone())
+            s.intercept_edit_body_b64 = it.body_b64.clone()
+            loaded = true
+        }
+    }
+    if !loaded {
+        s.intercept_edit_id = 0u64
+        s.intercept_edit_headers = ""
+        s.intercept_edit_body = ""
+        s.intercept_edit_body_b64 = ""
+    }
+}
+
+priv fn reset_intercept_draft(mut s: AppState) {
+    s.intercept_edit_id = 0u64
+    sync_intercept_draft(mut s)
+}
+
+priv fn push_resolve(
     bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
     id: u64,
-    drop: bool,
+    action: str,
+    headers: str,
+    body: str,
 ) {
-    let action: str = if drop { "drop" } else { "forward" }
-    let payload: ResolvePayload = ResolvePayload { action: action.clone(), headers: "", body: "" }
+    let payload: ResolvePayload = ResolvePayload {
+        action: action.clone(),
+        headers: headers.clone(),
+        body: body.clone(),
+    }
     bus_push(bus, UiCommand {
         kind: "resolve",
         id: id,
@@ -141,6 +242,61 @@ priv fn resolve_intercept(
         payload: std.json.encode<ResolvePayload>(payload),
         ..UiCommand {}
     })
+}
+
+priv fn finish_intercept_remove(mut s: AppState, id: u64) {
+    remove_intercept_local(mut s, id)
+    if s.selected_intercept == id {
+        let next_id: u64 = if s.intercept.items.len() > 0u64 { s.intercept.items[0u64].id } else { 0u64 }
+        s.selected_intercept = next_id
+        reset_intercept_draft(mut s)
+    }
+}
+
+priv fn forward_intercept(
+    mut s: AppState,
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    id: u64,
+) {
+    let action: str = "forward"
+    let out_headers: str = ""
+    let out_body: str = ""
+    let idx_opt: Option<u64> = Option.None
+    for i in 0..s.intercept.items.len() {
+        if s.intercept.items[i].id == id { idx_opt = Option.Some { value: i } }
+    }
+    match idx_opt {
+        Option.Some { value: idx } => {
+            let it: InterceptItemView = s.intercept.items[idx]
+            let is_ws: bool = it.phase.starts_with("ws-")
+            let orig_h: str = intercept_edit_escape(it.headers.clone())
+            let orig_b: str = intercept_edit_escape(it.body.clone())
+            let h_changed: bool = !is_ws && s.intercept_edit_id == id && s.intercept_edit_headers != orig_h
+            let b_changed: bool = s.intercept_edit_id == id && s.intercept_edit_body != orig_b
+            let b64_changed: bool = is_ws && s.intercept_edit_id == id && s.intercept_edit_body_b64.trim() != it.body_b64.trim()
+            if b64_changed {
+                action = "edit_b64"
+                out_headers = it.headers.clone()
+                out_body = s.intercept_edit_body_b64.trim().clone()
+            } else if h_changed || b_changed {
+                action = "edit"
+                out_headers = if h_changed { intercept_edit_unescape(s.intercept_edit_headers.clone(), true) } else { it.headers.clone() }
+                out_body = if b_changed { intercept_edit_unescape(s.intercept_edit_body.clone(), false) } else { it.body.clone() }
+            }
+        }
+        Option.None => (),
+    }
+    push_resolve(bus, id, action, out_headers, out_body)
+    finish_intercept_remove(mut s, id)
+}
+
+priv fn drop_intercept(
+    mut s: AppState,
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
+    id: u64,
+) {
+    push_resolve(bus, id, "drop", "", "")
+    finish_intercept_remove(mut s, id)
 }
 
 priv fn apply_delta(
@@ -204,6 +360,7 @@ priv fn apply_delta(
             }
             Result.Err { .. } => (),
         }
+        sync_intercept_draft(mut s)
         let sc_res: Result<ScopeView, std.json.Bad> = try {
             Result.Ok(std.json.decode<ScopeView>(d.scope_json.clone())?)
         } catch { e => Result.Err(e) }
@@ -302,7 +459,10 @@ pub fn update(
                 })
             }
         }
-        Msg.SelectIntercept(id) => s.selected_intercept = id,
+        Msg.SelectIntercept(id) => {
+            s.selected_intercept = id
+            sync_intercept_draft(mut s)
+        }
         Msg.ToggleIntercept(flag) => {
             toggle_intercept_flag(bus, s, flag)
             if flag == 0u64 { s.intercept.enabled = !s.intercept.enabled }
@@ -311,16 +471,12 @@ pub fn update(
             else if flag == 3u64 { s.intercept.pause_ws_client = !s.intercept.pause_ws_client }
             else if flag == 4u64 { s.intercept.pause_ws_server = !s.intercept.pause_ws_server }
         }
-        Msg.ResolveInterceptForward(id) => {
-            resolve_intercept(bus, id, false)
-            remove_intercept_local(mut s, id)
-            if s.selected_intercept == id { s.selected_intercept = 0u64 }
-        }
-        Msg.ResolveInterceptDrop(id) => {
-            resolve_intercept(bus, id, true)
-            remove_intercept_local(mut s, id)
-            if s.selected_intercept == id { s.selected_intercept = 0u64 }
-        }
+        Msg.InterceptHeaders(v) => s.intercept_edit_headers = move v,
+        Msg.InterceptBody(v) => s.intercept_edit_body = move v,
+        Msg.InterceptBodyB64(v) => s.intercept_edit_body_b64 = move v,
+        Msg.ResetInterceptEdit => reset_intercept_draft(mut s),
+        Msg.ResolveInterceptForward(id) => forward_intercept(mut s, bus, id),
+        Msg.ResolveInterceptDrop(id) => drop_intercept(mut s, bus, id),
         Msg.RuleName(v) => s.rule_name = move v,
         Msg.RuleMatchHost(v) => s.rule_match_host = move v,
         Msg.RuleMatchMethod(v) => s.rule_match_method = move v,

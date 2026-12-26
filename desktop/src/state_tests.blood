@@ -47,3 +47,88 @@ test "desktop update applies polled admin snapshots and queues actions" {
     assert none_left is Option.None
     std.sync.Shared.release_mutex(move bus)
 }
+
+priv fn take_resolve_payload(bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>) -> (UiCommand, ResolvePayload) {
+    let cmd: UiCommand = match bus_take_cmd(bus) { Option.Some { value: v } => v, Option.None => UiCommand {} }
+    let dec: Result<ResolvePayload, std.json.Bad> = try {
+        Result.Ok(std.json.decode<ResolvePayload>(cmd.payload)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let decoded: ResolvePayload = match dec { Result.Ok { value: v } => v, Result.Err { .. } => ResolvePayload {} }
+    (cmd, decoded)
+}
+
+test "desktop intercept inline editing forwards unchanged items and reset restores drafts" {
+    let bus = bus_new()
+    let ic: str = r#"{"enabled":true,"pause_requests":true,"pause_responses":true,"items":[{"id":9,"phase":"request","method":"POST","host":"example.test","path":"/submit","headers":"Host: example.test\r\nContent-Type: text/plain\r\n","body":"line1\nline2"}]}"#
+    bus_set_data(bus, "{\"flows\":0,\"version\":1}", "{\"total\":0,\"version\":1,\"flows\":[]}", "{\"rules\":[]}", ic, "{\"scope\":[],\"tls_passthrough\":[]}")
+    let state = AppState {}
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut state, Msg.Tick, mut cmds, bus)
+    assert state.selected_intercept == 9u64 && state.intercept_edit_id == 9u64
+    assert state.intercept_edit_headers == "Host: example.test\\nContent-Type: text/plain\\n"
+    assert state.intercept_edit_body == "line1\\nline2"
+
+    update(mut state, Msg.InterceptHeaders("Host: example.test\\nX-Edited: yes\\n"), mut cmds, bus)
+    update(mut state, Msg.InterceptBody("changed\\nbody\\t!"), mut cmds, bus)
+    assert state.intercept_edit_headers == "Host: example.test\\nX-Edited: yes\\n"
+    assert state.intercept_edit_body == "changed\\nbody\\t!"
+
+    let ic2: str = r#"{"enabled":true,"pause_requests":true,"pause_responses":true,"items":[{"id":9,"phase":"request","method":"POST","host":"example.test","path":"/submit","headers":"Host: example.test\r\nContent-Type: text/plain\r\n","body":"line1\nline2"}]}"#
+    bus_set_data(bus, "{\"flows\":0,\"version\":2}", "{\"total\":0,\"version\":2,\"flows\":[]}", "{\"rules\":[]}", ic2, "{\"scope\":[],\"tls_passthrough\":[]}")
+    update(mut state, Msg.Tick, mut cmds, bus)
+    assert state.intercept_edit_headers == "Host: example.test\\nX-Edited: yes\\n"
+    assert state.intercept_edit_body == "changed\\nbody\\t!"
+
+    update(mut state, Msg.ResetInterceptEdit, mut cmds, bus)
+    assert state.intercept_edit_headers == "Host: example.test\\nContent-Type: text/plain\\n"
+    assert state.intercept_edit_body == "line1\\nline2"
+
+    update(mut state, Msg.InterceptHeaders("Host: example.test\\nX-Edited: yes\\n"), mut cmds, bus)
+    update(mut state, Msg.InterceptBody("changed\\nbody\\t!"), mut cmds, bus)
+    update(mut state, Msg.ResolveInterceptForward(9u64), mut cmds, bus)
+    let (cmd, rp) = take_resolve_payload(bus)
+    assert cmd.kind == "resolve" && cmd.id == 9u64 && cmd.a == "edit"
+    assert rp.action == "edit"
+    assert rp.headers == "Host: example.test\r\nX-Edited: yes\r\n"
+    assert rp.body == "changed\nbody\t!"
+    assert state.intercept.items.len() == 0u64 && state.selected_intercept == 0u64
+
+    let ic3: str = r#"{"enabled":true,"pause_requests":true,"items":[{"id":11,"phase":"request","method":"GET","host":"example.test","path":"/raw","headers":"Host: example.test\r\n","body":"raw"}]}"#
+    bus_set_data(bus, "{\"flows\":0,\"version\":3}", "{\"total\":0,\"version\":3,\"flows\":[]}", "{\"rules\":[]}", ic3, "{\"scope\":[],\"tls_passthrough\":[]}")
+    update(mut state, Msg.Tick, mut cmds, bus)
+    update(mut state, Msg.ResolveInterceptForward(11u64), mut cmds, bus)
+    let (cmd2, rp2) = take_resolve_payload(bus)
+    assert cmd2.kind == "resolve" && cmd2.a == "forward"
+    assert rp2.action == "forward" && rp2.headers == "" && rp2.body == ""
+    std.sync.Shared.release_mutex(move bus)
+}
+
+test "desktop intercept inline editing handles WebSocket base64 edits and drops" {
+    let bus = bus_new()
+    let ic: str = r#"{"enabled":true,"pause_ws_client":true,"items":[{"id":10,"phase":"ws-client","method":"WS","host":"ws.test","path":"/socket","headers":"Direction: client\nOpcode: 1\nFIN: true\nMasked: true\nLength: 5\n","body":"hello","body_b64":"aGVsbG8="}]}"#
+    bus_set_data(bus, "{\"flows\":0,\"version\":1}", "{\"total\":0,\"version\":1,\"flows\":[]}", "{\"rules\":[]}", ic, "{\"scope\":[],\"tls_passthrough\":[]}")
+    let state = AppState {}
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut state, Msg.Tick, mut cmds, bus)
+    assert state.selected_intercept == 10u64 && state.intercept_edit_id == 10u64
+    assert state.intercept_edit_body == "hello" && state.intercept_edit_body_b64 == "aGVsbG8="
+    update(mut state, Msg.InterceptBodyB64(" d29ybGQ= "), mut cmds, bus)
+    update(mut state, Msg.ResolveInterceptForward(10u64), mut cmds, bus)
+    let (cmd, rp) = take_resolve_payload(bus)
+    assert cmd.kind == "resolve" && cmd.id == 10u64 && cmd.a == "edit_b64"
+    assert rp.action == "edit_b64" && rp.body == "d29ybGQ="
+    assert rp.headers.contains("Opcode: 1")
+    assert state.intercept.items.len() == 0u64
+
+    let ic2: str = r#"{"enabled":true,"pause_requests":true,"items":[{"id":12,"phase":"request","method":"GET","host":"example.test","path":"/drop","headers":"Host: example.test\r\n","body":""}]}"#
+    bus_set_data(bus, "{\"flows\":0,\"version\":2}", "{\"total\":0,\"version\":2,\"flows\":[]}", "{\"rules\":[]}", ic2, "{\"scope\":[],\"tls_passthrough\":[]}")
+    update(mut state, Msg.Tick, mut cmds, bus)
+    update(mut state, Msg.ResolveInterceptDrop(12u64), mut cmds, bus)
+    let (cmd2, rp2) = take_resolve_payload(bus)
+    assert cmd2.kind == "resolve" && cmd2.id == 12u64 && cmd2.a == "drop"
+    assert rp2.action == "drop" && rp2.headers == "" && rp2.body == ""
+    assert state.intercept.items.len() == 0u64
+    std.sync.Shared.release_mutex(move bus)
+}

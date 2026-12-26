@@ -543,16 +543,34 @@ priv fn draw_intercept_detail(s: AppState, mut v: ui.View<Msg>) {
                 }
                 v.row("actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                     let fwd = ui.kit.ButtonStyle { kind: .Primary, size: .Sm, radius: 8.0 }
+                    let rst = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, radius: 8.0 }
                     let drp = ui.kit.ButtonStyle { kind: .Danger, size: .Sm, radius: 8.0 }
                     ui.kit.button(mut v, "fwd", "Forward", fwd, .Dark, Msg.ResolveInterceptForward(it.id))
+                    ui.kit.button(mut v, "reset", "Reset", rst, .Dark, Msg.ResetInterceptEdit)
                     ui.kit.button(mut v, "drop", "Drop", drp, .Dark, Msg.ResolveInterceptDrop(it.id))
-                    v.text_box("hint", "Use the web UI or MCP to edit headers/body before forwarding.", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_REGULAR))
+                    v.text_box("hint", "Edit below, then Forward applies changes; Reset restores captured values.", .Fill, .Hug, text_style(mut v, COL_FAINT, 10.0, ui.FACE_REGULAR))
                 }
             }
+            let is_ws: bool = it.phase.starts_with("ws-")
             v.scroll("ic_scroll_detail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(14.0), gap: 10.0 }) { mut v =>
-                draw_text_section(mut v, "ic_headers", "HEADERS", it.headers.clone())
-                if it.body.len > 0u64 { draw_text_section(mut v, "ic_body", "BODY (${it.body.len} bytes)", it.body.clone()) }
-                else { v.text("no_body", "No captured body.", text_style(mut v, COL_FAINT, 11.0, ui.FACE_REGULAR)) }
+                v.col("ic_edit_headers", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    let hlbl: str = if is_ws { "HEADERS (frame metadata)" } else { "HEADERS  ·  \\n for newline" }
+                    v.text_box("lbl", hlbl, .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_BOLD))
+                    if is_ws {
+                        v.text_box("meta", it.headers.clone(), .Fill, .Hug, text_style(mut v, COL_MUTED, 11.0, ui.FACE_MONO))
+                    } else {
+                        input_field(mut v, "hdrs", s.intercept_edit_headers.clone(), .Fill, true, |move x| Msg.InterceptHeaders(x))
+                    }
+                }
+                v.col("ic_edit_body", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                    let blbl: str = if is_ws { "BODY TEXT (UTF-8)  ·  \\n for newline" } else { "BODY (${it.body.len} captured bytes)  ·  \\n for newline" }
+                    v.text_box("lbl", blbl, .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_BOLD))
+                    input_field(mut v, "body", s.intercept_edit_body.clone(), .Fill, true, |move x| Msg.InterceptBody(x))
+                    if is_ws {
+                        v.text_box("b64lbl", "BASE64 PAYLOAD (binary-safe; overrides body text when changed)", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_BOLD))
+                        input_field(mut v, "b64", s.intercept_edit_body_b64.clone(), .Fill, true, |move x| Msg.InterceptBodyB64(x))
+                    }
+                }
             }
         }
     }

@@ -33,7 +33,8 @@ Tools 16.3+; Windows is experimental.
 - **History:** filtered flow list, selected-flow request/response inspector, replay with method/
   path/body overrides, and clear history.
 - **Intercept:** enable/disable interception and request/response/WebSocket pause flags; inspect
-  pending items and forward or drop them.
+  pending items, edit headers/body inline (use `\n` for newlines), edit WebSocket payloads as text
+  or base64, reset drafts, and forward (applying edits when changed) or drop them.
 - **Rules:** list, edit all fields, enable/disable, delete, and create block/status/header/body rewrite rules.
 - **Server:** live status metrics, admin/CA/log paths, ClickHouse state, capture scope, and TLS
   passthrough patterns.

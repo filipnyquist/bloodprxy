@@ -99,6 +99,7 @@ pub struct InterceptItemView {
     pub status: u16 = 0u16
     pub headers: str = ""
     pub body: str = ""
+    pub body_b64: str = ""
     pub resolved: bool = false
     pub created_ms: u64 = 0u64
 }
