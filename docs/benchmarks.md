@@ -4,6 +4,10 @@ This is a reproducible loopback performance snapshot for the benchmark harness i
 [`bench/`](../bench). Numbers are from a single shared machine and are useful for relative
 comparisons and regression hunting, not as a capacity guarantee.
 
+![Throughput before and after the connection-pool fix](screenshots/benchmark-throughput.svg)
+
+![Large-response throughput and worker sweep](screenshots/benchmark-payloads.svg)
+
 ## Environment and method
 
 - Host: Linux `7.0.0-43-generic` x86_64, 28 logical CPUs, 61 GiB RAM.

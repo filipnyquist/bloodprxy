@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 480" width="1000" height="480" role="img" aria-labelledby="title desc">
+  <title id="title">bloodprxy large-response throughput and worker sweep</title>
+  <desc id="desc">Payload throughput for HTTP/1.1, HTTP/2, and HTTP/3 large responses, and HTTP/1.1 throughput across worker counts.</desc>
+  <rect width="1000" height="480" fill="#0b1220"/>
+  <rect x="32" y="30" width="44" height="4" rx="2" fill="#4fd1c5"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="32" y="64" font-size="26" font-weight="700" fill="#f1f5fb">Large-response relay &amp; worker sweep</text>
+    <text x="32" y="86" font-size="12" fill="#93a4c0">loopback payload throughput in MiB/s · transparent streaming unless noted · p50 latency in subtext</text>
+  </g>
+
+  <!-- payload panel -->
+  <rect x="28" y="106" width="540" height="330" rx="14" fill="#111a2e" stroke="#22304f"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="50" y="138" font-size="15" font-weight="600" fill="#e6edf7">Payload rate</text>
+    <text x="50" y="157" font-size="11" fill="#8ea0bd">MiB/s by response size and protocol</text>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#7e90ae">
+    <line x1="286" y1="176" x2="286" y2="340" stroke="#2a3a58"/>
+    <line x1="336" y1="176" x2="336" y2="340" stroke="#1f2c45"/>
+    <line x1="386" y1="176" x2="386" y2="340" stroke="#1f2c45"/>
+    <line x1="436" y1="176" x2="436" y2="340" stroke="#1f2c45"/>
+    <line x1="486" y1="176" x2="486" y2="340" stroke="#1f2c45"/>
+    <text x="286" y="356" text-anchor="middle">0</text>
+    <text x="336" y="356" text-anchor="middle">800</text>
+    <text x="386" y="356" text-anchor="middle">1.6k</text>
+    <text x="436" y="356" text-anchor="middle">2.4k</text>
+    <text x="486" y="356" text-anchor="middle">3.2k</text>
+  </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="50" y="199" font-size="11" fill="#dbe6f5">H1 transparent · 17 MiB</text>
+    <text x="50" y="211" font-size="9.5" fill="#8296b5">p50 5.68 ms</text>
+    <rect x="286" y="191" width="190.6" height="18" rx="5" fill="#4fd1c5"/>
+    <text x="485" y="205" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#5eead4">3,049</text>
+
+    <text x="50" y="230" font-size="11" fill="#dbe6f5">H1 transparent · 1 MiB</text>
+    <text x="50" y="242" font-size="9.5" fill="#8296b5">p50 0.52 ms</text>
+    <rect x="286" y="222" width="119.6" height="18" rx="5" fill="#4fd1c5"/>
+    <text x="414" y="236" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#5eead4">1,913</text>
+
+    <text x="50" y="261" font-size="11" fill="#dbe6f5">H2 h2c · 1 MiB</text>
+    <text x="50" y="273" font-size="9.5" fill="#8296b5">p50 0.81 ms</text>
+    <rect x="286" y="253" width="77.1" height="18" rx="5" fill="#60a5fa"/>
+    <text x="371" y="267" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#93c5fd">1,233</text>
+
+    <text x="50" y="292" font-size="11" fill="#dbe6f5">H1 replace_body · 17 MiB</text>
+    <text x="50" y="304" font-size="9.5" fill="#8296b5">p50 22.4 ms · buffered rewrite</text>
+    <rect x="286" y="284" width="47.5" height="18" rx="5" fill="#f59e0b"/>
+    <text x="342" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#fbbf24">760</text>
+
+    <text x="50" y="323" font-size="11" fill="#dbe6f5">H3 QUIC · 1 MiB</text>
+    <text x="50" y="335" font-size="9.5" fill="#8296b5">p50 2.48 ms</text>
+    <rect x="286" y="315" width="24.2" height="18" rx="5" fill="#34d399"/>
+    <text x="319" y="329" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#6ee7b7">387</text>
+
+    <text x="50" y="390" font-size="10" fill="#7f92b0">Transparent paths stream without the 100 MiB buffer; body rewrites buffer the full response.</text>
+  </g>
+
+  <!-- worker sweep panel -->
+  <rect x="584" y="106" width="388" height="330" rx="14" fill="#111a2e" stroke="#22304f"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="606" y="138" font-size="15" font-weight="600" fill="#e6edf7">H1 worker sweep · c64</text>
+    <text x="606" y="157" font-size="11" fill="#8ea0bd">--h1-handlers 8 · requests/sec</text>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#7e90ae">
+    <line x1="632" y1="348" x2="952" y2="348" stroke="#2a3a58"/>
+    <line x1="632" y1="297" x2="952" y2="297" stroke="#1f2c45"/>
+    <line x1="632" y1="245" x2="952" y2="245" stroke="#1f2c45"/>
+    <line x1="632" y1="194" x2="952" y2="194" stroke="#1f2c45"/>
+    <text x="624" y="352" text-anchor="end">0</text>
+    <text x="624" y="301" text-anchor="end">100k</text>
+    <text x="624" y="249" text-anchor="end">200k</text>
+    <text x="624" y="198" text-anchor="end">300k</text>
+  </g>
+  <rect x="653" y="256" width="38" height="92" rx="5" fill="#3b5b8f"/>
+  <rect x="733" y="206.3" width="38" height="141.7" rx="5" fill="#3b5b8f"/>
+  <rect x="813" y="195.2" width="38" height="152.8" rx="5" fill="#4fd1c5"/>
+  <rect x="893" y="246" width="38" height="102" rx="5" fill="#3b5b8f"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" text-anchor="middle">
+    <text x="672" y="249" fill="#9db6dc">179k</text>
+    <text x="752" y="199" fill="#9db6dc">276k</text>
+    <text x="832" y="188" fill="#5eead4">299k</text>
+    <text x="912" y="239" fill="#9db6dc">199k</text>
+  </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="672" y="368" text-anchor="middle" font-size="10" fill="#b8c7df">4</text>
+    <text x="752" y="368" text-anchor="middle" font-size="10" fill="#b8c7df">8</text>
+    <text x="832" y="368" text-anchor="middle" font-size="10" fill="#b8c7df">20</text>
+    <text x="912" y="368" text-anchor="middle" font-size="10" fill="#b8c7df">64</text>
+    <text x="804" y="386" text-anchor="middle" font-size="10" fill="#7f92b0">--workers (1 / 3 / 15 / 59 proxy)</text>
+    <text x="606" y="418" font-size="10" fill="#7f92b0">handlers 1 / 8 / 32 @ c64: 150k / 312k / 227k RPS</text>
+  </g>
+
+  <text x="28" y="462" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" fill="#7f92b0">Full results, methodology, and caveats: docs/benchmarks.md · Harness and options: bench/README.md</text>
+</svg>

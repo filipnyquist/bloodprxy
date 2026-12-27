@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 520" width="1000" height="520" role="img" aria-labelledby="title desc">
+  <title id="title">bloodprxy loopback throughput benchmark</title>
+  <desc id="desc">Before and after HTTP/1.1 keep-alive throughput at 1, 8, 32, and 64 concurrent clients, plus HTTP/2 h2c and HTTP/3 results.</desc>
+  <rect width="1000" height="520" fill="#0b1220"/>
+  <rect x="32" y="30" width="44" height="4" rx="2" fill="#4fd1c5"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="32" y="64" font-size="26" font-weight="700" fill="#f1f5fb">bloodprxy loopback throughput</text>
+    <text x="32" y="86" font-size="12" fill="#93a4c0">64-byte responses · release build · 1.5 s measured after 500 ms warmup · 28 logical CPUs · loopback origin</text>
+  </g>
+
+  <!-- HTTP/1.1 panel -->
+  <rect x="28" y="106" width="470" height="370" rx="14" fill="#111a2e" stroke="#22304f"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="50" y="138" font-size="15" font-weight="600" fill="#e6edf7">HTTP/1.1 keep-alive</text>
+    <text x="50" y="157" font-size="11" fill="#8ea0bd">requests/sec · connection-pool fix impact</text>
+    <rect x="330" y="127" width="10" height="10" rx="2" fill="#f59e0b"/>
+    <text x="345" y="136" font-size="10" fill="#b8c7df">before</text>
+    <rect x="396" y="127" width="10" height="10" rx="2" fill="#4fd1c5"/>
+    <text x="411" y="136" font-size="10" fill="#b8c7df">after</text>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#7e90ae">
+    <line x1="96" y1="382" x2="474" y2="382" stroke="#2a3a58"/>
+    <line x1="96" y1="321" x2="474" y2="321" stroke="#1f2c45"/>
+    <line x1="96" y1="261" x2="474" y2="261" stroke="#1f2c45"/>
+    <line x1="96" y1="200" x2="474" y2="200" stroke="#1f2c45"/>
+    <text x="88" y="386" text-anchor="end">0</text>
+    <text x="88" y="325" text-anchor="end">100k</text>
+    <text x="88" y="265" text-anchor="end">200k</text>
+    <text x="88" y="204" text-anchor="end">300k</text>
+  </g>
+  <!-- H1 c1 -->
+  <rect x="115.25" y="363.41" width="28" height="18.59" rx="5" fill="#c98216"/>
+  <rect x="149.25" y="360.42" width="28" height="21.58" rx="5" fill="#4fd1c5"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">
+    <text x="129.25" y="356" text-anchor="middle" fill="#fbbf24">30.7k</text>
+    <text x="163.25" y="353" text-anchor="middle" fill="#5eead4">35.6k</text>
+    <text x="146.25" y="404" text-anchor="middle" fill="#b8c7df" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">1</text>
+  </g>
+  <!-- H1 c8 -->
+  <rect x="207.75" y="326.45" width="28" height="55.55" rx="5" fill="#f59e0b"/>
+  <rect x="241.75" y="269.69" width="28" height="112.31" rx="5" fill="#4fd1c5"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">
+    <text x="221.75" y="319" text-anchor="middle" fill="#fbbf24">91.6k</text>
+    <text x="255.75" y="262" text-anchor="middle" fill="#5eead4">185k</text>
+    <text x="238.75" y="404" text-anchor="middle" fill="#b8c7df" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">8</text>
+  </g>
+  <!-- H1 c32 -->
+  <rect x="300.25" y="325.33" width="28" height="56.67" rx="5" fill="#f59e0b"/>
+  <rect x="334.25" y="213.98" width="28" height="168.02" rx="5" fill="#4fd1c5"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">
+    <text x="314.25" y="318" text-anchor="middle" fill="#fbbf24">93.5k</text>
+    <text x="348.25" y="206" text-anchor="middle" fill="#5eead4">277k</text>
+    <text x="331.25" y="404" text-anchor="middle" fill="#b8c7df" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">32</text>
+  </g>
+  <!-- H1 c64 -->
+  <rect x="392.75" y="319.44" width="28" height="62.56" rx="5" fill="#f59e0b"/>
+  <rect x="426.75" y="201.12" width="28" height="180.88" rx="5" fill="#4fd1c5"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10">
+    <text x="406.75" y="312" text-anchor="middle" fill="#fbbf24">103k</text>
+    <text x="440.75" y="193" text-anchor="middle" fill="#5eead4">298k</text>
+    <text x="423.75" y="404" text-anchor="middle" fill="#b8c7df" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">64</text>
+  </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="285" y="424" text-anchor="middle" font-size="10" fill="#7f92b0">concurrent persistent HTTP/1.1 clients</text>
+    <text x="50" y="454" font-size="11" fill="#91a4c2">c64: 103k → 298k RPS (+189%) · p50 latency 698 µs → 191 µs</text>
+  </g>
+
+  <!-- HTTP/2 + HTTP/3 panel -->
+  <rect x="512" y="106" width="460" height="370" rx="14" fill="#111a2e" stroke="#22304f"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="534" y="138" font-size="15" font-weight="600" fill="#e6edf7">HTTP/2 h2c &amp; HTTP/3</text>
+    <text x="534" y="157" font-size="11" fill="#8ea0bd">requests/sec · c = connections, s = streams</text>
+  </g>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#7e90ae">
+    <line x1="664" y1="180" x2="664" y2="352" stroke="#2a3a58"/>
+    <line x1="718.5" y1="180" x2="718.5" y2="352" stroke="#1f2c45"/>
+    <line x1="773" y1="180" x2="773" y2="352" stroke="#1f2c45"/>
+    <line x1="827.5" y1="180" x2="827.5" y2="352" stroke="#1f2c45"/>
+    <line x1="882" y1="180" x2="882" y2="352" stroke="#1f2c45"/>
+    <text x="664" y="368" text-anchor="middle">0</text>
+    <text x="718.5" y="368" text-anchor="middle">50k</text>
+    <text x="773" y="368" text-anchor="middle">100k</text>
+    <text x="827.5" y="368" text-anchor="middle">150k</text>
+    <text x="882" y="368" text-anchor="middle">200k</text>
+  </g>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" fill="#c4d2e7">
+    <text x="534" y="206">H2 1c × 1s</text>
+    <text x="534" y="237">H2 1c × 8s</text>
+    <text x="534" y="268">H2 1c × 32s</text>
+    <text x="534" y="299">H2 4c × 8s</text>
+    <text x="534" y="330">H2 8c × 8s</text>
+  </g>
+  <rect x="664" y="193" width="28.2" height="18" rx="5" fill="#60a5fa"/>
+  <rect x="664" y="224" width="41" height="18" rx="5" fill="#60a5fa"/>
+  <rect x="664" y="255" width="29" height="18" rx="5" fill="#60a5fa"/>
+  <rect x="664" y="286" width="145.1" height="18" rx="5" fill="#60a5fa"/>
+  <rect x="664" y="317" width="197.6" height="18" rx="5" fill="#60a5fa"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#cfe1ff">
+    <text x="700" y="206">25.9k</text>
+    <text x="713" y="237">37.6k</text>
+    <text x="701" y="268">26.6k</text>
+    <text x="817" y="299">133k</text>
+    <text x="870" y="330">181k</text>
+  </g>
+  <rect x="534" y="388" width="416" height="38" rx="9" fill="#13243b" stroke="#24405f"/>
+  <g font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+    <text x="550" y="412" font-size="11" fill="#7dd3fc">HTTP/3 QUIC — 13.9k RPS · p50 69 µs · single-reactor design</text>
+    <text x="534" y="454" font-size="10" fill="#7f92b0">Direct-origin c32 baseline: 825k RPS · proxy adds ~15 µs at c1</text>
+  </g>
+
+  <text x="28" y="502" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" fill="#7f92b0">Method, full tables, and caveats: docs/benchmarks.md · Harness and options: bench/README.md</text>
+</svg>
