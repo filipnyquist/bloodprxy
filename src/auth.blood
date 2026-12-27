@@ -1,6 +1,12 @@
 /// Optional HTTP Basic authentication for the proxy listener and admin UI/MCP surface.
 namespace bloodprxy
 
+@derive(Eq, Show)
+pub struct ProxyAuthResult {
+    pub ok: bool = true,
+    pub tag: str = "",
+}
+
 pub fn auth_token(creds: str) -> str {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(creds.len + 1u64)
     b.push_str(creds)
@@ -31,21 +37,91 @@ priv fn auth_parse_basic(value: str) -> Option<str> {
     Option.Some { value: token.clone() }
 }
 
-pub fn auth_proxy_ok_creds(creds: str, headers: str) -> bool {
-    if creds.len == 0u64 { return true }
-    let expected: str = auth_token(creds)
-    match header_lookup(headers, "proxy-authorization") {
-        Option.Some { value: v } => match auth_parse_basic(v) {
-            Option.Some { value: tok } => auth_ct_eq(tok, expected),
-            Option.None => false,
-        },
-        Option.None => false,
+/// Extracts the Basic-auth username (the agent/tool tag) from proxy headers.
+/// Returns an empty string when no decodable Basic credential is present.
+pub fn auth_extract_tag(headers: str) -> str {
+    let value: str = match header_lookup(headers, "proxy-authorization") {
+        Option.Some { value: v } => v,
+        Option.None => return "",
     }
+    let token: str = match auth_parse_basic(value) {
+        Option.Some { value: t } => t,
+        Option.None => return "",
+    }
+    let token_bytes: Vec<u8> = std.bytes.of_str(token)
+    let decoded_res: Result<Vec<u8>, std.Malformed> = try {
+        Result.Ok(std.enc.base64_decode_vec(token_bytes.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let decoded: Vec<u8> = match decoded_res {
+        Result.Ok { value: v } => v,
+        Result.Err { .. } => return "",
+    }
+    let colon: u64 = decoded.len()
+    for i in 0..decoded.len() {
+        if decoded[i] == 58u8 {
+            colon = i
+            break
+        }
+    }
+    if colon == 0u64 { return "" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if colon > 48u64 { 48u64 } else { colon })
+    let i: u64 = 0u64
+    while i < colon && out.len() < 48u64 {
+        let b: u8 = decoded[i]
+        if b >= 33u8 && b <= 126u8 && b != 44u8 {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
-pub fn auth_proxy_ok(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, headers: str) -> bool {
+/// Validates one `USER:PASS` entry or a comma-separated identity list.
+pub fn auth_proxy_entries_valid(creds: str) -> bool {
+    if creds.len == 0u64 { return true }
+    let any: bool = false
+    for part in creds.split(",") {
+        let entry: str = part.trim()
+        if entry.len == 0u64 { continue }
+        let colon: u64 = entry.find(":") ?? return false
+        if colon == 0u64 { return false }
+        any = true
+    }
+    any
+}
+
+/// Checks against one `USER:PASS` or a comma-separated identity list.
+pub fn auth_proxy_ok_creds(creds: str, headers: str) -> bool {
+    if creds.len == 0u64 { return true }
+    let token: str = match header_lookup(headers, "proxy-authorization") {
+        Option.Some { value: v } => match auth_parse_basic(v) {
+            Option.Some { value: tok } => tok,
+            Option.None => return false,
+        },
+        Option.None => return false,
+    }
+    for part in creds.split(",") {
+        let entry: str = part.trim()
+        if entry.len == 0u64 { continue }
+        let expected: str = auth_token(entry)
+        if auth_ct_eq(token, expected) { return true }
+    }
+    false
+}
+
+/// Single-pass auth check plus tag extraction used on proxy hot paths.
+pub fn auth_proxy_check(creds: str, headers: str) -> ProxyAuthResult {
+    if !auth_proxy_ok_creds(creds.clone(), headers.clone()) {
+        return ProxyAuthResult { ok: false, tag: "" }
+    }
+    ProxyAuthResult { ok: true, tag: auth_extract_tag(headers) }
+}
+
+pub fn store_proxy_auth_info(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, headers: str) -> ProxyAuthResult {
     let creds: str = store_proxy_auth(store)
-    auth_proxy_ok_creds(creds, headers)
+    auth_proxy_check(creds, headers)
 }
 
 pub fn auth_admin_ok(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, headers: str, query_token: str) -> bool {

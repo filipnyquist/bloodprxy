@@ -30,14 +30,15 @@ Tools 16.3+; Windows is experimental.
 
 ## What it does
 
-- **History:** filtered flow list, selected-flow request/response inspector, replay with method/
-  path/headers/body overrides, and clear history.
+- **History:** filtered flow list with agent/tool tag column and tag filter, clickable agents list
+  in the sidebar, selected-flow inspector with separate Request / Response / Replay tabs, replay
+  with method/path/headers/body overrides, and clear history.
 - **Intercept:** enable/disable interception and request/response/WebSocket pause flags; inspect
   pending items, edit headers/body inline (use `\n` for newlines), edit WebSocket payloads as text
   or base64, reset drafts, and forward (applying edits when changed) or drop them.
 - **Rules:** list, edit all fields, enable/disable, delete, and create block/status/header/body rewrite rules.
-- **Server:** live status metrics, admin/CA/log paths, ClickHouse state, capture scope, and TLS
-  passthrough patterns.
+- **Server:** live status metrics, admin/CA/log paths, ClickHouse state, agent tag counts, capture
+  scope, and TLS passthrough patterns.
 
 The background worker polls `/api/status` and refreshes flows/rules/intercept/scope on version
 changes; UI actions are queued through a shared mutex bridge so network I/O never blocks the

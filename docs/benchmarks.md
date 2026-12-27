@@ -141,7 +141,10 @@ the complete body.
 4. **H3 is a single-threaded reactor** with whole-response buffering (up to 100 MiB), so 1 MiB
    responses cost ~2.5 ms and sequential throughput is ~14k RPS for small replies. Concurrent H3
    clients serialize behind the reactor.
-5. **Flow history memory is unbounded** while the JSONL log is append-only and per-flow
-   open/write/close is still visible in syscall counts (`openat`/`write`/`close` each about one per
-   proxied request in a c1 strace run). A bounded in-memory ring plus an async/batched JSONL writer
-   are the natural next optimizations.
+5. **Flow history memory is unbounded.** The JSONL log was batched after this pass: concurrent
+   finish calls now enqueue into the flow store and one flush owner coalesces pending lines into a
+   single open/write/close per batch while other workers continue handling traffic, and the first
+   store lock combines enqueue + claim. A post-change sanity run on the same host sustained
+   271–278k RPS at c32 and 288–296k RPS at c64 (within the run-to-run noise of the earlier
+   277k/298k table) while removing one open/write/close per flow. A bounded in-memory ring around
+   the history (coordinated with the ClickHouse export cursor) is the next resource-growth fix.

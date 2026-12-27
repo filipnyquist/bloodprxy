@@ -288,9 +288,10 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                 let q: str = query_param(target, "q")
                 let m: str = query_param(target, "method")
                 let h: str = query_param(target, "host")
+                let t: str = query_param(target, "tag")
                 let lim: u64 = std.num.parse_u64(query_param(target, "limit")) ?? 50u64
                 let off: u64 = std.num.parse_u64(query_param(target, "offset")) ?? 0u64
-                out_body = store_flows_json(ctx.store, q, m, h, lim, off)
+                out_body = store_flows_json_tagged(ctx.store, q, m, h, t, lim, off)
             } else if path == "/api/export/har" && method == "GET" {
                 out_body = store_export_har(ctx.store)
                 extra = "Content-Disposition: attachment; filename=\"bloodprxy.har\"\r\n"

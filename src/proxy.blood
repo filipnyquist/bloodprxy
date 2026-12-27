@@ -178,7 +178,8 @@ pub fn finish_flow(ctx: ProxyCtx, flow: Flow) -> Flow needs { std.sys.Clock, std
         Option.None => (),
         Option.Some { value: id } => {
             f.id = id
-            let _logged: bool = append_flow_log(ctx.log_path, flow_clone(f))
+            let line: str = flow_log_json_line(flow_clone(f))
+            store_log_enqueue(ctx.store, ctx.log_path, line)
         },
     }
     f
@@ -203,7 +204,8 @@ pub fn finish_flow_owned(ctx: ProxyCtx, move flow: Flow) needs { std.sys.Clock, 
         Option.None => (),
         Option.Some { value: id } => {
             log_copy.id = id
-            let _logged: bool = append_flow_log(ctx.log_path, log_copy)
+            let line: str = flow_log_json_line(log_copy)
+            store_log_enqueue(ctx.store, ctx.log_path, line)
         },
     }
 }
@@ -653,6 +655,7 @@ pub fn exchange_http(
     source: str,
     chunked: bool,
     content_length: u64,
+    tag: str,
 ) -> Flow needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
     let started: u64 = now_ms()
     let req_line_end: u64 = find_request_line_end(raw_head)
@@ -674,6 +677,7 @@ pub fn exchange_http(
         req_content_type: req_ct.clone(),
         source: source.clone(),
         parent_id: parent_id,
+        tag: tag.clone(),
     }
     let (client, body_out) = read_raw_request_body(client, chunked, content_length, CAPTURE_CAP)
     let mut_raw_body: Vec<u8> = Vec.new()
@@ -833,6 +837,7 @@ priv fn serve_h1_mitm_loop(
     ctx: ProxyCtx,
     auth: Authority,
     alpn: str,
+    tag: str,
 ) -> () needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let _done: () = loop (cur: BufRead = client, upstream: H1PoolTake = H1PoolTake.Empty) {
         let (cur2, rr) = read_request_head(cur)
@@ -849,12 +854,12 @@ priv fn serve_h1_mitm_loop(
             }
             ReqRead.Ok { method: method, raw, target, chunked, content_length, keep_alive } => {
                 let hdrs: str = header_block_of_head(raw)
-                let plan: RequestPlan = store_request_plan(ctx.store, auth.host, method, target, true, hdrs, false)
+                let plan: RequestPlan = store_request_plan(ctx.store, auth.host, method, target, true, hdrs, false, tag)
                 let fast: bool = plan.fast
                 let plan_rules: Vec<Rule> = plan.rules
                 let upgrade: bool = header_lookup(hdrs, "upgrade") is Option.Some { .. }
                 if fast && !upgrade && method != "CONNECT" {
-                    match exchange_transparent_keep(cur2, ctx, auth.host, auth.port, "https", target, raw, method, true, chunked, content_length, keep_alive, move upstream, move plan_rules) {
+                    match exchange_transparent_keep(cur2, ctx, auth.host, auth.port, "https", target, raw, method, true, chunked, content_length, keep_alive, move upstream, move plan_rules, tag) {
                         H1KeepOut.Keep { client: next, upstream: up2 } => continue(next, up2),
                         H1KeepOut.Closed { upstream: up2 } => {
                             h1_pool_give_take(ctx.h1_pool, move up2)
@@ -863,7 +868,7 @@ priv fn serve_h1_mitm_loop(
                     }
                 } else {
                     h1_pool_give_take(ctx.h1_pool, move upstream)
-                    let _ = exchange_http(cur2, ctx, "https", auth.host, auth.port, target, raw, method, alpn, true, 0u64, "proxy", chunked, content_length)
+                    let _ = exchange_http(cur2, ctx, "https", auth.host, auth.port, target, raw, method, alpn, true, 0u64, "proxy", chunked, content_length, tag)
                     break
                 }
             }
@@ -910,6 +915,7 @@ priv fn mitm_serve_client(
     ctx: ProxyCtx,
     host: str,
     port: u16,
+    tag: str,
 ) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let id_res: Result<tls.ServerIdentity, str> = mitm_leaf_identity(ctx, host.clone())
     let identity: tls.ServerIdentity = match id_res {
@@ -934,9 +940,9 @@ priv fn mitm_serve_client(
             }
             let tls_client: BufRead = BufRead.from_established(est)
             if negotiated == "h2" {
-                handle_h2_connection(tls_client, ctx, host.clone(), port, true)
+                handle_h2_connection(tls_client, ctx, host.clone(), port, true, tag)
             } else {
-                serve_h1_mitm_loop(tls_client, ctx, Authority { host: host.clone(), port: port }, "http/1.1")
+                serve_h1_mitm_loop(tls_client, ctx, Authority { host: host.clone(), port: port }, "http/1.1", tag)
             }
         }
     }
@@ -947,8 +953,9 @@ pub fn mitm_stream_task(
     move ctx: ProxyCtx,
     host: str,
     port: u16,
+    tag: str,
 ) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
-    mitm_serve_client(client, ctx, host, port)
+    mitm_serve_client(client, ctx, host, port, tag)
     proxy_ctx_release(move ctx)
 }
 
@@ -958,6 +965,7 @@ priv fn handle_connect(
     auth: Authority,
     raw_head: str,
     alpn_hint: str,
+    tag: str,
 ) -> Flow needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let started: u64 = now_ms()
     let headers: str = header_block_of_head(raw_head)
@@ -973,6 +981,7 @@ priv fn handle_connect(
         req_headers: headers.clone(),
         request_line: "CONNECT ${auth.host}:${auth.port} HTTP/1.1",
         kind: "connect",
+        tag: tag.clone(),
     }
     if store_tls_passthrough(ctx.store, auth.host) {
         let opened: UpstreamResult = open_upstream(auth.host, auth.port, false, ctx.upstream_ca_path, ctx.upstream_proxy)
@@ -1033,7 +1042,7 @@ priv fn handle_connect(
                     }
                     let tls_client: BufRead = BufRead.from_established(est)
                     if negotiated == "h2" {
-                        handle_h2_connection(tls_client, ctx, auth.host, auth.port, true)
+                        handle_h2_connection(tls_client, ctx, auth.host, auth.port, true, tag)
                         flow.status = 200u16
                         flow.protocol = "h2"
                         flow.alpn = "h2"
@@ -1041,7 +1050,7 @@ priv fn handle_connect(
                         return flow
                     }
                     let alpn: str = "http/1.1"
-                    serve_h1_mitm_loop(tls_client, ctx, auth, alpn)
+                    serve_h1_mitm_loop(tls_client, ctx, auth, alpn, tag)
                     flow
                 }
             }
@@ -1163,11 +1172,13 @@ priv fn serve_h1_client_loop(
             }
             ReqRead.Ok { method: method, raw, target, chunked, content_length, keep_alive } => {
                 let h1_hdrs: str = header_block_of_head(raw)
-                if !auth_proxy_ok(ctx.store, h1_hdrs) {
+                let auth_info: ProxyAuthResult = store_proxy_auth_info(ctx.store, h1_hdrs)
+                if !auth_info.ok {
                     reply_then_close(cur2, proxy_auth_challenge())
                     h1_pool_give_take(ctx.h1_pool, move upstream)
                     break
                 }
+                let req_tag: str = auth_info.tag.clone()
                 if method == "CONNECT" {
                     let auth_opt: Option<Authority> = parse_authority(target, 443u16)
                     match auth_opt {
@@ -1176,7 +1187,7 @@ priv fn serve_h1_client_loop(
                             reply_then_close(cur2, resp)
                         }
                         Option.Some { value: auth } => {
-                            let _ = handle_connect(cur2, ctx, auth, raw, "")
+                            let _ = handle_connect(cur2, ctx, auth, raw, "", req_tag)
                         }
                     }
                     h1_pool_give_take(ctx.h1_pool, move upstream)
@@ -1265,15 +1276,15 @@ priv fn serve_h1_client_loop(
                     combined.push_bytes(syn.view_of())
                     if frame_end < acc.len() { combined.push_bytes(acc[frame_end..acc.len()]) }
                     let c5: BufRead = c4.prepend(combined.view_of())
-                    handle_h2_connection(c5, ctx, host, port, false)
+                    handle_h2_connection(c5, ctx, host, port, false, req_tag)
                     break
                 }
-                let plan: RequestPlan = store_request_plan(ctx.store, host.clone(), method.clone(), up_target.clone(), false, headers.clone(), false)
+                let plan: RequestPlan = store_request_plan(ctx.store, host.clone(), method.clone(), up_target.clone(), false, headers.clone(), false, req_tag)
                 let fast: bool = plan.fast
                 let plan_rules: Vec<Rule> = plan.rules
                 let upgrade: bool = header_lookup(headers, "upgrade") is Option.Some { .. }
                 if fast && !upgrade {
-                    match exchange_transparent_keep(cur2, ctx, host, port, scheme, up_target, raw, method, secured, chunked, content_length, keep_alive, move upstream, move plan_rules) {
+                    match exchange_transparent_keep(cur2, ctx, host, port, scheme, up_target, raw, method, secured, chunked, content_length, keep_alive, move upstream, move plan_rules, req_tag) {
                         H1KeepOut.Keep { client: next, upstream: up2 } => continue(next, up2),
                         H1KeepOut.Closed { upstream: up2 } => {
                             h1_pool_give_take(ctx.h1_pool, move up2)
@@ -1282,7 +1293,7 @@ priv fn serve_h1_client_loop(
                     }
                 } else {
                     h1_pool_give_take(ctx.h1_pool, move upstream)
-                    let _ = exchange_http(cur2, ctx, scheme, host, port, up_target, raw, method, "", secured, 0u64, "proxy", chunked, content_length)
+                    let _ = exchange_http(cur2, ctx, scheme, host, port, up_target, raw, method, "", secured, 0u64, "proxy", chunked, content_length, req_tag)
                     break
                 }
             }
@@ -1293,7 +1304,7 @@ priv fn serve_h1_client_loop(
 pub fn handle_connection(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let (sniffed, is_h2c) = sniff_h2c_preface(client)
     if is_h2c {
-        handle_h2_connection(sniffed, ctx, "", 0u16, false)
+        handle_h2_connection(sniffed, ctx, "", 0u16, false, "")
         return
     }
     serve_h1_client_loop(sniffed, ctx)
@@ -1414,6 +1425,7 @@ pub fn replay_flow(
         source: "replay",
         parent_id: src.id,
         request_line: "${method} ${target} HTTP/1.1",
+        tag: src.tag.clone(),
     }
     let use_tls: bool = src.scheme == "https" || src.tls
     let opened: UpstreamResult = open_upstream(src.host, src.port, use_tls, ctx.upstream_ca_path, ctx.upstream_proxy)
@@ -1545,6 +1557,7 @@ priv fn exchange_transparent_keep(
     client_keep_alive: bool,
     move cached_up: H1PoolTake,
     move req_rules: Vec<Rule>,
+    tag: str,
 ) -> H1KeepOut needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
     let started: u64 = now_ms()
     let req_line_end: u64 = find_request_line_end(raw_head)
@@ -1564,6 +1577,7 @@ priv fn exchange_transparent_keep(
         request_line: request_line,
         req_content_type: header_lookup(headers, "content-type") ?? "",
         source: "proxy",
+        tag: tag.clone(),
     }
     let body_cap: u64 = if rules_need_body(req_rules.clone()) { BUFFER_BODY_CAP } else { CAPTURE_CAP }
     let (client, body_out) = read_raw_request_body(client, chunked, content_length, body_cap)

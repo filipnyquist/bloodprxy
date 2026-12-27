@@ -23,6 +23,20 @@ test "flow store captures lists filters and encodes JSON" {
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
 
+test "flow tags filter listings and aggregate in status JSON" {
+    let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/ca", "/tmp/ca/flows.jsonl", 100u64)
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "agent.test", path: "/tagged", tag: "claude-code" }) is Option.Some { .. }
+    assert store_record_flow_owned(store, Flow { method: "POST", host: "agent.test", path: "/other", tag: "claude-code" }) is Option.Some { .. }
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "codex.test", path: "/x", tag: "codex" }) is Option.Some { .. }
+    let tagged: str = store_flows_json_tagged(store, "", "", "", "claude", 10u64, 0u64)
+    assert tagged.contains("\"total\":3") && tagged.contains("\"tag\":\"claude-code\"") && !tagged.contains("codex.test")
+    assert store_flows_json_tagged(store, "", "", "", "other", 10u64, 0u64).contains("\"flows\":[]")
+    assert store_flows_json(store, "codex", "", "", 10u64, 0u64).contains("\"tag\":\"codex\"")
+    let stats: str = store_stats_json(store)
+    assert stats.contains("{\"tag\":\"claude-code\",\"flows\":2}") && stats.contains("{\"tag\":\"codex\",\"flows\":1}")
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}
+
 test "rules apply block header and body rewrites and store round-trips" {
     let blocked = apply_rules([
         Rule { name: "block", phase: "request", action: "block", match_path: "/x", status: 451u16 },
@@ -106,11 +120,33 @@ test "MCP metadata detection covers headers body and non-MCP traffic" {
 test "export rows match the ClickHouse schema column count and values" {
     let f = Flow { id: 9u64, started_ms: 123u64, duration_ms: 4u64, method: "GET", scheme: "https", host: "h.test", port: 443u16, path: "/x", status: 201u16, tls: true, mcp: true, mcp_tool: "t", req_body: "q", req_body_len: 1u64 }
     let row: Vec<clickhouse.Value> = flow_row(f)
-    assert row.len() == 31u64
+    assert row.len() == 32u64
     assert row[0] is clickhouse.Value.UInt { .. }
     assert row[5] is clickhouse.Value.Str { .. }
     assert row[9] is clickhouse.Value.UInt(1u64)
     assert row[24] is clickhouse.Value.UInt(1u64)
+}
+
+test "batched flow log enqueue writes tagged JSONL lines" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bp-log")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path: str = std.path.join(td.path(), "flows.jsonl")
+        let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", td.path(), path.clone(), 10u64)
+        let l1: str = flow_log_json_line(Flow { id: 1u64, method: "GET", host: "a.test", path: "/a", tag: "claude-code" })
+        let l2: str = flow_log_json_line(Flow { id: 2u64, method: "POST", host: "b.test", path: "/b", tag: "codex" })
+        store_log_enqueue(store, path.clone(), l1)
+        store_log_enqueue(store, path.clone(), l2)
+        std.sync.Shared.release_mutex<FlowStore>(store)
+        let raw: Vec<u8> = std.sys.Fs.read(path)?
+        let text: str = std.text.from_utf8_lossy(raw)
+        assert text.lines().len() == 2u64
+        assert text.contains("\"tag\":\"claude-code\"") && text.contains("\"tag\":\"codex\"")
+        let restored = store_new("127.0.0.1:8080", "127.0.0.1:8081", td.path(), path.clone(), 20u64)
+        assert store_load_flow_log(restored, path.clone()) == 2u64
+        assert store_flow_json(restored, 1u64) is Option.Some { value: j } && j.contains("claude-code")
+        let _ = std.sync.Shared.release_mutex<FlowStore>(restored)
+    }
 }
 
 test "history persists to flows.jsonl, reloads with ids, clears, and exports HAR" {
@@ -130,8 +166,8 @@ test "history persists to flows.jsonl, reloads with ids, clears, and exports HAR
             id: 2u64, started_ms: 2000u64, duration_ms: 3u64, method: "POST", scheme: "http",
             host: "b.test", port: 80u16, path: "/post", status: 201u16, req_body: "hi", req_body_len: 2u64,
         }
-        assert append_flow_log(path, flow_clone(f1))
-        assert append_flow_log(path, flow_clone(f2))
+        assert flow_log_write_text(path, flow_log_json_line(flow_clone(f1)))
+        assert flow_log_write_text(path, flow_log_json_line(flow_clone(f2)))
         let fd: Result<std.os.Fd, bool> = try { Result.Ok(std.sys.Fs.open(path, std.sys.OpenHow.Append)?) } catch { std.sys.IoError { .. } => Result.Err(true) }
         match fd {
             Result.Ok { value: raw } => {
@@ -194,11 +230,11 @@ test "rules, scope, and intercept toggles persist through state.json" {
 
 test "H1 and H2 fast paths gate response rules and interception correctly" {
     let store = store_new("", "", "", "", 1u64)
-    assert store_request_plan(store, "a.test", "GET", "/", false, "", false).fast && store_h2_fast_enabled(store)
+    assert store_request_plan(store, "a.test", "GET", "/", false, "", false, "").fast && store_h2_fast_enabled(store)
     let _r1: u64 = store_add_rule(store, Rule { name: "req", phase: "request", action: "set_header", header_name: "X-A", header_value: "1" })
-    assert store_request_plan(store, "a.test", "GET", "/", false, "", false).fast && store_h2_fast_enabled(store)
+    assert store_request_plan(store, "a.test", "GET", "/", false, "", false, "").fast && store_h2_fast_enabled(store)
     let _r2: u64 = store_add_rule(store, Rule { name: "resp", phase: "response", action: "block" })
-    assert !store_request_plan(store, "a.test", "GET", "/", false, "", false).fast
+    assert !store_request_plan(store, "a.test", "GET", "/", false, "", false, "").fast
     assert store_h2_fast_enabled(store)
     let _r3: u64 = store_add_rule(store, Rule { name: "resp-body", phase: "response", action: "replace_body", replace: "x" })
     assert !store_h2_fast_enabled(store)
@@ -206,7 +242,7 @@ test "H1 and H2 fast paths gate response rules and interception correctly" {
     let _del2: bool = store_delete_rule(store, 3u64)
     assert store_h2_fast_enabled(store)
     store_flags_set_ex(store, true, true, false, false, false)
-    assert !store_request_plan(store, "a.test", "GET", "/", false, "", false).fast && store_h2_fast_enabled(store)
+    assert !store_request_plan(store, "a.test", "GET", "/", false, "", false, "").fast && store_h2_fast_enabled(store)
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
 
@@ -242,20 +278,22 @@ test "capture scope and TLS passthrough match host boundaries and wildcards" {
 test "request plan merges auth, fast-path flag, interception, and rules" {
     let store = store_new("", "", "", "", 1u64)
     let hdr_ok: str = "Proxy-Authorization: Basic ${auth_token("user:pass")}\r\n"
-    let p0: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, "", false)
-    assert p0.auth_ok && p0.fast && !p0.intercept_req && p0.rules.len() == 0u64
+    let p0: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, "", false, "")
+    assert p0.auth_ok && p0.fast && !p0.intercept_req && p0.rules.len() == 0u64 && p0.tag == ""
     store_set_auth(store, "user:pass", "")
-    assert !store_request_plan(store, "api.test", "GET", "/x", false, "", true).auth_ok
-    assert store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true).auth_ok
+    assert !store_request_plan(store, "api.test", "GET", "/x", false, "", true, "").auth_ok
+    let p_auth: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true, "")
+    assert p_auth.auth_ok && p_auth.tag == "user"
+    assert store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true, "").auth_ok
     let _r1: u64 = store_add_rule(store, Rule { name: "req-set", phase: "request", action: "set_header", match_path: "/x", header_name: "X-A", header_value: "1" })
-    let p1: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true)
+    let p1: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true, "")
     assert p1.fast && p1.rules.len() == 1u64
-    let p_strict: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", true, "", false)
+    let p_strict: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", true, "", false, "")
     assert !p_strict.fast
     let _r2: u64 = store_add_rule(store, Rule { name: "resp-set", phase: "response", action: "set_header" })
-    assert !store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true).fast
+    assert !store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true, "").fast
     store_flags_set_ex(store, true, true, false, false, false)
-    let p_int: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok, true)
+    let p_int: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok, true, "")
     assert !p_int.fast && p_int.intercept_req
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }

@@ -1,15 +1,37 @@
 namespace bloodprxy
 
+test "proxy Basic auth usernames become agent tags and lists hold multiple identities" {
+    let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/ca", "/tmp/ca/flows.jsonl", 100u64)
+    let claude_hdr: str = "Proxy-Authorization: Basic ${auth_token("claude-code:secret")}\r\n"
+    let codex_hdr: str = "Proxy-Authorization: Basic ${auth_token("codex:other")}\r\n"
+    let tag_only_hdr: str = "Proxy-Authorization: Basic ${auth_token("cursor-review:anything")}\r\n"
+    assert auth_extract_tag(claude_hdr.clone()) == "claude-code"
+    assert auth_extract_tag(codex_hdr.clone()) == "codex"
+    assert auth_extract_tag("Proxy-Authorization: Basic not-base64!\r\n") == ""
+    assert auth_extract_tag("") == ""
+    assert auth_proxy_check("", claude_hdr.clone()).ok && auth_proxy_check("", claude_hdr.clone()).tag == "claude-code"
+    assert auth_proxy_entries_valid("claude:secret, codex:other")
+    assert !auth_proxy_entries_valid("claude")
+    assert !auth_proxy_entries_valid(":secret")
+    assert !auth_proxy_entries_valid(",")
+    store_set_auth(store, "claude-code:secret, codex:other", "")
+    assert store_proxy_auth_info(store, claude_hdr.clone()).ok && store_proxy_auth_info(store, codex_hdr.clone()).ok
+    assert !store_proxy_auth_info(store, tag_only_hdr).ok
+    let info: ProxyAuthResult = store_proxy_auth_info(store, claude_hdr)
+    assert info.ok && info.tag == "claude-code"
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}
+
 test "proxy and admin Basic auth check headers and query tokens" {
     let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/ca", "/tmp/ca/flows.jsonl", 100u64)
-    assert auth_proxy_ok(store, "")
+    assert store_proxy_auth_info(store, "").ok
     assert auth_admin_ok(store, "", "")
     store_set_auth(store, "user:pass", "admin:secret")
     let ptok: str = auth_token("user:pass")
     let atok: str = auth_token("admin:secret")
-    assert auth_proxy_ok(store, "Proxy-Authorization: Basic ${ptok}\r\n")
-    assert !auth_proxy_ok(store, "")
-    assert !auth_proxy_ok(store, "Proxy-Authorization: Basic ${atok}\r\n")
+    assert store_proxy_auth_info(store, "Proxy-Authorization: Basic ${ptok}\r\n").ok
+    assert !store_proxy_auth_info(store, "").ok
+    assert !store_proxy_auth_info(store, "Proxy-Authorization: Basic ${atok}\r\n").ok
     assert auth_admin_ok(store, "Authorization: Basic ${atok}\r\n", "")
     assert auth_admin_ok(store, "", atok)
     assert auth_admin_ok(store, "", "admin:secret")

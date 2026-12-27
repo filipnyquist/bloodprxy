@@ -137,7 +137,9 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
         request_line: "${method} ${target} HTTP/3",
         kind: "http",
     }
-    if !auth_proxy_ok(ctx.store, hdrs0.clone()) {
+    let auth_info: ProxyAuthResult = store_proxy_auth_info(ctx.store, hdrs0.clone())
+    flow.tag = auth_info.tag.clone()
+    if !auth_info.ok {
         let msg: str = "proxy authentication required"
         let out: H3ResponseOut = H3ResponseOut {
             status: 407u16,

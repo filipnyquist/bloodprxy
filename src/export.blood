@@ -1,12 +1,14 @@
 /// Asynchronous ClickHouse exporter using the bloodhouse native-protocol client.
 namespace bloodprxy
 
-const INSERT_SQL: str = "INSERT INTO bloodprxy_flows (id, started_ms, duration_ms, method, scheme, host, port, path, protocol, tls, alpn, status, req_headers, req_body, req_body_len, req_truncated, resp_headers, resp_body, resp_body_len, resp_truncated, error, kind, source, parent_id, mcp, mcp_method, mcp_tool, req_content_type, resp_content_type, request_line, matched_rule) VALUES"
+const INSERT_SQL: str = "INSERT INTO bloodprxy_flows (id, started_ms, duration_ms, method, scheme, host, port, path, protocol, tls, alpn, status, req_headers, req_body, req_body_len, req_truncated, resp_headers, resp_body, resp_body_len, resp_truncated, error, kind, source, parent_id, mcp, mcp_method, mcp_tool, req_content_type, resp_content_type, request_line, matched_rule, tag) VALUES"
 
-const CREATE_SQL: str = "CREATE TABLE IF NOT EXISTS bloodprxy_flows (id UInt64, started_ms UInt64, duration_ms UInt64, method String, scheme String, host String, port UInt16, path String, protocol String, tls UInt8, alpn String, status UInt16, req_headers String, req_body String, req_body_len UInt64, req_truncated UInt8, resp_headers String, resp_body String, resp_body_len UInt64, resp_truncated UInt8, error String, kind String, source String, parent_id UInt64, mcp UInt8, mcp_method String, mcp_tool String, req_content_type String, resp_content_type String, request_line String, matched_rule String) ENGINE = MergeTree PARTITION BY toDate(toDateTime(started_ms / 1000)) ORDER BY (host, started_ms, id) TTL toDateTime(started_ms / 1000) + INTERVAL 30 DAY SETTINGS ttl_only_drop_parts = 1"
+const CREATE_SQL: str = "CREATE TABLE IF NOT EXISTS bloodprxy_flows (id UInt64, started_ms UInt64, duration_ms UInt64, method String, scheme String, host String, port UInt16, path String, protocol String, tls UInt8, alpn String, status UInt16, req_headers String, req_body String, req_body_len UInt64, req_truncated UInt8, resp_headers String, resp_body String, resp_body_len UInt64, resp_truncated UInt8, error String, kind String, source String, parent_id UInt64, mcp UInt8, mcp_method String, mcp_tool String, req_content_type String, resp_content_type String, request_line String, matched_rule String, tag String) ENGINE = MergeTree PARTITION BY toDate(toDateTime(started_ms / 1000)) ORDER BY (host, started_ms, id) TTL toDateTime(started_ms / 1000) + INTERVAL 30 DAY SETTINGS ttl_only_drop_parts = 1"
+
+const ADD_TAG_COLUMN_SQL: str = "ALTER TABLE bloodprxy_flows ADD COLUMN IF NOT EXISTS tag String"
 
 pub fn flow_row(f: Flow) -> Vec<clickhouse.Value> {
-    let row: Vec<clickhouse.Value> = Vec.with_capacity<clickhouse.Value>(31u64)
+    let row: Vec<clickhouse.Value> = Vec.with_capacity<clickhouse.Value>(32u64)
     row.push(clickhouse.Value.UInt(f.id))
     row.push(clickhouse.Value.UInt(f.started_ms))
     row.push(clickhouse.Value.UInt(f.duration_ms))
@@ -38,6 +40,7 @@ pub fn flow_row(f: Flow) -> Vec<clickhouse.Value> {
     row.push(clickhouse.Value.Str(f.resp_content_type.clone()))
     row.push(clickhouse.Value.Str(f.request_line.clone()))
     row.push(clickhouse.Value.Str(f.matched_rule.clone()))
+    row.push(clickhouse.Value.Str(f.tag.clone()))
     row
 }
 
@@ -80,6 +83,7 @@ pub fn run_clickhouse_exporter(
         }
         let ddl_res: Result<(), clickhouse.Error> = try {
             let _ = clickhouse.Pool.execute(pool, CREATE_SQL)?
+            let _ = clickhouse.Pool.execute(pool, ADD_TAG_COLUMN_SQL)?
             Result.Ok(())
         } catch {
             e => Result.Err(e)

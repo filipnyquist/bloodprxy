@@ -39,7 +39,7 @@ blood build bloodprxy.main -o /tmp/bloodprxy
 # Optional flags:
 # --upstream-ca FILE --clickhouse 'clickhouse://user:pass@host:9000/db'
 # --upstream-proxy 'http://user:pass@host:3128'
-# --proxy-auth user:pass --admin-auth admin:secret
+# --proxy-auth 'user:pass,agent-name:pass' --admin-auth admin:secret
 # --workers 20 --h1-handlers 8 --upstream-h2c
 # --h3-addr 127.0.0.1:8443 --h3-host localhost
 ```
@@ -57,10 +57,16 @@ curl --proxy http://127.0.0.1:8080 --cacert ~/.bloodproxy/ca.pem https://example
 curl --http2 --proxy http://127.0.0.1:8080 --cacert ~/.bloodproxy/ca.pem https://example.test/
 curl --http2 --proxy http://127.0.0.1:8080 http://example.test/
 
+# Tag AI agents/tools: the Basic-auth username becomes the flow tag
+curl --proxy http://claude-code:secret@127.0.0.1:8080 http://example.test/
+curl --proxy http://codex:secret@127.0.0.1:8080 http://example.test/
+
 # WebSocket: GET http://host/path HTTP/1.1 with Upgrade: websocket
 # MCP over stdio:
 BLOODPROXY_ADMIN_ADDR=127.0.0.1:8081 /tmp/bloodprxy mcp-stdio
 ```
+
+`http://username:password@proxy` tags each flow with `username` (shown in the UI, filters, MCP results, HAR/JSONL, and ClickHouse). With `--proxy-auth` / `BLOODPROXY_AUTH` set, pass one `USER:PASS` or a comma-separated list (`"claude-code:secret, codex:other"`); only listed identities are accepted. With proxy auth off, any Basic credentials are accepted and still tag traffic. Passwords are never stored on flows.
 
 Environment variables: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_ADMIN_ADDR`, `BLOODPROXY_CLICKHOUSE_URL`, `BLOODPROXY_UPSTREAM_CA`, `BLOODPROXY_AUTH`, `BLOODPROXY_ADMIN_AUTH`, `BLOODPROXY_UPSTREAM_PROXY`, `BLOODPROXY_H1_HANDLERS`, `BLOODPROXY_UPSTREAM_H2C`, `BLOODPROXY_H3_ADDR`, `BLOODPROXY_H3_HOST`.
 
@@ -81,7 +87,8 @@ blood build bloodprxy.desktop.main -o /tmp/bloodprxy-desktop
 - **HTTP/3 QUIC:** opt-in UDP forward-proxy listener terminating QUIC/TLS with a CA leaf, forwarding to HTTP/1.1 origins with capture, rules, and interception.
 - **Rules, interception, replay:** host/method/path-scoped header/status/body rules; pause and edit requests, responses, and WebSocket frames (including concurrent H2 streams); replay any flow with method/path/headers/body overrides.
 - **Streaming and capture:** SSE (`kind=sse`), WebSocket frame relay/capture (`kind=ws`), chunked bodies, MCP-aware JSON-RPC detection, JSONL history, and HAR 1.2 export. Captures retain 256 KiB per direction; buffered bodies (rewrites/interception/HTTP/3) allow 100 MiB.
-- **Interfaces and export:** web UI with traffic, Intercept, Repeater, Rules, Scope, MCP, and Settings; admin REST/SSE API; stateless MCP `2026-07-28` at `POST /mcp` plus `mcp-stdio`; async batched ClickHouse export via bloodhouse; optional proxy/admin Basic auth and upstream proxy chaining; `ca init|show|mint`.
+- **Agent & tool tagging:** Basic-auth usernames tag captured flows (`username:pass@proxy`), with sidebar agent filters, row badges, filter chips, MCP `tag` filtering, HAR/JSONL/ClickHouse export, and inherited tags on replay.
+- **Interfaces and export:** dark Burp/Caido-inspired web console with HTTP History, Intercept, Repeater, Rules, Scope, MCP, and Settings; native desktop addon with agent filters and Request/Response/Replay tabs; admin REST/SSE API; stateless MCP `2026-07-28` at `POST /mcp` plus `mcp-stdio`; async batched ClickHouse export via bloodhouse; optional proxy/admin Basic auth and upstream proxy chaining; `ca init|show|mint`.
 
 ## Docs and layout
 
@@ -101,7 +108,7 @@ blood build bloodprxy.desktop.main -o /tmp/bloodprxy-desktop
 
 - **TLS:** TLS 1.3 only (no TLS 1.2, client certs, resumption, or OCSP/CRL); use TLS passthrough patterns for TLS-1.2-only or pinned targets.
 - **HTTP/2 / HTTP/3:** response body-rewrite rules and WebSocket/upgrade fallback paths use sequential HTTP/1.1 upstreams; HTTP/3 is a single-threaded reactor with HTTP/1.1 upstreams and no `CONNECT`/WebSocket/MASQUE yet. CONNECT is TLS-MITMed unless a passthrough pattern matches.
-- **Storage:** session history stays in memory until cleared/restarted and is also appended to `flows.jsonl` (startup restores the last 2,000 lines); high-throughput runs grow RSS (see [`docs/benchmarks.md`](docs/benchmarks.md)).
+- **Storage:** session history stays in memory until cleared/restarted and is also appended to `flows.jsonl` with a batched writer (startup restores the last 2,000 lines); long high-throughput runs still grow RSS (see [`docs/benchmarks.md`](docs/benchmarks.md)).
 - **Interception/UI:** WebSocket interception is per-frame, not reassembled messages; admin binds loopback by default; Basic auth is plain HTTP on loopback or behind a TLS reverse proxy; the desktop addon polls the admin API and needs the Blood UI native toolchain.
 - **Secrets/FFI:** `<data-dir>/ca.key` is mode `0600` and never printed; `ca init` refuses to overwrite. No custom FFI symbols (`ffi: Ffi {}` permits `std.os.Libc` for the H2 CONNECT socketpair bridge); captured HTML is shown escaped.
 
@@ -113,12 +120,12 @@ blood build bloodprxy.desktop.main -o /tmp/bloodprxy-desktop
 | ![Intercept](docs/screenshots/intercept.png) | ![MCP](docs/screenshots/mcp.png) |
 | Intercept queue with edit/forward/drop | MCP overview and captured calls |
 | ![Rules](docs/screenshots/rules.png) | ![Settings](docs/screenshots/settings.png) |
-| Rewrite rules | Proxy, CA, and ClickHouse settings |
+| Rewrite rules | Proxy, CA, agent tagging, and ClickHouse settings |
 
 | | |
 | --- | --- |
 | ![Desktop history](docs/screenshots/desktop-history.png) | ![Desktop intercept](docs/screenshots/desktop-intercept.png) |
-| Traffic history and flow inspector | Intercept queue with toggles and actions |
+| Traffic history with agent tags and Request/Response/Replay tabs | Intercept queue with toggles and edit/forward/drop |
 | ![Desktop rules](docs/screenshots/desktop-rules.png) | ![Desktop server](docs/screenshots/desktop-server.png) |
 | Rewrite rules | Server status, scope, and TLS passthrough |
 
@@ -129,7 +136,7 @@ blood build bloodprxy.desktop.main -o /tmp/bloodprxy-desktop
 
 - **HTTP:** `POST http://127.0.0.1:8081/mcp` (stateless `2026-07-28`; `initialize` compatibility); `GET /mcp` SSE resource updates.
 - **Stdio:** `bloodprxy mcp-stdio [--admin-addr IP:PORT] [--admin-auth USER:PASS]`.
-- **Tools:** `proxy_status`, `flows_list`, `flows_get`, `flows_search`, `flows_clear`, `har_export`, `replay_send`, `ca_certificate`, `rules_list`, `rules_create`, `rules_update`, `rules_delete`, `intercept_list`, `intercept_resolve`, `intercept_toggle`, `scope_get`, `scope_set`, `mcp_calls_list`.
+- **Tools:** `proxy_status`, `flows_list`, `flows_get`, `flows_search`, `flows_clear`, `har_export`, `replay_send`, `ca_certificate`, `rules_list`, `rules_create`, `rules_update`, `rules_delete`, `intercept_list`, `intercept_resolve`, `intercept_toggle`, `scope_get`, `scope_set`, `mcp_calls_list`. `flows_list` and `flows_search` accept a `tag` filter for agent/tool traffic.
 - **Resources:** `bloodprxy://flows`, `bloodprxy://flows/<id>`, `bloodprxy://ca/cert.pem`, `bloodprxy://rules`, `bloodprxy://intercept`, `bloodprxy://status`, `bloodprxy://scope`.
 - **Prompts:** `security_review`, `mcp_triage`. Captured traffic is untrusted input: paginate with `limit` and fetch bodies per flow id.
 
@@ -149,7 +156,8 @@ CREATE TABLE IF NOT EXISTS bloodprxy_flows (
   resp_headers String, resp_body String, resp_body_len UInt64, resp_truncated UInt8,
   error String, kind String, source String, parent_id UInt64,
   mcp UInt8, mcp_method String, mcp_tool String,
-  req_content_type String, resp_content_type String, request_line String, matched_rule String
+  req_content_type String, resp_content_type String, request_line String, matched_rule String,
+  tag String
 ) ENGINE = MergeTree
 PARTITION BY toDate(toDateTime(started_ms / 1000))
 ORDER BY (host, started_ms, id)
@@ -157,6 +165,6 @@ TTL toDateTime(started_ms / 1000) + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1
 ```
 
-Inserts are batched up to 500 rows per round and retried from the local store on failure (at-least-once).
+The exporter adds `tag String` to older `bloodprxy_flows` tables with `ALTER TABLE ... ADD COLUMN IF NOT EXISTS`. Inserts are batched up to 500 rows per round and retried from the local store on failure (at-least-once).
 
 </details>

@@ -35,6 +35,8 @@ pub struct Flow {
     pub request_line: str = ""
     pub matched_rule: str = ""
     pub client: str = ""
+    /// Agent/tool tag derived from the proxy Basic-auth username (`user:pass@proxy`).
+    pub tag: str = ""
 }
 
 @derive(std.Json, Eq, Show)
@@ -58,6 +60,7 @@ pub struct FlowSummary {
     pub mcp_tool: str
     pub source: str
     pub parent_id: u64
+    pub tag: str
 }
 
 pub fn flow_clone(f: Flow) -> Flow {
@@ -94,6 +97,7 @@ pub fn flow_clone(f: Flow) -> Flow {
         request_line: f.request_line.clone(),
         matched_rule: f.matched_rule.clone(),
         client: f.client.clone(),
+        tag: f.tag.clone(),
     }
 }
 
@@ -118,6 +122,7 @@ pub fn flow_summary(f: Flow) -> FlowSummary {
         mcp_tool: f.mcp_tool.clone(),
         source: f.source.clone(),
         parent_id: f.parent_id,
+        tag: f.tag.clone(),
     }
 }
 
@@ -237,6 +242,8 @@ pub struct FlowStore {
     pub admin_auth: str = ""
     pub mcp_subscriptions: Vec<str> = []
     pub leaf_cache: Vec<CachedLeaf> = []
+    pub log_pending: Vec<str> = []
+    pub log_flushing: bool = false
 }
 
 pub struct CachedLeaf {
@@ -374,6 +381,18 @@ pub fn store_flows_json(
     limit: u64,
     offset: u64,
 ) -> str {
+    store_flows_json_tagged(s, query, method_filter, host_filter, "", limit, offset)
+}
+
+pub fn store_flows_json_tagged(
+    s: std.sync.Shared<std.sync.Mutex<FlowStore>>,
+    query: str,
+    method_filter: str,
+    host_filter: str,
+    tag_filter: str,
+    limit: u64,
+    offset: u64,
+) -> str {
     std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
         let lim: u64 = if limit == 0u64 || limit > 500u64 { 200u64 } else { limit }
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -391,8 +410,9 @@ pub fn store_flows_json(
             let f: Flow = st.flows[idx]
             let ok_m: bool = method_filter.len == 0u64 || lower_contains(f.method, method_filter)
             let ok_h: bool = host_filter.len == 0u64 || lower_contains(f.host, host_filter)
-            let ok_q: bool = query.len == 0u64 || lower_contains(f.host, query) || lower_contains(f.path, query) || lower_contains(f.method, query) || lower_contains(f.mcp_tool, query) || lower_contains(f.resp_content_type, query)
-            if ok_m && ok_h && ok_q {
+            let ok_t: bool = tag_filter.len == 0u64 || lower_contains(f.tag, tag_filter)
+            let ok_q: bool = query.len == 0u64 || lower_contains(f.host, query) || lower_contains(f.path, query) || lower_contains(f.method, query) || lower_contains(f.mcp_tool, query) || lower_contains(f.resp_content_type, query) || lower_contains(f.tag, query)
+            if ok_m && ok_h && ok_t && ok_q {
                 if seen >= offset && emitted < lim {
                     if emitted > 0u64 { out.push_str(",") }
                     out.push_str(std.json.encode<FlowSummary>(flow_summary(f)))
@@ -441,7 +461,34 @@ pub fn store_stats_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
         let mc: u64 = 0u64
         for f in st.flows { if f.mcp { mc += 1u64 } }
         out.push_u64(mc)
-        out.push_str("}")
+        out.push_str(",\"tags\":[")
+        let tag_names: Vec<str> = []
+        let tag_counts: Vec<u64> = []
+        for f in st.flows {
+            if f.tag.len == 0u64 { continue }
+            let found: bool = false
+            for i in 0..tag_names.len() {
+                if std.text.lower(tag_names[i]) == std.text.lower(f.tag) {
+                    tag_counts[i] = tag_counts[i] + 1u64
+                    found = true
+                    break
+                }
+            }
+            if !found && tag_names.len() < 32u64 {
+                tag_names.push(f.tag.clone())
+                tag_counts.push(1u64)
+            }
+        }
+        for i in 0..tag_names.len() {
+            if i > 0u64 { out.push_str(",") }
+            out.push_str("{\"tag\":")
+            out.push_str(std.json.encode<str>(tag_names[i].clone()))
+            out.push_str(",\"flows\":")
+            out.push_u64(tag_counts[i])
+            out.push_str("}")
+        }
+        out.push_str("]}")
+        // end stats
         std.bytes.Bytes.into_str_lossy(move out)
     })
 }
@@ -656,15 +703,21 @@ pub struct RequestPlan {
     pub fast: bool = false,
     pub intercept_req: bool = false,
     pub rules: Vec<Rule> = [],
+    pub tag: str = "",
 }
 
-/// One locked pass for the fast-path decision and request rules (H1 transparent keep-alive).
-pub fn store_request_plan(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: str, method: str, path: str, strict: bool, headers: str, check_auth: bool) -> RequestPlan {
+/// One locked pass for auth, agent tag, fast-path decision, and request rules.
+pub fn store_request_plan(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: str, method: str, path: str, strict: bool, headers: str, check_auth: bool, known_tag: str) -> RequestPlan {
     std.sync.Shared.with_mutex<FlowStore, RequestPlan>(s, |mut st: FlowStore| -> RequestPlan {
-        let auth_ok: bool = if check_auth { auth_proxy_ok_creds(st.proxy_auth.clone(), headers) } else { true }
-        if !auth_ok {
-            return RequestPlan { auth_ok: false, fast: false, intercept_req: false, rules: [] }
+        let auth: ProxyAuthResult = if check_auth {
+            auth_proxy_check(st.proxy_auth.clone(), headers)
+        } else {
+            ProxyAuthResult { ok: true, tag: known_tag.clone() }
         }
+        if !auth.ok {
+            return RequestPlan { auth_ok: false, fast: false, intercept_req: false, rules: [], tag: "" }
+        }
+        let auth_tag: str = auth.tag.clone()
         let fast: bool = if st.intercept.enabled {
             false
         } else if strict {
@@ -684,7 +737,7 @@ pub fn store_request_plan(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: s
             if r.match_path.len > 0u64 && !lower_contains(path, r.match_path) { continue }
             out.push(rule_clone(r))
         }
-        RequestPlan { auth_ok: true, fast: fast, intercept_req: st.intercept.enabled && st.intercept.pause_requests, rules: out }
+        RequestPlan { auth_ok: true, fast: fast, intercept_req: st.intercept.enabled && st.intercept.pause_requests, rules: out, tag: auth_tag }
     })
 }
 
@@ -830,28 +883,75 @@ pub fn store_export_batch(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, limit: 
     })
 }
 
-pub fn append_flow_log(path: str, flow: Flow) -> bool needs { std.sys.Fs } {
+/// Encodes one flow as a JSONL line (including trailing newline).
+pub fn flow_log_json_line(flow: Flow) -> str {
+    let line: str = std.json.encode<Flow>(flow)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len + 1u64)
+    bytes.push_str(line)
+    bytes.push_byte('\n')
+    std.bytes.Bytes.into_str_lossy(move bytes)
+}
+
+pub fn flow_log_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if path.len == 0u64 { return false }
     let fd_res: Result<std.os.Fd, bool> = try {
         Result.Ok(std.sys.Fs.open(path, std.sys.OpenHow.Append)?)
     } catch {
         std.sys.IoError { .. } => Result.Err(true)
     }
     let fd: std.os.Fd = match fd_res {
-        Result.Ok(f) => f,
+        Result.Ok { value: f } => f,
         Result.Err(_) => return false,
     }
     defer std.sys.Fs.close_quiet(move fd)
-    let line: str = std.json.encode<Flow>(flow)
-    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1u64)
-    bytes.push_str(line)
-    bytes.push_byte('\n')
-    let wrote: bool = try {
-        std.sys.Fs.write_all(fd, bytes.view_of())?
+    try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
         true
     } catch {
         std.sys.IoError { .. } => false
     }
-    wrote
+}
+
+/// Coalesces concurrent JSONL flow-log appends into one open/write/close per batch.
+/// The first caller becoming the flusher writes synchronously and drains later arrivals;
+/// other callers only enqueue and return, keeping the store lock off the write syscall.
+pub fn store_log_enqueue(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, path: str, move text: str) needs { std.sys.Fs } {
+    if path.len == 0u64 { return }
+    let claimed: Option<str> = std.sync.Shared.with_mutex<FlowStore, Option<str>>(s, |mut st: FlowStore| -> Option<str> {
+        if st.log_flushing {
+            st.log_pending.push(move text)
+            return Option.None
+        }
+        st.log_flushing = true
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for line in st.log_pending { out.push_str(line) }
+        out.push_str(text)
+        st.log_pending = []
+        Option.Some { value: std.bytes.Bytes.into_str_lossy(move out) }
+    })
+    match claimed {
+        Option.Some { value: first_batch } => {
+            let batch: str = first_batch
+            while batch.len > 0u64 {
+                let _wrote: bool = flow_log_write_text(path, batch)
+                let next: Option<str> = std.sync.Shared.with_mutex<FlowStore, Option<str>>(s, |mut st: FlowStore| -> Option<str> {
+                    if st.log_pending.len() == 0u64 {
+                        st.log_flushing = false
+                        return Option.None
+                    }
+                    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                    for line in st.log_pending { out.push_str(line) }
+                    st.log_pending = []
+                    Option.Some { value: std.bytes.Bytes.into_str_lossy(move out) }
+                })
+                match next {
+                    Option.Some { value: more } => batch = more,
+                    Option.None => batch = "",
+                }
+            }
+        }
+        Option.None => (),
+    }
 }
 
 // ── MCP-aware flow annotation ────────────────────────────────────────────────
@@ -1058,6 +1158,7 @@ pub fn store_load_flow_log(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, path: 
 pub fn store_clear_flows(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) {
     std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
         st.flows = []
+        st.log_pending = []
         st.next_flow_id = 1u64
         st.last_exported_id = 0u64
         st.export_rows = 0u64

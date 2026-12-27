@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>bloodprxy — traffic history</title>
+  <meta name="color-scheme" content="dark">
+  <title>bloodprxy — intercept console</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
   <script defer src="/app.js"></script>
@@ -13,32 +14,74 @@
     <aside class="side">
       <a class="brand" href="/">
         <img src="/logo.svg" alt="bloodprxy logo">
-        <div><strong>bloodprxy</strong><span id="brand-sub">MITM request catcher</span></div>
+        <div class="brand-copy">
+          <strong>bloodprxy</strong>
+          <span>INTERCEPT CONSOLE</span>
+        </div>
       </a>
-      <nav class="nav" id="nav">
-        <button data-tab="history" class="active">Traffic History</button>
-        <button data-tab="intercept">Intercept <span class="pill" id="intercept-count">0</span></button>
-        <button data-tab="repeater">Repeater</button>
-        <button data-tab="rules">Rules</button>
-        <button data-tab="scope">Scope</button>
-        <button data-tab="mcp">MCP</button>
-        <button data-tab="settings">Settings</button>
-      </nav>
+
+      <div class="side-scroll">
+        <div class="nav-label">Workspace</div>
+        <nav class="nav" id="nav">
+          <button data-tab="history" class="active" title="HTTP History">
+            <span class="ico"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></span>
+            <span class="nav-text">HTTP History</span>
+            <span class="nav-count" id="count-flows">0</span>
+          </button>
+          <button data-tab="intercept" title="Intercept">
+            <span class="ico"><svg viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"/></svg></span>
+            <span class="nav-text">Intercept</span>
+            <span class="nav-count accent" id="intercept-count">0</span>
+          </button>
+          <button data-tab="repeater" title="Repeater">
+            <span class="ico"><svg viewBox="0 0 24 24"><path d="M5 12h13M13 6l6 6-6 6"/></svg></span>
+            <span class="nav-text">Repeater</span>
+          </button>
+          <button data-tab="rules" title="Rules">
+            <span class="ico"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8M14 5v4M8 15v4"/></svg></span>
+            <span class="nav-text">Rules</span>
+            <span class="nav-count" id="count-rules">0</span>
+          </button>
+          <button data-tab="scope" title="Scope">
+            <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg></span>
+            <span class="nav-text">Scope</span>
+          </button>
+          <button data-tab="mcp" title="MCP">
+            <span class="ico"><svg viewBox="0 0 24 24"><path d="M8 7V4M16 7V4M7 7h10v6a5 5 0 0 1-10 0V7zM12 18v3"/></svg></span>
+            <span class="nav-text">MCP</span>
+            <span class="nav-count" id="count-mcp">0</span>
+          </button>
+          <button data-tab="settings" title="Settings">
+            <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M4.2 7.5l2.2 1.3M17.6 15.2l2.2 1.3M4.2 16.5l2.2-1.3M17.6 8.8l2.2-1.3"/></svg></span>
+            <span class="nav-text">Settings</span>
+          </button>
+        </nav>
+
+        <div class="side-agents">
+          <div class="nav-label">Agents &amp; tools <span class="label-hint">Basic auth</span></div>
+          <div id="agent-list" class="agent-list"></div>
+        </div>
+      </div>
+
       <div class="side-foot">
-        <div class="live"><span class="dot"></span> live capture</div>
-        <a href="/ca.pem" download="bloodprxy-ca.pem">Download CA certificate</a>
-        <span class="faint">Blood TLS pre-alpha</span>
+        <div class="conn-card">
+          <div class="live"><span class="dot" id="live-dot"></span><span id="live-label">live capture</span></div>
+          <span class="addr mono" id="brand-sub">127.0.0.1:8080</span>
+        </div>
+        <a class="side-link" href="/ca.pem" download="bloodprxy-ca.pem">Download CA certificate</a>
+        <span class="faint tls-note">Blood TLS pre-alpha · TLS 1.3 MITM only</span>
       </div>
     </aside>
+
     <main class="main">
-      <header class="top">
-        <div>
-          <h1 id="view-title">Traffic History</h1>
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="view-title">HTTP History</h1>
           <p class="sub" id="view-sub">Captured HTTP(S), WebSocket, SSE, and MCP requests</p>
         </div>
         <div class="top-actions" id="top-actions"></div>
       </header>
-      <section id="view"></section>
+      <section id="view" class="view"></section>
     </main>
   </div>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>

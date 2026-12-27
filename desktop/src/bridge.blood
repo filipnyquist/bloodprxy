@@ -8,6 +8,7 @@ pub struct UiCommand {
     pub a: str = ""
     pub b: str = ""
     pub c: str = ""
+    pub d: str = ""
     pub flag1: bool = false
     pub flag2: bool = false
     pub flag3: bool = false

@@ -29,6 +29,7 @@ pub struct FlowSummary {
     pub mcp_tool: str = ""
     pub source: str = "proxy"
     pub parent_id: u64 = 0u64
+    pub tag: str = ""
 }
 
 @derive(std.Json)
@@ -65,6 +66,7 @@ pub struct FlowView {
     pub request_line: str = ""
     pub matched_rule: str = ""
     pub client: str = ""
+    pub tag: str = ""
 }
 
 @derive(std.Json)
@@ -121,6 +123,12 @@ pub struct ScopeView {
 }
 
 @derive(std.Json)
+pub struct TagCount {
+    pub tag: str = ""
+    pub flows: u64 = 0u64
+}
+
+@derive(std.Json)
 pub struct StatusView {
     pub flows: u64 = 0u64
     pub version: u64 = 0u64
@@ -137,6 +145,7 @@ pub struct StatusView {
     pub proxy_auth: bool = false
     pub admin_auth: bool = false
     pub mcp_flows: u64 = 0u64
+    pub tags: Vec<TagCount> = []
 }
 
 @derive(std.Json)

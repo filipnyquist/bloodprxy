@@ -16,6 +16,8 @@ pub struct AppState {
     pub query: str = "",
     pub method_filter: str = "",
     pub host_filter: str = "",
+    pub tag_filter: str = "",
+    pub detail_tab: u64 = 0u64,
     pub rules: Vec<RuleView> = [],
     pub intercept: InterceptView = InterceptView {},
     pub selected_intercept: u64 = 0u64,
@@ -62,6 +64,8 @@ pub enum Msg {
     Query(str),
     MethodFilter(str),
     HostFilter(str),
+    TagFilter(str),
+    DetailTab(u64),
     ReplayMethod(str),
     ReplayPath(str),
     ReplayHeaders(str),
@@ -102,12 +106,14 @@ priv fn push_filters(
     query: str,
     method_f: str,
     host_f: str,
+    tag_f: str,
 ) {
     bus_push(bus, UiCommand {
         kind: "filters",
         a: query.clone(),
         b: method_f.clone(),
         c: host_f.clone(),
+        d: tag_f.clone(),
         ..UiCommand {}
     })
 }
@@ -305,6 +311,7 @@ priv fn apply_delta(
     mut s: AppState,
     move d: BusDelta,
     mut cmds: ui.Cmds<Msg>,
+    bus: std.sync.Shared<std.sync.Mutex<DesktopShared>>,
 ) {
     let old_rev: u64 = s.seen_rev
     let old_action: u64 = s.seen_action
@@ -332,7 +339,15 @@ priv fn apply_delta(
             Result.Ok(std.json.decode<FlowList>(d.flows_json.clone())?)
         } catch { e => Result.Err(e) }
         match fl_res {
-            Result.Ok { value: fl } => { s.flows = fl.flows; s.flows_total = fl.total }
+            Result.Ok { value: fl } => {
+                s.flows = fl.flows
+                s.flows_total = fl.total
+                if s.selected_flow == 0u64 && s.flows.len() > 0u64 {
+                    let first_id: u64 = s.flows[0u64].id
+                    s.selected_flow = first_id
+                    bus_push(bus, UiCommand { kind: "select", id: first_id, ..UiCommand {} })
+                }
+            }
             Result.Err { .. } => ()
         }
         let ru_res: Result<RulesList, std.json.Bad> = try {
@@ -413,7 +428,7 @@ pub fn update(
     match move msg {
         Msg.Tick => {
             match bus_poll(bus, s.seen_rev, s.seen_meta, s.seen_action) {
-                Option.Some { value: d } => apply_delta(mut s, move d, mut cmds),
+                Option.Some { value: d } => apply_delta(mut s, move d, mut cmds, bus),
                 Option.None => (),
             }
         }
@@ -433,16 +448,22 @@ pub fn update(
         }
         Msg.Query(v) => {
             s.query = move v
-            push_filters(bus, s.query, s.method_filter, s.host_filter)
+            push_filters(bus, s.query, s.method_filter, s.host_filter, s.tag_filter)
         }
         Msg.MethodFilter(v) => {
             s.method_filter = move v
-            push_filters(bus, s.query, s.method_filter, s.host_filter)
+            push_filters(bus, s.query, s.method_filter, s.host_filter, s.tag_filter)
         }
         Msg.HostFilter(v) => {
             s.host_filter = move v
-            push_filters(bus, s.query, s.method_filter, s.host_filter)
+            push_filters(bus, s.query, s.method_filter, s.host_filter, s.tag_filter)
         }
+        Msg.TagFilter(v) => {
+            s.tag_filter = move v
+            s.tab = 0u64
+            push_filters(bus, s.query, s.method_filter, s.host_filter, s.tag_filter)
+        }
+        Msg.DetailTab(t) => s.detail_tab = t,
         Msg.ReplayMethod(v) => s.replay_method = move v,
         Msg.ReplayPath(v) => s.replay_path = move v,
         Msg.ReplayHeaders(v) => s.replay_headers = move v,

@@ -21,6 +21,7 @@ pub fn desktop_poll(
     query: str,
     method_f: str,
     host_f: str,
+    tag_f: str,
     seen_version: u64,
     force: bool,
 ) -> u64 needs { std.sys.Net } {
@@ -47,7 +48,7 @@ pub fn desktop_poll(
         bus_set_status_only(bus, status_json)
         return seen_version
     }
-    let flows_path: str = "/api/flows?limit=200&offset=0&q=${url_encode(query)}&method=${url_encode(method_f)}&host=${url_encode(host_f)}"
+    let flows_path: str = "/api/flows?limit=200&offset=0&q=${url_encode(query)}&method=${url_encode(method_f)}&host=${url_encode(host_f)}&tag=${url_encode(tag_f)}"
     let flows_r: HttpReply = api_get(admin_addr, flows_path, token)
     if !flows_r.ok() {
         bus_set_connection(bus, true, "flows refresh failed: ${reply_failure(flows_r)}")
@@ -169,6 +170,7 @@ pub fn desktop_worker(
     let query: str = ""
     let method_f: str = ""
     let host_f: str = ""
+    let tag_f: str = ""
     let seen_version: u64 = 0u64
     let force: bool = true
     let next_poll: u64 = 0u64
@@ -179,6 +181,7 @@ pub fn desktop_worker(
                     query = cmd.a.clone()
                     method_f = cmd.b.clone()
                     host_f = cmd.c.clone()
+                    tag_f = cmd.d.clone()
                     force = true
                     continue
                 }
@@ -191,7 +194,7 @@ pub fn desktop_worker(
         }
         let now: u64 = worker_now_ms()
         if force || now >= next_poll {
-            seen_version = desktop_poll(bus, admin_addr, token, query, method_f, host_f, seen_version, force)
+            seen_version = desktop_poll(bus, admin_addr, token, query, method_f, host_f, tag_f, seen_version, force)
             force = false
             next_poll = worker_now_ms() + POLL_INTERVAL_MS
             continue

@@ -903,6 +903,7 @@ priv fn h2_process_stream(
     host_hint: str,
     port_hint: u16,
     secured: bool,
+    tag: str,
 ) -> (H2Session, bool) needs {
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc
 } {
@@ -942,8 +943,10 @@ priv fn h2_process_stream(
         source: "proxy",
         request_line: "${method} ${target} HTTP/2",
         kind: "http",
+        tag: tag.clone(),
     }
-    let plan: RequestPlan = store_request_plan(ctx.store, host.clone(), method.clone(), target.clone(), false, hdrs0.clone(), !secured)
+    let plan: RequestPlan = store_request_plan(ctx.store, host.clone(), method.clone(), target.clone(), false, hdrs0.clone(), !secured, tag)
+    if flow.tag.len == 0u64 { flow.tag = plan.tag.clone() }
     if !plan.auth_ok {
         let msg: str = "proxy authentication required"
         let body: Vec<u8> = std.bytes.of_str("${msg}\n")
@@ -1385,6 +1388,7 @@ pub fn handle_h2_connection(
     host_hint: str,
     port_hint: u16,
     secured: bool,
+    tag: str,
 ) -> () needs {
     std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc
 } {
@@ -1436,10 +1440,10 @@ pub fn handle_h2_connection(
                     Option.Some { value: item } => {
                         let marker: bool = h2_connect_marker(item.headers) is Option.Some { .. }
                         if marker || !store_h2_fast_enabled(ctx.store) {
-                            let (d2, stop2) = h2_process_stream(ds, mut pending, mut ready, BUFFER_BODY_CAP, sid, move item, ctx, scheme_hint, host_hint, port_hint, secured)
+                            let (d2, stop2) = h2_process_stream(ds, mut pending, mut ready, BUFFER_BODY_CAP, sid, move item, ctx, scheme_hint, host_hint, port_hint, secured, tag)
                             continue(d2, acts, pl, h1pl, waits, stop2)
                         }
-                        let (d2, out) = h2_start_fast(ds, mut pending, mut ready, BUFFER_BODY_CAP, sid, move item, ctx, scheme_hint, host_hint, port_hint, secured, move pl, move h1pl)
+                        let (d2, out) = h2_start_fast(ds, mut pending, mut ready, BUFFER_BODY_CAP, sid, move item, ctx, scheme_hint, host_hint, port_hint, secured, tag, move pl, move h1pl)
                         match out {
                             H2StartOut.Active { active, pool: pl2, h1pool: hp2 } => {
                                 let a2: Vec<H2Active> = acts
@@ -2819,6 +2823,7 @@ priv fn h2_process_connect(
             flow.kind = "connect"
             let raw_child_fd: i32 = std.os.into_raw(move child_fd)
             let bridge: BufRead = BufRead.plain(move bridge_fd)
+            let child_tag: str = flow.tag.clone()
             let out: (H2Session, bool) = scope {
                 let mitm = fork {
                     let child_ctx: ProxyCtx = ProxyCtx {
@@ -2831,7 +2836,7 @@ priv fn h2_process_connect(
                         h2_pool: std.sync.Shared.share(ctx.h2_pool),
                     }
                     let cfd: std.os.Fd = std.os.from_raw(raw_child_fd)
-                    mitm_stream_task(BufRead.plain(move cfd), move child_ctx, host.clone(), port)
+                    mitm_stream_task(BufRead.plain(move cfd), move child_ctx, host.clone(), port, child_tag.clone())
                 }
                 let relay_out: (H2Session, bool) = h2_tunnel_relay(s1, mut pending, mut ready, cap, sid, bridge, false, ctx, mut flow)
                 let _ = mitm.join()
@@ -4748,6 +4753,7 @@ priv fn h2_start_fast(
     host_hint: str,
     port_hint: u16,
     secured: bool,
+    tag: str,
     move pool: Vec<H2PoolConn>,
     move h1pool: Vec<H1PoolConn>,
 ) -> (H2Session, H2StartOut) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots } {
@@ -4786,6 +4792,7 @@ priv fn h2_start_fast(
         source: "proxy",
         request_line: "${method} ${target} HTTP/2",
         kind: "http",
+        tag: tag.clone(),
     }
     if item.reset {
         let f: Flow = flow_clone(flow)
@@ -4802,7 +4809,8 @@ priv fn h2_start_fast(
     if item.truncated {
         return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 413u16, "request body exceeds 100 MiB HTTP/2 limit", move flow, move pool, move h1pool)
     }
-    let plan: RequestPlan = store_request_plan(ctx.store, host.clone(), method.clone(), target.clone(), false, hdrs0.clone(), !secured)
+    let plan: RequestPlan = store_request_plan(ctx.store, host.clone(), method.clone(), target.clone(), false, hdrs0.clone(), !secured, tag)
+    if flow.tag.len == 0u64 { flow.tag = plan.tag.clone() }
     if !plan.auth_ok {
         let msg: str = "proxy authentication required"
         let body: Vec<u8> = std.bytes.of_str("${msg}\n")
