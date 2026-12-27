@@ -146,6 +146,7 @@ pub struct StatusView {
     pub admin_auth: bool = false
     pub mcp_flows: u64 = 0u64
     pub tags: Vec<TagCount> = []
+    pub max_flows: u64 = 0u64
 }
 
 @derive(std.Json)

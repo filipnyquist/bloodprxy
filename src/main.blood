@@ -1,6 +1,6 @@
 namespace bloodprxy
 
-const PROXY_USAGE: str = "Usage: bloodprxy proxy [OPTIONS]\n\n  --data-dir DIR                 data directory (default .bloodprxy)\n  --proxy-addr IP:PORT           proxy listener (default 127.0.0.1:8080)\n  --admin-addr IP:PORT           admin/UI/MCP listener (default 127.0.0.1:8081)\n  --upstream-ca PEM              extra/replacement upstream trust roots\n  --clickhouse URL               enable ClickHouse export\n  --workers N                    worker count 4..64 (default 20)\n  --h1-handlers N                HTTP/1.1 handler slots per proxy worker 1..128 (default 8)\n  --proxy-auth USER:PASS[,USER:PASS...]\n                                 require Basic auth on the proxy listener; each\n                                 username tags its traffic (tags work with auth off)\n  --admin-auth USER:PASS         require Basic auth on admin/UI/MCP\n  --upstream-proxy URL           tunnel upstream traffic via an HTTP proxy (CONNECT)\n  --upstream-h2c                 negotiate HTTP/2 h2c with plain HTTP origins\n  --h3-addr IP:PORT              HTTP/3 QUIC forward-proxy listener (UDP, optional)\n  --h3-host NAME                 server name for the HTTP/3 leaf certificate (default localhost)\n  -h, --help                     show this help\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR,\n             BLOODPROXY_CLICKHOUSE_URL, BLOODPROXY_UPSTREAM_CA, BLOODPROXY_AUTH,\n             BLOODPROXY_ADMIN_AUTH, BLOODPROXY_UPSTREAM_PROXY, BLOODPROXY_H1_HANDLERS,\n             BLOODPROXY_UPSTREAM_H2C, BLOODPROXY_H3_ADDR, BLOODPROXY_H3_HOST\n"
+const PROXY_USAGE: str = "Usage: bloodprxy proxy [OPTIONS]\n\n  --data-dir DIR                 data directory (default .bloodprxy)\n  --proxy-addr IP:PORT           proxy listener (default 127.0.0.1:8080)\n  --admin-addr IP:PORT           admin/UI/MCP listener (default 127.0.0.1:8081)\n  --upstream-ca PEM              extra/replacement upstream trust roots\n  --clickhouse URL               enable ClickHouse export\n  --workers N                    worker count 4..64 (default 20)\n  --h1-handlers N                HTTP/1.1 handler slots per proxy worker 1..128 (default 8)\n  --max-flows N                  in-memory flow history cap (default 50000; 0 = unlimited)\n  --proxy-auth USER:PASS[,USER:PASS...]\n                                 require Basic auth on the proxy listener; each\n                                 username tags its traffic (tags work with auth off)\n  --admin-auth USER:PASS         require Basic auth on admin/UI/MCP\n  --upstream-proxy URL           tunnel upstream traffic via an HTTP proxy (CONNECT)\n  --upstream-h2c                 negotiate HTTP/2 h2c with plain HTTP origins\n  --h3-addr IP:PORT              HTTP/3 QUIC forward-proxy listener (UDP, optional)\n  --h3-host NAME                 server name for the HTTP/3 leaf certificate (default localhost)\n  -h, --help                     show this help\n\nEnvironment: BLOODPROXY_DATA, BLOODPROXY_PROXY_ADDR, BLOODPROXY_ADMIN_ADDR,\n             BLOODPROXY_CLICKHOUSE_URL, BLOODPROXY_UPSTREAM_CA, BLOODPROXY_AUTH,\n             BLOODPROXY_ADMIN_AUTH, BLOODPROXY_UPSTREAM_PROXY, BLOODPROXY_H1_HANDLERS,\n             BLOODPROXY_UPSTREAM_H2C, BLOODPROXY_H3_ADDR, BLOODPROXY_H3_HOST,\n             BLOODPROXY_MAX_FLOWS\n"
 
 const MCP_USAGE: str = "Usage: bloodprxy mcp-stdio [--admin-addr IP:PORT] [--admin-auth USER:PASS]\n\nEnvironment: BLOODPROXY_ADMIN_ADDR, BLOODPROXY_ADMIN_AUTH\n"
 
@@ -172,6 +172,14 @@ priv fn cli_parse_h1_handlers(label: str, raw: str) -> u64 fails { CliError } {
     n
 }
 
+priv fn cli_parse_u64(label: str, raw: str) -> u64 fails { CliError } {
+    try {
+        std.num.parse_u64(raw.trim())?
+    } catch {
+        _ => fail cli_msg("${label} must be a decimal number")
+    }
+}
+
 priv fn cli_worker(wi: u64, admin_raw: i32, proxy_raw: i32, ctx: ProxyCtx, ch_url: str, exporter_workers: u64, admin_workers: u64, h1_handlers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc, quic.Native } {
     if wi < exporter_workers {
         run_clickhouse_exporter(ctx.store, ch_url)
@@ -205,6 +213,11 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
     let h1_handlers: u64 = match h1_env {
         Option.Some { value: raw } => cli_parse_h1_handlers("BLOODPROXY_H1_HANDLERS", raw.clone())?,
         Option.None => H1_HANDLERS_DEFAULT,
+    }
+    let max_flows_env: Option<str> = std.sys.Env.var_non_empty("BLOODPROXY_MAX_FLOWS")
+    let max_flows: u64 = match max_flows_env {
+        Option.Some { value: raw } => cli_parse_u64("BLOODPROXY_MAX_FLOWS", raw.clone())?,
+        Option.None => MAX_FLOWS_DEFAULT,
     }
     let workers: u64 = WORKERS_DEFAULT
     let i: u64 = 1u64
@@ -249,6 +262,9 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
             i += 1u64
         } else if flag == "--h1-handlers" && i + 1u64 < args.len() {
             h1_handlers = cli_parse_h1_handlers("--h1-handlers", args[i + 1u64].clone())?
+            i += 2u64
+        } else if flag == "--max-flows" && i + 1u64 < args.len() {
+            max_flows = cli_parse_u64("--max-flows", args[i + 1u64].clone())?
             i += 2u64
         } else if flag == "--workers" && i + 1u64 < args.len() {
             let n: u64 = try {
@@ -312,7 +328,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
         cli_write("ClickHouse export: disabled (set BLOODPROXY_CLICKHOUSE_URL or --clickhouse)\n")?
     }
     let ch_note: str = if ch_url.len() > 0u64 { " (1 exporter)" } else { "" }
-    cli_write("workers: admin=${admin_workers} proxy=${proxy_workers} h1-handlers=${h1_handlers}${ch_note}\n")?
+    cli_write("workers: admin=${admin_workers} proxy=${proxy_workers} h1-handlers=${h1_handlers} max-flows=${max_flows}${ch_note}\n")?
     let started: u64 = now_ms()
     if upstream_proxy.len > 0u64 {
         cli_write("Upstream proxy: ${redact_url_credentials(upstream_proxy)}\n")?
@@ -324,6 +340,7 @@ priv fn cli_run_proxy(args: Vec<str>, cfg: Config) -> u8 needs { std.sys.Clock, 
         cli_write("HTTP/3 QUIC proxy: udp://${h3_addr} (server name '${h3_host}')\n")?
     }
     let store: std.sync.Shared<std.sync.Mutex<FlowStore>> = store_new(proxy_addr.clone(), admin_addr.clone(), data_dir.clone(), log_path.clone(), started)
+    store_set_max_flows(store, max_flows)
     store_set_auth(store, proxy_auth.clone(), admin_auth.clone())
     let _restored: u64 = store_load_flow_log(store, log_path.clone())
     let state_path: str = std.path.join(data_dir, "state.json")

@@ -877,6 +877,8 @@ priv fn draw_server(s: AppState, mut v: ui.View<Msg>) {
                     kv_row(mut v, "k_up", "Upstream proxy", st.upstream_proxy.clone(), COL_MUTED)
                     let auth_s: str = if st.proxy_auth { "proxy=enabled · admin=${st.admin_auth}" } else { "proxy=open (username tags) · admin=${st.admin_auth}" }
                     kv_row(mut v, "k_auth", "Auth", auth_s, COL_MUTED)
+                    let hist_cap: str = if st.max_flows == 0u64 { "unlimited" } else { "${st.max_flows} retained flows" }
+                    kv_row(mut v, "k_cap", "History cap", hist_cap, COL_MUTED)
                     kv_row(mut v, "k_ver", "Store version", "${st.version}", COL_FAINT)
                     v.text_box("tags_title", "AGENT TAGS", .Fill, .Hug, text_style(mut v, COL_FAINT, 9.5, ui.FACE_BOLD))
                     v.text_box("tags_hint", "Use http://username:password@proxy — the Basic-auth username is stored as the flow tag.", .Fill, .Hug, text_style(mut v, COL_MUTED, 10.0, ui.FACE_REGULAR))

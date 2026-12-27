@@ -40,11 +40,11 @@ blood build bloodprxy.main -o /tmp/bloodprxy
 # --upstream-ca FILE --clickhouse 'clickhouse://user:pass@host:9000/db'
 # --upstream-proxy 'http://user:pass@host:3128'
 # --proxy-auth 'user:pass,agent-name:pass' --admin-auth admin:secret
-# --workers 20 --h1-handlers 8 --upstream-h2c
+# --workers 20 --h1-handlers 8 --max-flows 50000 --upstream-h2c
 # --h3-addr 127.0.0.1:8443 --h3-host localhost
 ```
 
-The CA is created automatically in the data directory; use the UI or `/ca.pem` to trust it. `--workers` accepts 4–64 (default 20); `--h1-handlers` accepts 1–128 per proxy worker (default 8). Run `bloodprxy proxy --help` for every option.
+The CA is created automatically in the data directory; use the UI or `/ca.pem` to trust it. `--workers` accepts 4–64 (default 20); `--h1-handlers` accepts 1–128 per proxy worker (default 8); `--max-flows` caps retained in-memory history (default 50,000; `0` = unlimited). Run `bloodprxy proxy --help` for every option.
 
 ```sh
 # HTTP through the proxy
@@ -68,7 +68,7 @@ BLOODPROXY_ADMIN_ADDR=127.0.0.1:8081 /tmp/bloodprxy mcp-stdio
 
 `http://username:password@proxy` tags each flow with `username` (shown in the UI, filters, MCP results, HAR/JSONL, and ClickHouse). With `--proxy-auth` / `BLOODPROXY_AUTH` set, pass one `USER:PASS` or a comma-separated list (`"claude-code:secret, codex:other"`); only listed identities are accepted. With proxy auth off, any Basic credentials are accepted and still tag traffic. Passwords are never stored on flows.
 
-Environment variables: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_ADMIN_ADDR`, `BLOODPROXY_CLICKHOUSE_URL`, `BLOODPROXY_UPSTREAM_CA`, `BLOODPROXY_AUTH`, `BLOODPROXY_ADMIN_AUTH`, `BLOODPROXY_UPSTREAM_PROXY`, `BLOODPROXY_H1_HANDLERS`, `BLOODPROXY_UPSTREAM_H2C`, `BLOODPROXY_H3_ADDR`, `BLOODPROXY_H3_HOST`.
+Environment variables: `BLOODPROXY_DATA`, `BLOODPROXY_PROXY_ADDR`, `BLOODPROXY_ADMIN_ADDR`, `BLOODPROXY_CLICKHOUSE_URL`, `BLOODPROXY_UPSTREAM_CA`, `BLOODPROXY_AUTH`, `BLOODPROXY_ADMIN_AUTH`, `BLOODPROXY_UPSTREAM_PROXY`, `BLOODPROXY_H1_HANDLERS`, `BLOODPROXY_UPSTREAM_H2C`, `BLOODPROXY_H3_ADDR`, `BLOODPROXY_H3_HOST`, `BLOODPROXY_MAX_FLOWS`.
 
 The optional desktop addon builds from `desktop/` and connects only to the admin API:
 
@@ -108,7 +108,7 @@ blood build bloodprxy.desktop.main -o /tmp/bloodprxy-desktop
 
 - **TLS:** TLS 1.3 only (no TLS 1.2, client certs, resumption, or OCSP/CRL); use TLS passthrough patterns for TLS-1.2-only or pinned targets.
 - **HTTP/2 / HTTP/3:** response body-rewrite rules and WebSocket/upgrade fallback paths use sequential HTTP/1.1 upstreams; HTTP/3 is a single-threaded reactor with HTTP/1.1 upstreams and no `CONNECT`/WebSocket/MASQUE yet. CONNECT is TLS-MITMed unless a passthrough pattern matches.
-- **Storage:** session history stays in memory until cleared/restarted and is also appended to `flows.jsonl` with a batched writer (startup restores the last 2,000 lines); long high-throughput runs still grow RSS (see [`docs/benchmarks.md`](docs/benchmarks.md)).
+- **Storage:** recent history stays in memory up to `--max-flows` (default 50,000; oldest exported rows are evicted first when ClickHouse export is enabled, unexported rows are retained for retry; set `0` to disable the cap). Flows are also appended to `flows.jsonl` with a batched writer; startup restores the last 2,000 lines (or fewer when the cap is smaller). `flows.jsonl` itself is append-only until cleared.
 - **Interception/UI:** WebSocket interception is per-frame, not reassembled messages; admin binds loopback by default; Basic auth is plain HTTP on loopback or behind a TLS reverse proxy; the desktop addon polls the admin API and needs the Blood UI native toolchain.
 - **Secrets/FFI:** `<data-dir>/ca.key` is mode `0600` and never printed; `ca init` refuses to overwrite. No custom FFI symbols (`ffi: Ffi {}` permits `std.os.Libc` for the H2 CONNECT socketpair bridge); captured HTML is shown escaped.
 

@@ -1,6 +1,11 @@
 /// Captured traffic model, shared capture store, rules, and interactive interception state.
 namespace bloodprxy
 
+priv fn history_trim_slack(cap: u64) -> u64 {
+    let s: u64 = cap / 2u64
+    if s < 256u64 { 256u64 } else { s }
+}
+
 @derive(std.Json, Eq, Show)
 pub struct Flow {
     pub id: u64 = 0u64
@@ -244,6 +249,7 @@ pub struct FlowStore {
     pub leaf_cache: Vec<CachedLeaf> = []
     pub log_pending: Vec<str> = []
     pub log_flushing: bool = false
+    pub max_flows: u64 = MAX_FLOWS_DEFAULT
 }
 
 pub struct CachedLeaf {
@@ -431,6 +437,8 @@ pub fn store_stats_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
         out.push_str("{\"flows\":")
         out.push_u64(st.flows.len())
+        out.push_str(",\"max_flows\":")
+        out.push_u64(st.max_flows)
         out.push_str(",\"version\":")
         out.push_u64(st.version)
         out.push_str(",\"proxy_addr\":")
@@ -741,6 +749,29 @@ pub fn store_request_plan(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: s
     })
 }
 
+priv fn store_trim_flows_locked(mut st: FlowStore) {
+    let cap: u64 = st.max_flows
+    if cap == 0u64 { return }
+    let limit: u64 = cap + history_trim_slack(cap)
+    if st.flows.len() <= limit { return }
+    if st.clickhouse_status == "disabled" {
+        let drop_count: u64 = st.flows.len() - cap
+        let cutoff: u64 = st.flows[drop_count - 1u64].id
+        st.flows.retain(|f: Flow| -> bool { f.id > cutoff })
+        return
+    }
+    let evictable: u64 = 0u64
+    while evictable < st.flows.len() && st.flows[evictable].id <= st.last_exported_id {
+        evictable += 1u64
+    }
+    if evictable < history_trim_slack(cap) { return }
+    let want_drop: u64 = st.flows.len() - cap
+    let drop_count: u64 = if want_drop < evictable { want_drop } else { evictable }
+    if drop_count == 0u64 { return }
+    let cutoff: u64 = st.flows[drop_count - 1u64].id
+    st.flows.retain(|f: Flow| -> bool { f.id > cutoff })
+}
+
 pub fn store_record_flow_owned(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, move flow: Flow) -> Option<u64> {
     std.sync.Shared.with_mutex<FlowStore, Option<u64>>(s, |mut st: FlowStore| -> Option<u64> {
         let f: Flow = move flow
@@ -755,6 +786,7 @@ pub fn store_record_flow_owned(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, mo
         st.next_flow_id = id + 1u64
         f.id = id
         st.flows.push(move f)
+        store_trim_flows_locked(mut st)
         st.version += 1u64
         Option.Some { value: id }
     })
@@ -774,6 +806,7 @@ pub fn store_record_flow(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, flow: Fl
         let f: Flow = flow_clone(flow)
         f.id = id
         st.flows.push(move f)
+        store_trim_flows_locked(mut st)
         st.version += 1u64
         Option.Some { value: id }
     })
@@ -1138,8 +1171,9 @@ pub fn store_load_flow_log(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, path: 
     }
     let total: u64 = restored.len()
     if total == 0u64 { return 0u64 }
-    let start: u64 = if total > 2_000u64 { total - 2_000u64 } else { 0u64 }
     std.sync.Shared.with_mutex<FlowStore, u64>(s, |mut st: FlowStore| -> u64 {
+        let restore_cap: u64 = if st.max_flows > 0u64 && st.max_flows < 2_000u64 { st.max_flows } else { 2_000u64 }
+        let start: u64 = if total > restore_cap { total - restore_cap } else { 0u64 }
         let max_id: u64 = 0u64
         let i: u64 = start
         while i < total {
@@ -1318,6 +1352,12 @@ pub fn store_export_har(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> str {
     })
 }
 
+
+pub fn store_set_max_flows(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, max_flows: u64) {
+    std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {
+        st.max_flows = max_flows
+    })
+}
 
 pub fn store_set_auth(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, proxy: str, admin: str) {
     std.sync.Shared.with_mutex<FlowStore, ()>(s, |mut st: FlowStore| {

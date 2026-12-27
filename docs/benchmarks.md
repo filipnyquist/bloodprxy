@@ -120,11 +120,16 @@ the complete body.
 ### Memory and history retention
 
 - Idle proxy (`--workers 20`): ~18 MB RSS and ~149 threads.
-- After a 2 s c32 H1 run (558,662 measured requests, plus warmup; 666,416 flows stored):
-  ~591 MB RSS and a 503 MB `flows.jsonl` on tmpfs.
-- Flows are retained in the in-memory `FlowStore` for the life of the process while every flow is
-  also appended to `flows.jsonl`; startup restores only the last 2,000 lines. The unbounded
-  in-memory session history is the main remaining resource-growth finding from this pass.
+- Before the history cap: after a 2 s c32 H1 run (558,662 measured requests, plus warmup;
+  666,416 flows stored), ~591 MB RSS and a 503 MB `flows.jsonl` on tmpfs.
+- With the default `--max-flows 50000` cap, a 1.5 s c32 run stored 402,875 measured requests in
+  the JSONL log while retaining 50,102 flows in memory: ~106 MB RSS at 269k RPS (p99 298 µs),
+  versus ~507 MB RSS at 274k RPS (p99 314 µs) with `--max-flows 0` on the same host. History is
+  trimmed in proportional batches (half the cap, minimum 256 rows) so eviction adds about 2%
+  throughput overhead instead of the ~25% seen with small frequent trims.
+- Every flow is still appended to `flows.jsonl`; startup restores only the last 2,000 lines (or
+  fewer when `--max-flows` is smaller). Remaining resource growth is the append-only log file and
+  any ClickHouse export backlog while the exporter is unavailable.
 
 ## Findings and remaining work
 
@@ -141,10 +146,14 @@ the complete body.
 4. **H3 is a single-threaded reactor** with whole-response buffering (up to 100 MiB), so 1 MiB
    responses cost ~2.5 ms and sequential throughput is ~14k RPS for small replies. Concurrent H3
    clients serialize behind the reactor.
-5. **Flow history memory is unbounded.** The JSONL log was batched after this pass: concurrent
-   finish calls now enqueue into the flow store and one flush owner coalesces pending lines into a
-   single open/write/close per batch while other workers continue handling traffic, and the first
-   store lock combines enqueue + claim. A post-change sanity run on the same host sustained
+5. **Flow history growth is now bounded by default.** The JSONL log is batched: concurrent
+   finish calls enqueue into the flow store and one flush owner coalesces pending lines into a
+   single open/write/close per batch while other workers continue handling traffic. The flow store
+   trims history in batches of up to half the cap (minimum 256 rows) down to `--max-flows`
+   (default 50,000) when ClickHouse export is disabled; when export is enabled it keeps
+   unexported rows (`id > last_exported_id`) and evicts only rows already committed to ClickHouse,
+   so down exporters do not lose rows. A post-batching sanity run on the same host sustained
    271–278k RPS at c32 and 288–296k RPS at c64 (within the run-to-run noise of the earlier
-   277k/298k table) while removing one open/write/close per flow. A bounded in-memory ring around
-   the history (coordinated with the ClickHouse export cursor) is the next resource-growth fix.
+   277k/298k table) while removing one open/write/close per flow. Remaining growth is the
+   append-only `flows.jsonl` file itself and any ClickHouse backlog while the exporter is
+   unavailable.

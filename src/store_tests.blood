@@ -275,6 +275,38 @@ test "capture scope and TLS passthrough match host boundaries and wildcards" {
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
 
+test "flow history trims old flows at the configured cap and protects unexported ClickHouse rows" {
+    let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/ca", "/tmp/ca/flows.jsonl", 1u64)
+    store_set_max_flows(store, 16u64)
+    for i in 0..2100u64 {
+        let _ = store_record_flow_owned(store, Flow { method: "GET", host: "h.test", path: "/x", started_ms: i })
+    }
+    let len_after_first: u64 = store_stats_json(store).len()
+    // Trim runs once at cap + slack (2064 flows): oldest rows are evicted.
+    assert store_flow_clone(store, 1u64) is Option.None
+    assert store_flow_clone(store, 2100u64) is Option.Some { .. }
+    assert store_flows_json(store, "", "", "", 1u64, 0u64).contains("\"total\":44")
+    let _ = len_after_first
+    let store2 = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/ca", "/tmp/ca/flows.jsonl", 1u64)
+    store_set_max_flows(store2, 16u64)
+    store_clickhouse_status(store2, "connecting")
+    for i in 0..2100u64 {
+        let _ = store_record_flow_owned(store2, Flow { method: "GET", host: "ch.test", path: "/x", started_ms: i })
+    }
+    // No rows exported yet: unexported history is kept despite exceeding the cap.
+    assert store_flow_clone(store2, 1u64) is Option.Some { .. }
+    assert store_flows_json(store2, "", "", "", 1u64, 0u64).contains("\"total\":2100")
+    store_set_clickhouse_status(store2, "connected", 2050u64, 2050u64)
+    let _ = store_record_flow_owned(store2, Flow { method: "GET", host: "ch.test", path: "/x", started_ms: 9999u64 })
+    // Exported rows are now evictable, but the 51 newer unexported rows stay.
+    assert store_flow_clone(store2, 2050u64) is Option.None
+    assert store_flow_clone(store2, 2051u64) is Option.Some { .. }
+    assert store_flow_clone(store2, 2101u64) is Option.Some { .. }
+    assert store_flows_json(store2, "", "", "", 1u64, 0u64).contains("\"total\":51")
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store2)
+}
+
 test "request plan merges auth, fast-path flag, interception, and rules" {
     let store = store_new("", "", "", "", 1u64)
     let hdr_ok: str = "Proxy-Authorization: Basic ${auth_token("user:pass")}\r\n"

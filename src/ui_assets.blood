@@ -1167,6 +1167,7 @@ async function renderSettings(view, top) {
       el('div', {}, el('h2', {}, 'bloodprxy'), el('p', { class: 'sub' }, 'Request-catching HTTP(S)/HTTP2/HTTP3 proxy with ClickHouse export, web console, MCP, and a native desktop addon.'))),
     kv('Proxy listener', proxy), kv('Admin / UI / MCP', 'http://' + (s.admin_addr || '127.0.0.1:8081')), kv('CA directory', s.ca_dir),
     kv('Flow log', s.log_path), kv('ClickHouse export', s.clickhouse + (s.export_rows ? ' · ' + s.export_rows + ' rows' : '')), kv('Flows captured', s.flows),
+    kv('In-memory history cap', s.max_flows ? s.max_flows + ' flows' : 'unlimited'),
     kv('Proxy auth', s.proxy_auth ? 'enabled (HTTP Basic identity list)' : 'disabled (Basic usernames still tag flows)'), kv('Admin auth', s.admin_auth ? 'enabled (HTTP Basic)' : 'disabled'),
     kv('Upstream proxy', s.upstream_proxy || 'none'));
   const ca = el('div', { class: 'panel pad' },
