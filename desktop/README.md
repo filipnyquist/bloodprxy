@@ -36,7 +36,7 @@ Tools 16.3+; Windows is experimental.
 - **Intercept:** enable/disable interception and request/response/WebSocket pause flags; inspect
   pending items, edit headers/body inline (use `\n` for newlines), edit WebSocket payloads as text
   or base64, reset drafts, and forward (applying edits when changed) or drop them.
-- **Rules:** list, edit all fields, enable/disable, delete, and create block/status/header/body rewrite rules.
+- **Rules:** list, edit all fields (including agent-tag matches), enable/disable, delete, and create block/status/header/body rewrite rules.
 - **Server:** live status metrics, admin/CA/log paths, ClickHouse state, agent tag counts, capture
   scope, and TLS passthrough patterns.
 

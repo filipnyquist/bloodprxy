@@ -1132,7 +1132,7 @@ priv fn h2_process_stream(
                             flow.resp_headers = resp_head.headers.clone()
                             flow.resp_content_type = header_lookup(resp_head.headers, "content-type") ?? ""
                             let is_sse: bool = headers_contain_type(resp_head.headers, "text/event-stream")
-                            let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
+                            let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target, flow.tag.clone())
                             let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
                             let body_rules: bool = rules_need_body(resp_rules.clone())
                             if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules {
@@ -2186,7 +2186,7 @@ priv fn h2_up_stream(
 } {
     let p: H2UpState = prefix
     if apply_response_rules && p.headers_received && p.status >= 200u16 {
-        let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", flow.host.clone(), flow.method.clone(), flow.path.clone())
+        let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", flow.host.clone(), flow.method.clone(), flow.path.clone(), flow.tag.clone())
         if resp_rules.len() > 0u64 {
             let out: RuleOutcome = apply_rules(resp_rules, p.headers.clone(), "", p.status)
             if out.blocked {
@@ -2480,7 +2480,7 @@ priv fn h2_process_upstream(
         finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
-    let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
+    let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target, flow.tag.clone())
     let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
     let body_rules: bool = rules_need_body(resp_rules.clone())
     if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules {
@@ -3770,7 +3770,7 @@ priv fn h2_active_step(
                     RespRead.Ok { head: rh, raw: resp_raw } => {
                         let rstatus: u16 = rh.status
                         let rheaders: str = rh.headers.clone()
-                        let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", flow.host.clone(), flow.method.clone(), flow.path.clone())
+                        let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", flow.host.clone(), flow.method.clone(), flow.path.clone(), flow.tag.clone())
                         if resp_rules.len() > 0u64 {
                             let out: RuleOutcome = apply_rules(resp_rules, rh.headers.clone(), "", rh.status)
                             if out.blocked {
@@ -4307,7 +4307,8 @@ priv fn h2_pool_step_event(
                                 let r_host: str = streams[idx].flow.host.clone()
                                 let r_method: str = streams[idx].flow.method.clone()
                                 let r_path: str = streams[idx].flow.path.clone()
-                                let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", r_host, r_method, r_path)
+                                let r_tag: str = streams[idx].flow.tag.clone()
+                                let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", r_host, r_method, r_path, r_tag)
                                 if resp_rules.len() > 0u64 {
                                     let out: RuleOutcome = apply_rules(resp_rules, htxt.clone(), "", status)
                                     if out.blocked {

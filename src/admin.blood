@@ -302,7 +302,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                     let r: RuleArgs = std.json.decode<RuleArgs>(body_text) ?? RuleArgs {}
                     let rule: Rule = Rule {
                         name: r.name, enabled: r.enabled, phase: r.phase, match_host: r.match_host,
-                        match_method: r.match_method, match_path: r.match_path, action: r.action,
+                        match_method: r.match_method, match_path: r.match_path, match_tag: r.match_tag, action: r.action,
                         header_name: r.header_name, header_value: r.header_value, find: r.find,
                         replace: r.replace, status: r.status,
                     }
@@ -369,7 +369,7 @@ pub fn handle_admin(move client: BufRead, ctx: ProxyCtx) needs { std.sys.Clock, 
                     let rule: Rule = Rule {
                         id: id, name: r.name, enabled: r.enabled, phase: r.phase,
                         match_host: r.match_host, match_method: r.match_method,
-                        match_path: r.match_path, action: r.action,
+                        match_path: r.match_path, match_tag: r.match_tag, action: r.action,
                         header_name: r.header_name, header_value: r.header_value,
                         find: r.find, replace: r.replace, status: r.status,
                     }

@@ -41,6 +41,7 @@ pub struct AppState {
     pub rule_match_host: str = "",
     pub rule_match_method: str = "",
     pub rule_match_path: str = "",
+    pub rule_match_tag: str = "",
     pub rule_header_name: str = "",
     pub rule_header_value: str = "",
     pub rule_find: str = "",
@@ -83,6 +84,7 @@ pub enum Msg {
     RuleMatchHost(str),
     RuleMatchMethod(str),
     RuleMatchPath(str),
+    RuleMatchTag(str),
     RuleHeaderName(str),
     RuleHeaderValue(str),
     RuleFind(str),
@@ -508,6 +510,7 @@ pub fn update(
         Msg.RuleMatchHost(v) => s.rule_match_host = move v,
         Msg.RuleMatchMethod(v) => s.rule_match_method = move v,
         Msg.RuleMatchPath(v) => s.rule_match_path = move v,
+        Msg.RuleMatchTag(v) => s.rule_match_tag = move v,
         Msg.RuleHeaderName(v) => s.rule_header_name = move v,
         Msg.RuleHeaderValue(v) => s.rule_header_value = move v,
         Msg.RuleFind(v) => s.rule_find = move v,
@@ -536,6 +539,7 @@ pub fn update(
                 match_host: s.rule_match_host.clone(),
                 match_method: s.rule_match_method.clone(),
                 match_path: s.rule_match_path.clone(),
+                match_tag: s.rule_match_tag.clone(),
                 header_name: s.rule_header_name.clone(),
                 header_value: s.rule_header_value.clone(),
                 find: s.rule_find.clone(),
@@ -570,6 +574,7 @@ pub fn update(
                     s.rule_match_host = r.match_host.clone()
                     s.rule_match_method = r.match_method.clone()
                     s.rule_match_path = r.match_path.clone()
+                    s.rule_match_tag = r.match_tag.clone()
                     s.rule_header_name = r.header_name.clone()
                     s.rule_header_value = r.header_value.clone()
                     s.rule_find = r.find.clone()
@@ -636,6 +641,7 @@ priv fn reset_rule_form(mut s: AppState) {
     s.rule_match_host = ""
     s.rule_match_method = ""
     s.rule_match_path = ""
+    s.rule_match_tag = ""
     s.rule_header_name = ""
     s.rule_header_value = ""
     s.rule_find = ""
@@ -651,6 +657,7 @@ priv fn rule_payload(r: RuleView, enabled: bool) -> RulePayload {
         match_host: r.match_host.clone(),
         match_method: r.match_method.clone(),
         match_path: r.match_path.clone(),
+        match_tag: r.match_tag.clone(),
         header_name: r.header_name.clone(),
         header_value: r.header_value.clone(),
         find: r.find.clone(),

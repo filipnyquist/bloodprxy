@@ -754,6 +754,7 @@ priv fn rule_match_text(r: RuleView) -> str {
     if r.match_host.len > 0u64 { parts.push("host~${r.match_host}") }
     if r.match_method.len > 0u64 { parts.push("method=${r.match_method}") }
     if r.match_path.len > 0u64 { parts.push("path~${r.match_path}") }
+    if r.match_tag.len > 0u64 { parts.push("tag~${r.match_tag}") }
     if parts.len() == 0u64 { return "all traffic" }
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     for i in 0..parts.len() {
@@ -805,6 +806,7 @@ priv fn draw_rule_form(s: AppState, mut v: ui.View<Msg>) {
             labeled_input(mut v, "r_mm", "Method", s.rule_match_method.clone(), .Fixed { pt: 88.0 }, false, |move x| Msg.RuleMatchMethod(x))
         }
         labeled_input(mut v, "r_mp", "Path contains", s.rule_match_path.clone(), .Fill, false, |move x| Msg.RuleMatchPath(x))
+        labeled_input(mut v, "r_mtag", "Agent tag contains", s.rule_match_tag.clone(), .Fill, false, |move x| Msg.RuleMatchTag(x))
         if s.rule_action == "set_header" || s.rule_action == "remove_header" {
             labeled_input(mut v, "r_hn", "Header name", s.rule_header_name.clone(), .Fill, false, |move x| Msg.RuleHeaderName(x))
             if s.rule_action == "set_header" {

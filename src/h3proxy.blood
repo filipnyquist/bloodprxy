@@ -161,7 +161,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
     let mut_body: Vec<u8> = body
     let body_text0: str = std.text.from_utf8_lossy(mut_body.view_of())
     let mut_body_text: str = body_text0
-    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host.clone(), method.clone(), target.clone())
+    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host.clone(), method.clone(), target.clone(), flow.tag.clone())
     if req_rules.len() > 0u64 {
         let rout: RuleOutcome = apply_rules(req_rules, mut_hdrs.clone(), mut_body_text.clone(), 0u16)
         if rout.blocked {
@@ -285,7 +285,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
                     let mut_status: u16 = resp_head.status
                     let mut_headers: str = resp_head.headers.clone()
                     let mut_resp_body: Vec<u8> = resp_body
-                    let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host.clone(), method.clone(), target.clone())
+                    let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host.clone(), method.clone(), target.clone(), flow.tag.clone())
                     if resp_rules.len() > 0u64 {
                         let rtext: str = std.text.from_utf8_lossy(mut_resp_body.view_of())
                         let rout: RuleOutcome = apply_rules(resp_rules, mut_headers.clone(), rtext, mut_status)

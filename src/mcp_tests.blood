@@ -17,10 +17,10 @@ test "MCP dispatch answers initialize, tools, rules, and errors" {
         assert tools.body.contains("\"name\":\"intercept_toggle\"") && tools.body.contains("\"name\":\"flows_clear\"") && tools.body.contains("\"name\":\"har_export\"") && tools.body.contains("\"name\":\"rules_update\"")
         let note: McpReply = mcp_dispatch(ctx, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
         assert !note.has_response && note.status == 202u16
-        let create: McpReply = mcp_dispatch(ctx, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"rules_create\",\"arguments\":{\"name\":\"mcp block\",\"phase\":\"request\",\"action\":\"block\",\"match_path\":\"/blocked\",\"status\":451}}}")
+        let create: McpReply = mcp_dispatch(ctx, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"rules_create\",\"arguments\":{\"name\":\"mcp block\",\"phase\":\"request\",\"action\":\"block\",\"match_path\":\"/blocked\",\"match_tag\":\"claude-code\",\"status\":451}}}")
         assert create.body.contains("\\\"ok\\\":true") || create.body.contains("\"ok\":true")
         let rules: McpReply = mcp_dispatch(ctx, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"rules_list\",\"arguments\":{}}}")
-        assert rules.body.contains("mcp block")
+        assert rules.body.contains("mcp block") && rules.body.contains("claude-code")
         let upd: McpReply = mcp_dispatch(ctx, "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"rules_update\",\"arguments\":{\"id\":1,\"name\":\"mcp block updated\",\"phase\":\"request\",\"action\":\"block\",\"match_path\":\"/blocked2\",\"status\":403,\"enabled\":false}}}")
         assert upd.body.contains("\"ok\":true") || upd.body.contains("\"ok\\\":true")
         let rjson: str = store_rules_json(ctx.store)

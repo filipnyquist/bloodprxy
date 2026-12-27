@@ -142,6 +142,8 @@ pub struct Rule {
     pub match_host: str = ""
     pub match_method: str = ""
     pub match_path: str = ""
+    /// Match the agent/tool Basic-auth username tag (case-insensitive substring).
+    pub match_tag: str = ""
     /// block, set_header, remove_header, replace_body, find_replace_body, set_status
     pub action: str = "block"
     pub header_name: str = ""
@@ -160,6 +162,7 @@ pub fn rule_clone(r: Rule) -> Rule {
         match_host: r.match_host.clone(),
         match_method: r.match_method.clone(),
         match_path: r.match_path.clone(),
+        match_tag: r.match_tag.clone(),
         action: r.action.clone(),
         header_name: r.header_name.clone(),
         header_value: r.header_value.clone(),
@@ -693,7 +696,7 @@ pub fn store_delete_rule(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, id: u64)
     })
 }
 
-pub fn store_rules_clone(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, phase: str, host: str, method: str, path: str) -> Vec<Rule> {
+pub fn store_rules_clone(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, phase: str, host: str, method: str, path: str, tag: str) -> Vec<Rule> {
     std.sync.Shared.with_mutex<FlowStore, Vec<Rule>>(s, |mut st: FlowStore| -> Vec<Rule> {
         let out: Vec<Rule> = []
         for r in st.rules {
@@ -701,6 +704,7 @@ pub fn store_rules_clone(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, phase: s
             if r.match_host.len > 0u64 && !lower_contains(host, r.match_host) { continue }
             if r.match_method.len > 0u64 && !lower_contains(method, r.match_method) { continue }
             if r.match_path.len > 0u64 && !lower_contains(path, r.match_path) { continue }
+            if r.match_tag.len > 0u64 && !lower_contains(tag, r.match_tag) { continue }
             out.push(rule_clone(r))
         }
         out
@@ -745,6 +749,7 @@ pub fn store_request_plan(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: s
             if r.match_host.len > 0u64 && !lower_contains(host, r.match_host) { continue }
             if r.match_method.len > 0u64 && !lower_contains(method, r.match_method) { continue }
             if r.match_path.len > 0u64 && !lower_contains(path, r.match_path) { continue }
+            if r.match_tag.len > 0u64 && !lower_contains(auth_tag, r.match_tag) { continue }
             out.push(rule_clone(r))
         }
         RequestPlan { auth_ok: true, fast: fast, intercept_req: st.intercept.enabled && st.intercept.pause_requests, rules: out, tag: auth_tag }

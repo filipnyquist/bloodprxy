@@ -68,8 +68,8 @@ test "rules apply block header and body rewrites and store round-trips" {
     let id: u64 = store_add_rule(store, Rule { name: "r", action: "block" })
     assert id == 1u64
     assert store_rules_json(store).contains("\"name\":\"r\"")
-    assert store_rules_clone(store, "request", "example.test", "GET", "/").len() == 1u64
-    assert store_rules_clone(store, "response", "example.test", "GET", "/").len() == 0u64
+    assert store_rules_clone(store, "request", "example.test", "GET", "/", "").len() == 1u64
+    assert store_rules_clone(store, "response", "example.test", "GET", "/", "").len() == 0u64
     assert store_delete_rule(store, id)
     assert !store_delete_rule(store, id)
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
@@ -306,6 +306,24 @@ test "flow history trims old flows at the configured cap and protects unexported
     assert store_flows_json(store2, "", "", "", 1u64, 0u64).contains("\"total\":51")
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
     let _ = std.sync.Shared.release_mutex<FlowStore>(store2)
+}
+
+test "rules can match agent tags for request plans and response selection" {
+    let store = store_new("", "", "", "", 1u64)
+    let _r1: u64 = store_add_rule(store, Rule { name: "claude header", phase: "request", action: "set_header", match_tag: "claude-code", header_name: "X-Agent-Hint", header_value: "claude" })
+    let _r2: u64 = store_add_rule(store, Rule { name: "codex resp", phase: "response", action: "set_header", match_tag: "codex", header_name: "X-Resp", header_value: "codex" })
+    let claude_hdr: str = "Proxy-Authorization: Basic ${auth_token("claude-code:secret")}\r\n"
+    let codex_hdr: str = "Proxy-Authorization: Basic ${auth_token("codex:other")}\r\n"
+    let p_claude: RequestPlan = store_request_plan(store, "h.test", "GET", "/x", false, claude_hdr.clone(), true, "")
+    let p_codex: RequestPlan = store_request_plan(store, "h.test", "GET", "/x", false, codex_hdr.clone(), true, "")
+    assert p_claude.rules.len() == 1u64 && p_claude.rules[0u64].name == "claude header" && p_claude.tag == "claude-code"
+    assert p_codex.rules.len() == 0u64 && p_codex.tag == "codex"
+    assert store_rules_clone(store, "request", "h.test", "GET", "/x", "claude-code").len() == 1u64
+    assert store_rules_clone(store, "request", "h.test", "GET", "/x", "codex").len() == 0u64
+    assert store_rules_clone(store, "response", "h.test", "GET", "/x", "codex").len() == 1u64
+    assert store_rules_clone(store, "response", "h.test", "GET", "/x", "claude-code").len() == 0u64
+    assert store_rules_json(store).contains("\"match_tag\":\"claude-code\"")
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
 
 test "request plan merges auth, fast-path flag, interception, and rules" {

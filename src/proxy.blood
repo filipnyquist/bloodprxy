@@ -427,7 +427,7 @@ priv fn respond_buffered(
     target: str,
 ) -> Flow needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     let f: Flow = flow_clone(flow)
-    let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
+    let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target, f.tag.clone())
     let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
     let (up2, rb) = read_full_body(upstream, resp_head.framing, BUFFER_BODY_CAP)
     up2.close()
@@ -697,7 +697,7 @@ pub fn exchange_http(
     }
     let hdrs0: str = headers.clone()
     let body_text0: str = std.text.from_utf8_lossy(body_bytes.view_of())
-    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host, method, target)
+    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host, method, target, flow.tag.clone())
     let intercept_req: bool = store_intercept_enabled(ctx.store, "request")
     let hdrs: str = hdrs0
     let body: Vec<u8> = body_bytes
@@ -816,7 +816,7 @@ pub fn exchange_http(
                                     }
                                 }
                             } else {
-                                let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
+                                let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target, flow.tag.clone())
                                 let intercept_resp: bool = store_intercept_enabled(ctx.store, "response")
                                 let body_rules: bool = rules_need_body(resp_rules.clone())
                                 if (resp_rules.len() > 0u64 || intercept_resp) && !body_rules {
