@@ -1,0 +1,194 @@
+/// Local keep-alive HTTP/1.1 benchmark origin. Serves fixed-size responses with Content-Length.
+namespace bloodprxy.bench
+
+priv fn origin_chunk(body_bytes: u64) -> Vec<u8> {
+    let size: u64 = if body_bytes > 65_536u64 { 65_536u64 } else { body_bytes }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(size)
+    let i: u64 = 0u64
+    while i < size {
+        b.push_byte(97u8)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn origin_write_response(move conn: NetConn, content_length: u64, send_bytes: u64, chunk: [u8], close: bool) -> (NetConn, str) needs { std.sys.Net } {
+    let conn_hdr: str = if close { "close" } else { "keep-alive" }
+    let head: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${content_length}\r\nConnection: ${conn_hdr}\r\n\r\n"
+    let head_bytes: Vec<u8> = std.bytes.of_str(head)
+    let (c1, e1) = conn.write_all(head_bytes.view_of())
+    if e1.len > 0u64 { return (c1, e1) }
+    let chunk_len: u64 = chunk.len
+    let written: (NetConn, str) = loop (cur: NetConn = c1, left: u64 = send_bytes) {
+        if left == 0u64 { break (cur, "") }
+        let n: u64 = if left > chunk_len { chunk_len } else { left }
+        if n == 0u64 { break (cur, "empty origin chunk") }
+        let (next, err) = cur.write_all(chunk[0u64..n])
+        if err.len > 0u64 { break (next, err) }
+        continue(next, left - n)
+    }
+    written
+}
+
+priv fn origin_serve_conn(move conn: NetConn, body_bytes: u64, stop: std.sync.Shared<std.sync.Mutex<u32>>) -> u64 needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let chunk_vec: Vec<u8> = origin_chunk(body_bytes)
+    let chunk: [u8] = chunk_vec.view_of()
+    let served: u64 = 0u64
+    let cur: NetConn = conn
+    loop (c: NetConn = cur) {
+        let stopping: bool = std.sync.Shared.with_mutex<u32, bool>(stop, |mut flag: u32| -> bool { flag != 0u32 })
+        if stopping {
+            c.close()
+            break
+        }
+        if !c.has_buffered() && !wait_readable_raw(c.fd_raw(), 25_000_000u64) {
+            continue(c)
+        }
+        let (c1, hr) = c.read_head(65_536u64)
+        match hr {
+            HeadOut.Eof => {
+                c1.close()
+                break
+            }
+            HeadOut.TooLarge => {
+                c1.close()
+                break
+            }
+            HeadOut.Error { message: _ } => {
+                c1.close()
+                break
+            }
+            HeadOut.Head { raw } => {
+                let close_req: bool = match header_value_lower(raw.clone(), "connection") {
+                    Option.Some { value: v } => v.contains("close"),
+                    Option.None => false,
+                }
+                let req_len: u64 = match header_value_lower(raw.clone(), "content-length") {
+                    Option.Some { value: v } => parse_u64_opt(v) ?? 0u64,
+                    Option.None => 0u64,
+                }
+                let (c2, derr) = if req_len > 0u64 { c1.discard(req_len) } else { (c1, "") }
+                if derr.len > 0u64 {
+                    c2.close()
+                    break
+                }
+                let is_head: bool = raw.starts_with("HEAD ")
+                let send_len: u64 = if is_head { 0u64 } else { body_bytes }
+                let (c3, werr) = origin_write_response(c2, body_bytes, send_len, chunk, close_req)
+                if werr.len > 0u64 {
+                    c3.close()
+                    break
+                }
+                served += 1u64
+                if close_req {
+                    c3.close()
+                    break
+                }
+                continue(c3)
+            }
+        }
+    }
+    served
+}
+
+priv fn origin_worker(r: std.sync.Receiver<NetConn>, body_bytes: u64, stop: std.sync.Shared<std.sync.Mutex<u32>>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let rr: std.sync.Receiver<NetConn> = r.share()
+    loop {
+        let rec: Result<NetConn, std.sync.ChannelClosed> = try {
+            Result.Ok(rr.recv()?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match rec {
+            Result.Ok { value: conn } => {
+                let _served: u64 = origin_serve_conn(conn, body_bytes, stop)
+            }
+            Result.Err { .. } => break,
+        }
+    }
+    std.sync.Receiver.release(move rr)
+}
+
+priv fn origin_group(r: std.sync.Receiver<NetConn>, body_bytes: u64, workers: u64, stop: std.sync.Shared<std.sync.Mutex<u32>>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    std.tasks.for_n_unordered(workers, workers, |_i: u64| -> () {
+        let worker_stop: std.sync.Shared<std.sync.Mutex<u32>> = stop.share()
+        origin_worker(r, body_bytes, worker_stop)
+        std.sync.Shared.release_mutex<u32>(move worker_stop)
+    })
+}
+
+pub fn origin_workers(ch: std.sync.Channel<NetConn>, body_bytes: u64, workers: u64, move stop: std.sync.Shared<std.sync.Mutex<u32>>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let w: u64 = if workers == 0u64 { 1u64 } else { workers }
+    let groups: u64 = (w + 63u64) / 64u64
+    let per: u64 = (w + groups - 1u64) / groups
+    ch.with_receiver(|r: std.sync.Receiver<NetConn>| -> () {
+        let _groups: Vec<()> = std.tasks.for_n_bounded<()>(groups, groups, |_gi: u64| -> () {
+            let group_stop: std.sync.Shared<std.sync.Mutex<u32>> = stop.share()
+            origin_group(r, body_bytes, per, group_stop)
+            std.sync.Shared.release_mutex<u32>(move group_stop)
+        })
+    })
+    std.sync.Shared.release_mutex<u32>(move stop)
+}
+
+priv fn origin_accept_one(listener_raw: i32) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    let borrowed: std.os.Fd = std.os.from_raw(listener_raw)
+    let res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok(std.sys.Net.accept(borrowed)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = std.os.into_raw(move borrowed)
+    match res {
+        Result.Ok { value: fd } => Result.Ok(fd),
+        Result.Err { error: e } => Result.Err(std.text.show(e)),
+    }
+}
+
+pub fn origin_accept_loop(
+    listener_raw: i32,
+    move stop: std.sync.Shared<std.sync.Mutex<u32>>,
+    move sink_box: std.sync.Shared<std.sync.Mutex<std.sync.Sink<NetConn>>>,
+    body_bytes: u64,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    let running: bool = true
+    while running {
+        let stopped: bool = std.sync.Shared.with_mutex<u32, bool>(stop, |mut flag: u32| -> bool { flag != 0u32 })
+        if stopped { break }
+        if !wait_readable_raw(listener_raw, 50_000_000u64) {
+            continue
+        }
+        match origin_accept_one(listener_raw) {
+            Result.Ok { value: fd } => {
+                let client: NetConn = NetConn.plain(move fd)
+                let sent: bool = std.sync.Shared.with_mutex<std.sync.Sink<NetConn>, bool>(sink_box, |mut sink: std.sync.Sink<NetConn>| -> bool {
+                    match sink.send(move client) {
+                        Result.Ok { value: _ } => true,
+                        Result.Err { error: err } => match err {
+                            std.sync.SendError.Full { item } => {
+                                item.close()
+                                false
+                            }
+                            std.sync.SendError.Closed { item } => {
+                                item.close()
+                                false
+                            }
+                        },
+                    }
+                })
+                if !sent { break }
+            }
+            Result.Err { error: _ } => continue,
+        }
+    }
+    std.sync.Shared.release_mutex_with<std.sync.Sink<NetConn>>(move sink_box, |move sink: std.sync.Sink<NetConn>| {
+        std.sync.Sink.release(move sink)
+    })
+    std.sync.Shared.release_mutex<u32>(move stop)
+}
+
+pub fn origin_release_sink_box(move sink_box: std.sync.Shared<std.sync.Mutex<std.sync.Sink<NetConn>>>) {
+    std.sync.Shared.release_mutex_with<std.sync.Sink<NetConn>>(move sink_box, |move sink: std.sync.Sink<NetConn>| {
+        std.sync.Sink.release(move sink)
+    })
+}

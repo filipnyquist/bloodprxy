@@ -1,0 +1,24 @@
+/// Throughput and latency benchmark harness for a running bloodprxy server.
+Package {
+    name: "bloodprxy.bench"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodprxy.bench.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.h3", source: .Blood, allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "quic", source: .Blood, allow_ffi: true, caps: [.Clock, .Fs, .Net] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    batches: [
+        Batch { name: "bench", include: ["src/*.blood"], exclude: ["src/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+}

@@ -174,13 +174,38 @@ pub fn finish_flow(ctx: ProxyCtx, flow: Flow) -> Flow needs { std.sys.Clock, std
         }
         Option.None => (),
     }
-    if !store_scope_allowed(ctx.store, f.host) {
-        return f
+    match store_record_flow(ctx.store, f) {
+        Option.None => (),
+        Option.Some { value: id } => {
+            f.id = id
+            let _logged: bool = append_flow_log(ctx.log_path, flow_clone(f))
+        },
     }
-    let id: u64 = store_add_flow(ctx.store, f)
-    f.id = id
-    let _logged: bool = append_flow_log(ctx.log_path, flow_clone(f))
     f
+}
+
+/// Records a flow the caller already owns (hot paths): clones once for the JSONL log,
+/// moves the flow itself into the store, and keeps allocations outside the store lock.
+pub fn finish_flow_owned(ctx: ProxyCtx, move flow: Flow) needs { std.sys.Clock, std.sys.Fs } {
+    let f: Flow = flow
+    let now: u64 = now_ms()
+    if now > f.started_ms { f.duration_ms = now - f.started_ms }
+    match mcp_meta(f.req_headers, f.req_body, f.resp_headers) {
+        Option.Some { value: meta } => {
+            f.mcp = true
+            f.mcp_method = meta.method
+            f.mcp_tool = meta.tool
+        }
+        Option.None => (),
+    }
+    let log_copy: Flow = flow_clone(f)
+    match store_record_flow_owned(ctx.store, move f) {
+        Option.None => (),
+        Option.Some { value: id } => {
+            log_copy.id = id
+            let _logged: bool = append_flow_log(ctx.log_path, log_copy)
+        },
+    }
 }
 
 priv fn reply_then_close(move c: BufRead, bytes: Vec<u8>) needs { std.sys.Net } {
@@ -809,27 +834,35 @@ priv fn serve_h1_mitm_loop(
     auth: Authority,
     alpn: str,
 ) -> () needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
-    let _done: () = loop (cur: BufRead = client) {
+    let _done: () = loop (cur: BufRead = client, upstream: H1PoolTake = H1PoolTake.Empty) {
         let (cur2, rr) = read_request_head(cur)
         match rr {
             ReqRead.Eof => {
                 cur2.close_graceful()
+                h1_pool_give_take(ctx.h1_pool, move upstream)
                 break
             }
             ReqRead.Error { message: _ } => {
                 cur2.close_graceful()
+                h1_pool_give_take(ctx.h1_pool, move upstream)
                 break
             }
             ReqRead.Ok { method: method, raw, target, chunked, content_length, keep_alive } => {
                 let hdrs: str = header_block_of_head(raw)
-                let fast: bool = store_fast_path_enabled(ctx.store)
+                let plan: RequestPlan = store_request_plan(ctx.store, auth.host, method, target, true, hdrs, false)
+                let fast: bool = plan.fast
+                let plan_rules: Vec<Rule> = plan.rules
                 let upgrade: bool = header_lookup(hdrs, "upgrade") is Option.Some { .. }
                 if fast && !upgrade && method != "CONNECT" {
-                    match exchange_transparent_keep(cur2, ctx, auth.host, auth.port, "https", target, raw, method, true, chunked, content_length, keep_alive) {
-                        H1KeepOut.Keep { client: next } => continue(next),
-                        H1KeepOut.Closed => break,
+                    match exchange_transparent_keep(cur2, ctx, auth.host, auth.port, "https", target, raw, method, true, chunked, content_length, keep_alive, move upstream, move plan_rules) {
+                        H1KeepOut.Keep { client: next, upstream: up2 } => continue(next, up2),
+                        H1KeepOut.Closed { upstream: up2 } => {
+                            h1_pool_give_take(ctx.h1_pool, move up2)
+                            break
+                        }
                     }
                 } else {
+                    h1_pool_give_take(ctx.h1_pool, move upstream)
                     let _ = exchange_http(cur2, ctx, "https", auth.host, auth.port, target, raw, method, alpn, true, 0u64, "proxy", chunked, content_length)
                     break
                 }
@@ -1114,22 +1147,25 @@ priv fn serve_h1_client_loop(
     move client: BufRead,
     ctx: ProxyCtx,
 ) -> () needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
-    let _done: () = loop (cur: BufRead = client) {
+    let _done: () = loop (cur: BufRead = client, upstream: H1PoolTake = H1PoolTake.Empty) {
         let (cur2, rr) = read_request_head(cur)
         match rr {
             ReqRead.Eof => {
                 cur2.close()
+                h1_pool_give_take(ctx.h1_pool, move upstream)
                 break
             }
             ReqRead.Error { message } => {
                 let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad request: ${message}\n")
                 reply_then_close(cur2, resp)
+                h1_pool_give_take(ctx.h1_pool, move upstream)
                 break
             }
             ReqRead.Ok { method: method, raw, target, chunked, content_length, keep_alive } => {
                 let h1_hdrs: str = header_block_of_head(raw)
                 if !auth_proxy_ok(ctx.store, h1_hdrs) {
                     reply_then_close(cur2, proxy_auth_challenge())
+                    h1_pool_give_take(ctx.h1_pool, move upstream)
                     break
                 }
                 if method == "CONNECT" {
@@ -1143,6 +1179,7 @@ priv fn serve_h1_client_loop(
                             let _ = handle_connect(cur2, ctx, auth, raw, "")
                         }
                     }
+                    h1_pool_give_take(ctx.h1_pool, move upstream)
                     break
                 }
                 let headers: str = header_block_of_head(raw)
@@ -1161,6 +1198,7 @@ priv fn serve_h1_client_loop(
                         Option.None => {
                             let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "missing Host header\n")
                             reply_then_close(cur2, resp)
+                            h1_pool_give_take(ctx.h1_pool, move upstream)
                             break
                         }
                         Option.Some { value: hh } => {
@@ -1168,6 +1206,7 @@ priv fn serve_h1_client_loop(
                                 Option.None => {
                                     let resp: Vec<u8> = build_synthetic_response(400u16, "text/plain", "bad Host header\n")
                                     reply_then_close(cur2, resp)
+                                    h1_pool_give_take(ctx.h1_pool, move upstream)
                                     break
                                 }
                                 Option.Some { value: a } => {
@@ -1182,6 +1221,7 @@ priv fn serve_h1_client_loop(
                 let upgrade_val: str = std.text.lower(header_lookup(headers, "upgrade") ?? "")
                 let h2c_upgrade: bool = !secured && upgrade_val.contains("h2c") && (chunked || content_length <= BUFFER_BODY_CAP)
                 if h2c_upgrade {
+                    h1_pool_give_take(ctx.h1_pool, move upstream)
                     let body_pair: (BufRead, Vec<u8>, bool, str) = if chunked {
                         let (cb, body_out) = read_raw_request_body(cur2, true, 0u64, BUFFER_BODY_CAP)
                         match body_out {
@@ -1228,14 +1268,20 @@ priv fn serve_h1_client_loop(
                     handle_h2_connection(c5, ctx, host, port, false)
                     break
                 }
-                let fast: bool = store_request_rules_fast_enabled(ctx.store)
+                let plan: RequestPlan = store_request_plan(ctx.store, host.clone(), method.clone(), up_target.clone(), false, headers.clone(), false)
+                let fast: bool = plan.fast
+                let plan_rules: Vec<Rule> = plan.rules
                 let upgrade: bool = header_lookup(headers, "upgrade") is Option.Some { .. }
                 if fast && !upgrade {
-                    match exchange_transparent_keep(cur2, ctx, host, port, scheme, up_target, raw, method, secured, chunked, content_length, keep_alive) {
-                        H1KeepOut.Keep { client: next } => continue(next),
-                        H1KeepOut.Closed => break,
+                    match exchange_transparent_keep(cur2, ctx, host, port, scheme, up_target, raw, method, secured, chunked, content_length, keep_alive, move upstream, move plan_rules) {
+                        H1KeepOut.Keep { client: next, upstream: up2 } => continue(next, up2),
+                        H1KeepOut.Closed { upstream: up2 } => {
+                            h1_pool_give_take(ctx.h1_pool, move up2)
+                            break
+                        }
                     }
                 } else {
+                    h1_pool_give_take(ctx.h1_pool, move upstream)
                     let _ = exchange_http(cur2, ctx, scheme, host, port, up_target, raw, method, "", secured, 0u64, "proxy", chunked, content_length)
                     break
                 }
@@ -1304,16 +1350,24 @@ priv fn proxy_conn_handler(r: std.sync.Receiver<BufRead>, ctx: ProxyCtx) needs {
     std.sync.Receiver.release(move rr)
 }
 
+priv fn proxy_handler_group(r: std.sync.Receiver<BufRead>, ctx: ProxyCtx, workers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
+    std.tasks.for_n_unordered(workers, workers, |_i: u64| -> () {
+        proxy_conn_handler(r, ctx)
+    })
+}
+
 pub fn proxy_accept_loop(listener_raw: i32, ctx: ProxyCtx, handlers: u64) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, std.os.Libc } {
     let hcount: u64 = if handlers == 0u64 { H1_HANDLERS_DEFAULT } else { handlers }
+    let groups: u64 = (hcount + 63u64) / 64u64
+    let per: u64 = (hcount + groups - 1u64) / groups
     let ch: std.sync.Channel<BufRead> = std.sync.Channel.new<BufRead>(64u64)
     let sink: std.sync.Sink<BufRead> = ch.sink()
     let sink_box: std.sync.Shared<std.sync.Mutex<std.sync.Sink<BufRead>>> = std.sync.Shared.new_mutex<std.sync.Sink<BufRead>>(sink)
     scope {
         let acceptor = fork { proxy_accept_producer(listener_raw, sink_box.share()) }
         ch.with_receiver(|r: std.sync.Receiver<BufRead>| -> () {
-            std.tasks.for_n_unordered(hcount, hcount, |_i: u64| -> () {
-                proxy_conn_handler(r, ctx)
+            let _groups: Vec<()> = std.tasks.for_n_bounded<()>(groups, groups, |_gi: u64| -> () {
+                proxy_handler_group(r, ctx, per)
             })
         })
         let _ = acceptor.join()
@@ -1421,8 +1475,8 @@ pub fn replay_flow(
 // ── HTTP/1.1 client keep-alive and transparent pooled pass-through ───────────
 
 pub linear enum H1KeepOut {
-    Keep { client: BufRead },
-    Closed,
+    Keep { client: BufRead, upstream: H1PoolTake },
+    Closed { upstream: H1PoolTake },
 }
 
 priv fn h1_request_reusable(raw_head: str, headers: str) -> bool {
@@ -1435,7 +1489,7 @@ priv fn h1_request_reusable(raw_head: str, headers: str) -> bool {
     }
 }
 
-priv fn h1_transparent_fail(move client: BufRead, ctx: ProxyCtx, flow: Flow, status: u16, msg: str) -> H1KeepOut needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+priv fn h1_transparent_fail(move client: BufRead, ctx: ProxyCtx, flow: Flow, status: u16, msg: str, move upstream: H1PoolTake) -> H1KeepOut needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     let f: Flow = flow_clone(flow)
     let resp: Vec<u8> = build_synthetic_response(status, "text/plain", "${msg}\n")
     reply_then_close(client, resp)
@@ -1445,7 +1499,7 @@ priv fn h1_transparent_fail(move client: BufRead, ctx: ProxyCtx, flow: Flow, sta
     f.resp_body_len = f.resp_body.len
     f.error = msg.clone()
     let _ = finish_flow(ctx, f)
-    H1KeepOut.Closed
+    H1KeepOut.Closed { upstream: upstream }
 }
 
 pub linear enum H1Attempt {
@@ -1489,6 +1543,8 @@ priv fn exchange_transparent_keep(
     chunked: bool,
     content_length: u64,
     client_keep_alive: bool,
+    move cached_up: H1PoolTake,
+    move req_rules: Vec<Rule>,
 ) -> H1KeepOut needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.TlsRoots } {
     let started: u64 = now_ms()
     let req_line_end: u64 = find_request_line_end(raw_head)
@@ -1509,12 +1565,11 @@ priv fn exchange_transparent_keep(
         req_content_type: header_lookup(headers, "content-type") ?? "",
         source: "proxy",
     }
-    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host.clone(), method.clone(), target.clone())
     let body_cap: u64 = if rules_need_body(req_rules.clone()) { BUFFER_BODY_CAP } else { CAPTURE_CAP }
     let (client, body_out) = read_raw_request_body(client, chunked, content_length, body_cap)
     let body_pair: (Vec<u8>, Vec<u8>) = match body_out {
         RawBodyOutcome.Error { message } => {
-            return h1_transparent_fail(client, ctx, flow, 400u16, "bad request body: ${message}")
+            return h1_transparent_fail(client, ctx, flow, 400u16, "bad request body: ${message}", move cached_up)
         }
         RawBodyOutcome.Ok { raw, decoded, total, truncated } => {
             let take: u64 = if decoded.len() > CAPTURE_CAP { CAPTURE_CAP } else { decoded.len() }
@@ -1539,7 +1594,7 @@ priv fn exchange_transparent_keep(
             flow.matched_rule = out.matched.clone()
             reply_then_close(client, resp)
             let _ = finish_flow(ctx, flow)
-            return H1KeepOut.Closed
+            return H1KeepOut.Closed { upstream: cached_up }
         }
         hdrs = out.headers.clone()
         body = std.bytes.of_str(out.body.clone())
@@ -1559,6 +1614,7 @@ priv fn exchange_transparent_keep(
         build_raw_upstream_request(raw_head, method, target, host_header, host_present, raw_body.view_of())
     }
     if scheme == "http" && ctx.upstream_h2c && body.len() == 0u64 {
+        h1_pool_give_take(ctx.h1_pool, move cached_up)
         let result: H2cH1Result = h2c_upstream_h1_exchange(ctx, host.clone(), port, scheme.clone(), method.clone(), target.clone(), hdrs.clone(), body.clone())
         match result {
             H2cH1Result.Upgraded { session, status, headers: rh, body: rb, truncated, error } => {
@@ -1587,7 +1643,7 @@ priv fn exchange_transparent_keep(
                 } else {
                     session.close()
                 }
-                return H1KeepOut.Closed
+                return H1KeepOut.Closed { upstream: H1PoolTake.Empty }
             }
             H2cH1Result.Declined { status, headers: rh, body: rb, truncated, error } => {
                 flow.status = status
@@ -1610,14 +1666,24 @@ priv fn exchange_transparent_keep(
                 }
                 c2.close_graceful()
                 let _ = finish_flow(ctx, flow)
-                return H1KeepOut.Closed
+                return H1KeepOut.Closed { upstream: H1PoolTake.Empty }
             }
             H2cH1Result.Failed { message } => {
-                return h1_transparent_fail(client, ctx, flow, 502u16, message)
+                return h1_transparent_fail(client, ctx, flow, 502u16, message, move H1PoolTake.Empty)
             }
         }
     }
-    let take: H1PoolTake = h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone())
+    let take: H1PoolTake = match move cached_up {
+        H1PoolTake.Conn { conn } => {
+            if conn.host == host && conn.port == port && conn.scheme == scheme {
+                H1PoolTake.Conn { conn: conn }
+            } else {
+                h1_pool_give(ctx.h1_pool, conn)
+                h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone())
+            }
+        }
+        H1PoolTake.Empty => h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone()),
+    }
     let from_pool: bool = take is H1PoolTake.Conn { .. }
     let opened: UpstreamResult = match take {
         H1PoolTake.Conn { conn } => {
@@ -1628,7 +1694,7 @@ priv fn exchange_transparent_keep(
     }
     let upstream: BufRead = match opened {
         UpstreamResult.Failed { message } => {
-            return h1_transparent_fail(client, ctx, flow, 502u16, "upstream error: ${message}")
+            return h1_transparent_fail(client, ctx, flow, 502u16, "upstream error: ${message}", move H1PoolTake.Empty)
         }
         UpstreamResult.Open { br: br } => br,
     }
@@ -1650,7 +1716,7 @@ priv fn exchange_transparent_keep(
     }
     match outcome {
         H1Attempt.Failed { message } => {
-            return h1_transparent_fail(client, ctx, flow, 502u16, message)
+            return h1_transparent_fail(client, ctx, flow, 502u16, message, move H1PoolTake.Empty)
         }
         H1Attempt.Ok { upstream: upstream, head: resp_head, raw: resp_raw } => {
             flow.status = resp_head.status
@@ -1665,7 +1731,7 @@ priv fn exchange_transparent_keep(
                     client.close()
                     flow.error = message
                     let _ = finish_flow(ctx, flow)
-                    return H1KeepOut.Closed
+                    return H1KeepOut.Closed { upstream: H1PoolTake.Empty }
                 }
                 _ => (),
             }
@@ -1677,17 +1743,18 @@ priv fn exchange_transparent_keep(
             let is_sse: bool = headers_contain_type(flow.resp_headers, "text/event-stream")
             flow.kind = if is_sse { "sse" } else { "http" }
             let _ = finish_flow(ctx, flow)
-            if resp_reuse && req_reuse {
-                h1_pool_give(ctx.h1_pool, H1PoolConn { br: upstream, host: host.clone(), port: port, scheme: scheme.clone() })
-            } else {
-                upstream.close()
-            }
             let keep_client: bool = client_keep_alive && resp_reuse && relay.error.len == 0u64
-            if keep_client {
-                return H1KeepOut.Keep { client: client }
+            if resp_reuse && req_reuse {
+                let conn: H1PoolConn = H1PoolConn { br: upstream, host: host.clone(), port: port, scheme: scheme.clone() }
+                if keep_client {
+                    return H1KeepOut.Keep { client: client, upstream: H1PoolTake.Conn { conn: conn } }
+                }
+                client.close_graceful()
+                return H1KeepOut.Closed { upstream: H1PoolTake.Conn { conn: conn } }
             }
+            upstream.close()
             client.close_graceful()
-            H1KeepOut.Closed
+            H1KeepOut.Closed { upstream: H1PoolTake.Empty }
         }
     }
 }

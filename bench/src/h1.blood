@@ -1,0 +1,251 @@
+/// HTTP/1.1 load generator for the benchmark harness.
+namespace bloodprxy.bench
+
+@derive(Eq, Show)
+pub struct WorkerStats {
+    pub samples: Vec<u64> = [],
+    pub errors: u64 = 0u64,
+    pub error_message: str = "",
+    pub bytes: u64 = 0u64,
+    pub end_ns: u64 = 0u64,
+}
+
+pub fn h1_parse_response(raw: str) -> Result<(u16, u64, bool), str> {
+    let line_end: u64 = raw.find("\r\n") ?? raw.len
+    let line: str = raw[0..line_end].trim()
+    let parts: Vec<str> = line.split(" ")
+    if parts.len() < 2u64 { return Result.Err("malformed response status line") }
+    let status_num: u64 = match parse_u64_opt(parts[1]) {
+        Option.Some { value: v } => v,
+        Option.None => return Result.Err("bad response status"),
+    }
+    if status_num < 100u64 || status_num > 999u64 { return Result.Err("response status out of range") }
+    let status: u16 = status_num.to_u16()
+    let no_body: bool = status == 204u16 || status == 304u16 || (status >= 100u16 && status < 200u16)
+    let len: u64 = if no_body {
+        0u64
+    } else {
+        match header_value_lower(raw, "content-length") {
+            Option.Some { value: v } => match parse_u64_opt(v) {
+                Option.Some { value: n } => n,
+                Option.None => return Result.Err("bad Content-Length"),
+            },
+            Option.None => {
+                let te: str = match header_value_lower(raw, "transfer-encoding") {
+                    Option.Some { value: v } => std.text.lower(v),
+                    Option.None => "",
+                }
+                if te.contains("chunked") { 0u64 } else { return Result.Err("missing Content-Length") }
+            }
+        }
+    }
+    let conn_hdr: str = match header_value_lower(raw, "connection") {
+        Option.Some { value: v } => std.text.lower(v),
+        Option.None => "",
+    }
+    let close: bool = conn_hdr.contains("close")
+    Result.Ok { value: (status, len, close) }
+}
+
+pub fn h1_request_bytes(proxy_mode: bool, origin_port: u16, path: str, new_conn: bool) -> Vec<u8> {
+    let conn_hdr: str = if new_conn { "close" } else { "keep-alive" }
+    let authority: str = "127.0.0.1:${origin_port}"
+    let target: str = if proxy_mode { "http://${authority}${path}" } else { path.clone() }
+    let req: str = "GET ${target} HTTP/1.1\r\nHost: ${authority}\r\nConnection: ${conn_hdr}\r\n\r\n"
+    std.bytes.of_str(req)
+}
+
+/// One persistent HTTP/1.1 connection, issuing sequential requests until `deadline_ns`.
+pub fn h1_keepalive_worker(
+    _id: u64,
+    proxy_mode: bool,
+    listen_addr: str,
+    origin_port: u16,
+    path: str,
+    new_conn: bool,
+    warmup_end_ns: u64,
+    deadline_ns: u64,
+  ) -> WorkerStats needs { std.sys.Net } {
+    let request: Vec<u8> = h1_request_bytes(proxy_mode, origin_port, path, new_conn)
+    let dial_addr: str = listen_addr.clone()
+    let samples: Vec<u64> = []
+    let bytes: u64 = 0u64
+    let errors: u64 = 0u64
+    let errmsg: str = ""
+    let end_ns: u64 = deadline_ns
+
+    if new_conn {
+        let result: WorkerStats = loop (out: WorkerStats = WorkerStats { samples: samples, bytes: bytes, errors: errors, error_message: errmsg, end_ns: end_ns }) {
+            let now: u64 = std.perf.now_ns()
+            if now >= deadline_ns { break out }
+            let t0: u64 = now
+            let dr: Result<NetConn, BenchError> = try { Result.Ok(bench_dial(dial_addr)?) } catch { e => Result.Err(e) }
+            let conn: NetConn = match dr {
+                Result.Ok { value: c } => c,
+                Result.Err { error: e } => {
+                    out.errors += 1u64
+                    if out.error_message.len == 0u64 { out.error_message = std.text.show(e) }
+                    out.end_ns = now
+                    break out
+                }
+            }
+            let (c1, werr) = conn.write_all(request.view_of())
+            if werr.len > 0u64 {
+                c1.close()
+                out.errors += 1u64
+                if out.error_message.len == 0u64 { out.error_message = werr }
+                out.end_ns = std.perf.now_ns()
+                break out
+            }
+            let (c2, hr) = c1.read_head(65_536u64)
+            match hr {
+                HeadOut.Head { raw } => {
+                    match h1_parse_response(raw) {
+                        Result.Err(msg) => {
+                            c2.close()
+                            out.errors += 1u64
+                            if out.error_message.len == 0u64 { out.error_message = msg }
+                            out.end_ns = std.perf.now_ns()
+                            break out
+                        }
+                        Result.Ok { value: (status, len, _close) } => {
+                            if status != 200u16 {
+                                c2.close()
+                                out.errors += 1u64
+                                if out.error_message.len == 0u64 { out.error_message = "unexpected status ${status}" }
+                                out.end_ns = std.perf.now_ns()
+                                break out
+                            }
+                            let (c3, derr) = c2.discard(len)
+                            c3.close()
+                            if derr.len > 0u64 {
+                                out.errors += 1u64
+                                if out.error_message.len == 0u64 { out.error_message = derr }
+                                out.end_ns = std.perf.now_ns()
+                                break out
+                            }
+                            let t1: u64 = std.perf.now_ns()
+                            if t0 >= warmup_end_ns {
+                                out.samples.push(if t1 > t0 { t1 - t0 } else { 0u64 })
+                                out.bytes += len
+                            }
+                            out.end_ns = t1
+                            continue(out)
+                        }
+                    }
+                }
+                HeadOut.Eof => {
+                    c2.close()
+                    out.errors += 1u64
+                    if out.error_message.len == 0u64 { out.error_message = "eof before response head" }
+                    out.end_ns = std.perf.now_ns()
+                    break out
+                }
+                HeadOut.TooLarge => {
+                    c2.close()
+                    out.errors += 1u64
+                    if out.error_message.len == 0u64 { out.error_message = "response head too large" }
+                    out.end_ns = std.perf.now_ns()
+                    break out
+                }
+                HeadOut.Error { message } => {
+                    c2.close()
+                    out.errors += 1u64
+                    if out.error_message.len == 0u64 { out.error_message = message }
+                    out.end_ns = std.perf.now_ns()
+                    break out
+                }
+            }
+        }
+        return result
+    }
+
+    let first: Result<NetConn, BenchError> = try { Result.Ok(bench_dial(dial_addr)?) } catch { e => Result.Err(e) }
+    let conn0: NetConn = match first {
+        Result.Ok { value: c } => c,
+        Result.Err { error: e } => return WorkerStats { samples: samples, bytes: 0u64, errors: 1u64, error_message: std.text.show(e), end_ns: std.perf.now_ns() },
+    }
+    let result: WorkerStats = loop (cur: NetConn = conn0, out: WorkerStats = WorkerStats { samples: samples, bytes: bytes, errors: errors, error_message: errmsg, end_ns: end_ns }) {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns {
+            cur.close()
+            out.end_ns = now
+            break out
+        }
+        let t0: u64 = now
+        let (c1, werr) = cur.write_all(request.view_of())
+        if werr.len > 0u64 {
+            c1.close()
+            out.errors += 1u64
+            if out.error_message.len == 0u64 { out.error_message = werr }
+            out.end_ns = std.perf.now_ns()
+            break out
+        }
+        let (c2, hr) = c1.read_head(65_536u64)
+        match hr {
+            HeadOut.Head { raw } => {
+                match h1_parse_response(raw) {
+                    Result.Err(msg) => {
+                        c2.close()
+                        out.errors += 1u64
+                        if out.error_message.len == 0u64 { out.error_message = msg }
+                        out.end_ns = std.perf.now_ns()
+                        break out
+                    }
+                    Result.Ok { value: (status, len, close) } => {
+                        if status != 200u16 {
+                            c2.close()
+                            out.errors += 1u64
+                            if out.error_message.len == 0u64 { out.error_message = "unexpected status ${status}" }
+                            out.end_ns = std.perf.now_ns()
+                            break out
+                        }
+                        let (c3, derr) = c2.discard(len)
+                        if derr.len > 0u64 {
+                            c3.close()
+                            out.errors += 1u64
+                            if out.error_message.len == 0u64 { out.error_message = derr }
+                            out.end_ns = std.perf.now_ns()
+                            break out
+                        }
+                        let t1: u64 = std.perf.now_ns()
+                        if t0 >= warmup_end_ns {
+                            out.samples.push(if t1 > t0 { t1 - t0 } else { 0u64 })
+                            out.bytes += len
+                        }
+                        out.end_ns = t1
+                        if close {
+                            c3.close()
+                            out.errors += 1u64
+                            if out.error_message.len == 0u64 { out.error_message = "connection closed by peer" }
+                            break out
+                        }
+                        continue(c3, out)
+                    }
+                }
+            }
+            HeadOut.Eof => {
+                c2.close()
+                out.errors += 1u64
+                if out.error_message.len == 0u64 { out.error_message = "eof before response head" }
+                out.end_ns = std.perf.now_ns()
+                break out
+            }
+            HeadOut.TooLarge => {
+                c2.close()
+                out.errors += 1u64
+                if out.error_message.len == 0u64 { out.error_message = "response head too large" }
+                out.end_ns = std.perf.now_ns()
+                break out
+            }
+            HeadOut.Error { message } => {
+                c2.close()
+                out.errors += 1u64
+                if out.error_message.len == 0u64 { out.error_message = message }
+                out.end_ns = std.perf.now_ns()
+                break out
+            }
+        }
+    }
+    result
+}

@@ -245,6 +245,13 @@ pub fn h1_pool_give(pool: std.sync.Shared<std.sync.Mutex<H1PoolClient>>, move co
     let _ = ignored
 }
 
+pub fn h1_pool_give_take(pool: std.sync.Shared<std.sync.Mutex<H1PoolClient>>, move take: H1PoolTake) needs { std.sys.Net } {
+    match move take {
+        H1PoolTake.Conn { conn } => h1_pool_give(pool, conn),
+        H1PoolTake.Empty => (),
+    }
+}
+
 pub fn h1_pool_release_client(move pool: std.sync.Shared<std.sync.Mutex<H1PoolClient>>) needs { std.sys.Net } {
     std.sync.Shared.release_mutex_with<H1PoolClient>(pool, |move c: H1PoolClient| {
         let H1PoolClient { sink } = move c

@@ -152,7 +152,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
         flow.resp_body = "${msg}\n"
         flow.resp_body_len = flow.resp_body.len
         flow.error = msg.clone()
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return out
     }
     let mut_hdrs: str = hdrs0
@@ -170,7 +170,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
             flow.error = "blocked by rule ${rout.matched}"
             flow.matched_rule = rout.matched.clone()
             let out: H3ResponseOut = h3_response_from_h1(rout.status, rout.headers.clone(), std.bytes.of_str(rout.body.clone()))
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             return out
         }
         mut_hdrs = rout.headers.clone()
@@ -206,7 +206,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
                 flow.resp_body_len = flow.resp_body.len
                 flow.matched_rule = "intercept"
                 flow.error = msg.clone()
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
                 return out
             }
             "edit" => {
@@ -231,7 +231,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
             let msg: str = "upstream error: ${message}"
             flow.status = 502u16
             flow.error = msg.clone()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             return h3_simple_response(502u16, "${msg}\n")
         }
         UpstreamResult.Open { br: upstream } => {
@@ -242,7 +242,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
                     let msg: str = "upstream write failed: ${message}"
                     flow.status = 502u16
                     flow.error = msg.clone()
-                    let _ = finish_flow(ctx, flow)
+                    finish_flow_owned(ctx, flow_clone(flow))
                     return h3_simple_response(502u16, "${msg}\n")
                 }
                 _ => (),
@@ -255,7 +255,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
                     let msg: str = "upstream closed without response"
                     flow.status = 502u16
                     flow.error = msg.clone()
-                    let _ = finish_flow(ctx, flow)
+                    finish_flow_owned(ctx, flow_clone(flow))
                     return h3_simple_response(502u16, "${msg}\n")
                 }
                 RespRead.Error { message } => {
@@ -263,7 +263,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
                     let msg: str = "upstream response error: ${message}"
                     flow.status = 502u16
                     flow.error = msg.clone()
-                    let _ = finish_flow(ctx, flow)
+                    finish_flow_owned(ctx, flow_clone(flow))
                     return h3_simple_response(502u16, "${msg}\n")
                 }
                 RespRead.Ok { head: resp_head, raw: _ } => {
@@ -275,7 +275,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
                             let msg: str = "response buffering failed: ${message}"
                             flow.status = 502u16
                             flow.error = msg.clone()
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             return h3_simple_response(502u16, "${msg}\n")
                         }
                     }
@@ -315,7 +315,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
                                 flow.resp_body_len = flow.resp_body.len
                                 flow.matched_rule = "intercept"
                                 flow.error = msg.clone()
-                                let _ = finish_flow(ctx, flow)
+                                finish_flow_owned(ctx, flow_clone(flow))
                                 return out
                             }
                             "edit" => {
@@ -335,7 +335,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
                     flow.resp_truncated = mut_resp_body.len() > CAPTURE_CAP
                     flow.kind = if headers_contain_type(mut_headers.clone(), "text/event-stream") { "sse" } else { "http" }
                     let out: H3ResponseOut = h3_response_from_h1(mut_status, mut_headers, mut_resp_body)
-                    let _ = finish_flow(ctx, flow)
+                    finish_flow_owned(ctx, flow_clone(flow))
                     out
                 }
             }

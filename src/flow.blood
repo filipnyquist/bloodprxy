@@ -255,18 +255,6 @@ pub fn store_new(proxy_addr: str, admin_addr: str, ca_dir: str, log_path: str, s
     std.sync.Shared.new_mutex<FlowStore>(move st)
 }
 
-pub fn store_add_flow(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, flow: Flow) -> u64 {
-    std.sync.Shared.with_mutex<FlowStore, u64>(s, |mut st: FlowStore| -> u64 {
-        let id: u64 = st.next_flow_id
-        st.next_flow_id = id + 1u64
-        let f: Flow = flow_clone(flow)
-        f.id = id
-        st.flows.push(move f)
-        st.version += 1u64
-        id
-    })
-}
-
 pub fn store_leaf_cache_get(
     s: std.sync.Shared<std.sync.Mutex<FlowStore>>,
     host: str,
@@ -662,6 +650,82 @@ pub fn store_rules_clone(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, phase: s
     })
 }
 
+@derive(Eq, Show)
+pub struct RequestPlan {
+    pub auth_ok: bool = true,
+    pub fast: bool = false,
+    pub intercept_req: bool = false,
+    pub rules: Vec<Rule> = [],
+}
+
+/// One locked pass for the fast-path decision and request rules (H1 transparent keep-alive).
+pub fn store_request_plan(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: str, method: str, path: str, strict: bool, headers: str, check_auth: bool) -> RequestPlan {
+    std.sync.Shared.with_mutex<FlowStore, RequestPlan>(s, |mut st: FlowStore| -> RequestPlan {
+        let auth_ok: bool = if check_auth { auth_proxy_ok_creds(st.proxy_auth.clone(), headers) } else { true }
+        if !auth_ok {
+            return RequestPlan { auth_ok: false, fast: false, intercept_req: false, rules: [] }
+        }
+        let fast: bool = if st.intercept.enabled {
+            false
+        } else if strict {
+            st.rules.len() == 0u64
+        } else {
+            let ok: bool = true
+            for r in st.rules {
+                if r.phase == "response" { ok = false; break }
+            }
+            ok
+        }
+        let out: Vec<Rule> = []
+        for r in st.rules {
+            if !r.enabled || r.phase != "request" { continue }
+            if r.match_host.len > 0u64 && !lower_contains(host, r.match_host) { continue }
+            if r.match_method.len > 0u64 && !lower_contains(method, r.match_method) { continue }
+            if r.match_path.len > 0u64 && !lower_contains(path, r.match_path) { continue }
+            out.push(rule_clone(r))
+        }
+        RequestPlan { auth_ok: true, fast: fast, intercept_req: st.intercept.enabled && st.intercept.pause_requests, rules: out }
+    })
+}
+
+pub fn store_record_flow_owned(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, move flow: Flow) -> Option<u64> {
+    std.sync.Shared.with_mutex<FlowStore, Option<u64>>(s, |mut st: FlowStore| -> Option<u64> {
+        let f: Flow = move flow
+        if st.scope.len() > 0u64 {
+            let ok: bool = false
+            for pat in st.scope {
+                if host_pattern_matches(f.host, pat) { ok = true; break }
+            }
+            if !ok { return Option.None }
+        }
+        let id: u64 = st.next_flow_id
+        st.next_flow_id = id + 1u64
+        f.id = id
+        st.flows.push(move f)
+        st.version += 1u64
+        Option.Some { value: id }
+    })
+}
+
+pub fn store_record_flow(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, flow: Flow) -> Option<u64> {
+    std.sync.Shared.with_mutex<FlowStore, Option<u64>>(s, |mut st: FlowStore| -> Option<u64> {
+        if st.scope.len() > 0u64 {
+            let ok: bool = false
+            for pat in st.scope {
+                if host_pattern_matches(flow.host, pat) { ok = true; break }
+            }
+            if !ok { return Option.None }
+        }
+        let id: u64 = st.next_flow_id
+        st.next_flow_id = id + 1u64
+        let f: Flow = flow_clone(flow)
+        f.id = id
+        st.flows.push(move f)
+        st.version += 1u64
+        Option.Some { value: id }
+    })
+}
+
 pub fn store_mcp_flows_json(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, limit: u64) -> str {
     std.sync.Shared.with_mutex<FlowStore, str>(s, |mut st: FlowStore| -> str {
         let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -728,16 +792,6 @@ priv fn host_pattern_matches(host: str, pattern: str) -> bool {
     if h == p { return true }
     if h.len <= p.len + 1u64 { return false }
     h.ends_with(p) && h.byte(h.len - p.len - 1u64) == 46u8
-}
-
-pub fn store_scope_allowed(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: str) -> bool {
-    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
-        if st.scope.len() == 0u64 { return true }
-        for pat in st.scope {
-            if host_pattern_matches(host, pat) { return true }
-        }
-        false
-    })
 }
 
 pub fn store_tls_passthrough(s: std.sync.Shared<std.sync.Mutex<FlowStore>>, host: str) -> bool {
@@ -1320,16 +1374,6 @@ pub fn ensure_chunked_header(headers: str) -> str {
 
 /// Fast paths that keep client/upstream concurrency (H1 transparent keep-alive and the H2
 /// concurrent scheduler) accept request-phase rules, but fall back for response rules/interception.
-pub fn store_request_rules_fast_enabled(s: std.sync.Shared<std.sync.Mutex<FlowStore>>) -> bool {
-    std.sync.Shared.with_mutex<FlowStore, bool>(s, |mut st: FlowStore| -> bool {
-        if st.intercept.enabled { return false }
-        for r in st.rules {
-            if r.phase == "response" { return false }
-        }
-        true
-    })
-}
-
 /// H2 concurrent fast path accepts request rules, response header/status/block rules, and
 /// non-blocking request/response-header interception; response body rewrites still need the
 /// sequential buffering path.

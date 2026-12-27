@@ -1,0 +1,64 @@
+namespace bloodprxy.bench
+
+test "benchmark CLI parses workloads and rejects bad values" {
+    let r: Result<BenchOpts, BenchError> = parse_opts(["--mode", "h2", "--concurrency", "8", "--streams", "16", "--duration-ms", "250", "--response-bytes", "1024"])
+    match r {
+        Result.Ok { value: o } => {
+            assert o.mode == "h2"
+            assert o.concurrency == 8u64
+            assert o.streams == 16u64
+            assert o.duration_ms == 250u64
+            assert o.response_bytes == 1024u64
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    assert parse_opts(["--concurrency", "0"]) is Result.Err { .. }
+    assert parse_opts(["--concurrency", "65"]) is Result.Err { .. }
+    assert parse_opts(["--mode", "h3"]) is Result.Err { .. }
+    assert parse_opts(["--mode", "h3", "--ca-pem", "/tmp/ca.pem"]) is Result.Ok { .. }
+    assert parse_opts(["--unknown"]) is Result.Err { .. }
+}
+
+test "HTTP/1.1 response parsing extracts status, length, and close" {
+    let ok: Result<(u16, u64, bool), str> = h1_parse_response("HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: keep-alive\r\n\r\n")
+    match ok {
+        Result.Ok { value: (status, len, close) } => {
+            assert status == 200u16 && len == 64u64 && !close
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    let closing: Result<(u16, u64, bool), str> = h1_parse_response("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+    match closing {
+        Result.Ok { value: (status, len, close) } => {
+            assert status == 204u16 && len == 0u64 && close
+        }
+        Result.Err { error: _ } => assert false,
+    }
+    assert h1_parse_response("not a response") is Result.Err { .. }
+}
+
+test "header helpers and percentile indexing" {
+    let hs: str = "Content-Type: text/plain\r\nContent-Length: 42\r\n"
+    match header_value_lower(hs, "content-length") {
+        Option.Some { value: v } => assert v == "42",
+        Option.None => assert false,
+    }
+    assert parse_u64_opt(" 123 ") is Option.Some { value: 123u64 }
+    assert parse_u64_opt("12x") is Option.None
+    let ns: Vec<u64> = [10u64, 20u64, 30u64, 40u64, 50u64]
+    assert pct_ns(ns.view_of(), 50u64) == 30u64
+    assert pct_ns(ns.view_of(), 100u64) == 50u64
+    let empty: Vec<u64> = []
+    assert pct_ns(empty.view_of(), 99u64) == 0u64
+}
+
+test "HTTP/1.1 request builder uses absolute-form only through the proxy" {
+    let proxied: Vec<u8> = h1_request_bytes(true, 8080u16, "/x", false)
+    let text: str = std.text.from_utf8_lossy(proxied.view_of())
+    assert text.starts_with("GET http://127.0.0.1:8080/x HTTP/1.1\r\n")
+    assert text.contains("Connection: keep-alive\r\n")
+    let direct: Vec<u8> = h1_request_bytes(false, 8080u16, "/x", true)
+    let dtext: str = std.text.from_utf8_lossy(direct.view_of())
+    assert dtext.starts_with("GET /x HTTP/1.1\r\n")
+    assert dtext.contains("Connection: close\r\n")
+}

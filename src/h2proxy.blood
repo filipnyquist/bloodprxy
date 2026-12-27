@@ -943,7 +943,8 @@ priv fn h2_process_stream(
         request_line: "${method} ${target} HTTP/2",
         kind: "http",
     }
-    if !secured && !auth_proxy_ok(ctx.store, hdrs0) {
+    let plan: RequestPlan = store_request_plan(ctx.store, host.clone(), method.clone(), target.clone(), false, hdrs0.clone(), !secured)
+    if !plan.auth_ok {
         let msg: str = "proxy authentication required"
         let body: Vec<u8> = std.bytes.of_str("${msg}\n")
         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 407u16, "Content-Type: text/plain\r\nProxy-Authenticate: Basic realm=\"bloodprxy\"\r\n", body)
@@ -952,9 +953,11 @@ priv fn h2_process_stream(
         flow.resp_body = "${msg}\n"
         flow.resp_body_len = flow.resp_body.len
         flow.error = msg.clone()
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
+    let plan_intercept_req: bool = plan.intercept_req
+    let plan_rules: Vec<Rule> = plan.rules
     if h2_connect_marker(hdrs0) is Option.Some { value: marker } {
         let clean_hdrs: str = h2_headers_without_connect_marker(hdrs0)
         flow.method = "CONNECT"
@@ -966,12 +969,12 @@ priv fn h2_process_stream(
     }
     if item.reset {
         flow.error = "stream reset by client"
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s, false)
     }
     if !item.complete {
         flow.error = "stream ended before request completed"
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s, false)
     }
     if item.truncated {
@@ -983,13 +986,13 @@ priv fn h2_process_stream(
         flow.resp_body = "${msg}\n"
         flow.resp_body_len = flow.resp_body.len
         flow.error = msg.clone()
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
     let hdrs: str = hdrs0
     let body_text: str = full_body_text
     let body: Vec<u8> = move item.body
-    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host, method, target)
+    let req_rules: Vec<Rule> = plan_rules
     if req_rules.len() > 0u64 {
         let out: RuleOutcome = apply_rules(req_rules, hdrs, body_text, 0u16)
         if out.blocked {
@@ -1001,7 +1004,7 @@ priv fn h2_process_stream(
             flow.resp_body_len = out.body.len
             flow.error = "blocked by rule ${out.matched}"
             flow.matched_rule = out.matched.clone()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             return (s1, pump.stop)
         }
         hdrs = out.headers.clone()
@@ -1013,7 +1016,7 @@ priv fn h2_process_stream(
         flow.req_truncated = false
         flow.matched_rule = out.matched.clone()
     }
-    if store_intercept_enabled(ctx.store, "request") {
+    if plan_intercept_req {
         let item_i: InterceptItem = InterceptItem {
             phase: "request",
             method: method.clone(),
@@ -1035,7 +1038,7 @@ priv fn h2_process_stream(
                 flow.resp_body = "dropped by interceptor\n"
                 flow.resp_body_len = flow.resp_body.len
                 flow.matched_rule = "intercept"
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
                 return (s1, pump.stop)
             }
             "edit" => {
@@ -1064,7 +1067,7 @@ priv fn h2_process_stream(
             flow.resp_body = "${msg}\n"
             flow.resp_body_len = flow.resp_body.len
             flow.error = msg.clone()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             (s1, pump.stop)
         }
         UpstreamResult.Open { br: upstream } => {
@@ -1087,7 +1090,7 @@ priv fn h2_process_stream(
                     flow.resp_body = "${msg}\n"
                     flow.resp_body_len = flow.resp_body.len
                     flow.error = msg.clone()
-                    let _ = finish_flow(ctx, flow)
+                    finish_flow_owned(ctx, flow_clone(flow))
                     (s1, pump.stop)
                 }
                 _ => {
@@ -1104,7 +1107,7 @@ priv fn h2_process_stream(
                             flow.resp_body = "${msg}\n"
                             flow.resp_body_len = flow.resp_body.len
                             flow.error = msg.clone()
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             (s1, pump.stop)
                         }
                         RespRead.Error { message } => {
@@ -1117,7 +1120,7 @@ priv fn h2_process_stream(
                             flow.resp_body = "${msg}\n"
                             flow.resp_body_len = flow.resp_body.len
                             flow.error = msg.clone()
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             (s1, pump.stop)
                         }
                         RespRead.Ok { head: resp_head, raw: _ } => {
@@ -1141,7 +1144,7 @@ priv fn h2_process_stream(
                                         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 502u16, "Content-Type: text/plain\r\n", resp_body)
                                         flow.status = 502u16
                                         flow.error = msg.clone()
-                                        let _ = finish_flow(ctx, flow)
+                                        finish_flow_owned(ctx, flow_clone(flow))
                                         (s1, pump.stop)
                                     }
                                     BodyOutcome.Ok { body: rbody, total: _total, truncated } => {
@@ -1181,7 +1184,7 @@ priv fn h2_process_stream(
                                                     flow.resp_body = "${msg}\n"
                                                     flow.resp_body_len = flow.resp_body.len
                                                     flow.matched_rule = "intercept"
-                                                    let _ = finish_flow(ctx, flow)
+                                                    finish_flow_owned(ctx, flow_clone(flow))
                                                     return (s1, pump.stop)
                                                 }
                                                 "edit" => {
@@ -1199,7 +1202,7 @@ priv fn h2_process_stream(
                                         let final_bytes: Vec<u8> = std.bytes.of_str(mut_final_body)
                                         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, final_status, mut_final_headers, final_bytes)
                                         flow.kind = if is_sse { "sse" } else { "http" }
-                                        let _ = finish_flow(ctx, flow)
+                                        finish_flow_owned(ctx, flow_clone(flow))
                                         (s1, pump.stop)
                                     }
                                 }
@@ -1208,7 +1211,7 @@ priv fn h2_process_stream(
                                 let (s1, pump, _ok, _err) = h2_relay_h1_body(s, mut pending, mut ready, cap, stream, upstream, resp_head.framing, is_head, resp_head.status, resp_headers, mut flow)
                                 flow.kind = if is_sse { "sse" } else { "http" }
                                 if pump.reset { flow.error = "client reset stream" }
-                                let _ = finish_flow(ctx, flow)
+                                finish_flow_owned(ctx, flow_clone(flow))
                                 (s1, pump.stop)
                             }
                         }
@@ -1291,7 +1294,7 @@ priv fn h2_cleanup_waits(w: Vec<H2WaitReq>, ctx: ProxyCtx) needs { std.sys.Clock
         let _ = store_intercept_poll(ctx.store, iid)
         let f: Flow = flow
         f.error = "downstream closed"
-        let _ = finish_flow(ctx, f)
+        finish_flow_owned(ctx, flow_clone(f))
     }
 }
 
@@ -1338,7 +1341,7 @@ priv fn h2_step_waits(
                             f.resp_body = "dropped by interceptor\n"
                             f.resp_body_len = f.resp_body.len
                             f.matched_rule = "intercept"
-                            let _ = finish_flow(ctx, f)
+                            finish_flow_owned(ctx, flow_clone(f))
                             continue(d1, rem, kept, a, p, h, pump.stop)
                         }
                         let mut_hdrs: str = hdrs0
@@ -1458,18 +1461,7 @@ pub fn handle_h2_connection(
             Option.None => (),
         }
         let (d2, acts2, rets, work1, acount) = h2_step_actives(ds, mut pending, mut ready, BUFFER_BODY_CAP, move acts, ctx)
-        let cur_rets: Vec<H1PoolConn> = rets
-        loop {
-            match std.Vec.try_pop<H1PoolConn>(mut cur_rets) {
-                Option.Some { value: rc } => {
-                    h1_pool_give(ctx.h1_pool, rc)
-                    continue
-                }
-                Option.None => break,
-            }
-        }
-        h1_cleanup_pool(move cur_rets)
-        let hp2: Vec<H1PoolConn> = h1pl
+        let hp2: Vec<H1PoolConn> = h1_pool_merge(move h1pl, move rets)
         let (d3, pl2, work2, scount) = h2_step_pool(d2, mut pending, mut ready, BUFFER_BODY_CAP, ctx, move pl)
         if !(work1 || work2) {
             let short_wait: bool = waits.len() > 0u64 || (store_intercept_enabled(ctx.store, "response") && (acts2.len() > 0u64 || pl2.len() > 0u64))
@@ -1489,7 +1481,17 @@ pub fn handle_h2_connection(
     h2_cleanup_waits(waits_end, ctx)
     h2_cleanup_actives(move acts_end, ctx)
     h2_cleanup_pool(move pl_end, ctx)
-    h1_cleanup_pool(move h1pl_end)
+    let cur_h1: Vec<H1PoolConn> = h1pl_end
+    loop {
+        match std.Vec.try_pop<H1PoolConn>(mut cur_h1) {
+            Option.Some { value: rc } => {
+                h1_pool_give(ctx.h1_pool, rc)
+                continue
+            }
+            Option.None => break,
+        }
+    }
+    h1_cleanup_pool(move cur_h1)
     ds_end.close()
 }
 
@@ -2191,7 +2193,7 @@ priv fn h2_up_stream(
                 flow.resp_body_len = out.body.len
                 flow.error = "blocked by rule ${out.matched}"
                 flow.matched_rule = out.matched.clone()
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
                 return (d1, pump.stop)
             }
             p.status = out.status
@@ -2211,7 +2213,7 @@ priv fn h2_up_stream(
             flow.resp_body = "${err0}\n"
             flow.resp_body_len = flow.resp_body.len
             flow.error = err0.clone()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             return (d1, pump.stop)
         }
         return h2_up_stream_finish(d_pref, u_pref, mut flow, ctx, did, err0.clone(), pstop0)
@@ -2328,7 +2330,7 @@ priv fn h2_up_stream(
             flow.resp_body = "${err}\n"
             flow.resp_body_len = flow.resp_body.len
             flow.error = err.clone()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             return (d1, pump.stop)
         }
         return h2_up_stream_finish(d_end, u_end, mut flow, ctx, did, err.clone(), pstop)
@@ -2341,7 +2343,7 @@ priv fn h2_up_stream(
 priv fn h2_up_stream_complete(move d: H2Session, move up: H2Session, mut flow: Flow, ctx: ProxyCtx) -> (H2Session, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
     up.close()
     flow.kind = if headers_contain_type(flow.resp_headers, "text/event-stream") { "sse" } else { "http" }
-    let _ = finish_flow(ctx, flow)
+    finish_flow_owned(ctx, flow_clone(flow))
     (d, false)
 }
 
@@ -2349,7 +2351,7 @@ priv fn h2_up_stream_finish(move d: H2Session, move up: H2Session, mut flow: Flo
     let d1: H2Session = if flow.status != 0u16 && !pstop { d.reset_stream(did, http.H2Code.Internal) } else { d }
     up.close()
     flow.error = err
-    let _ = finish_flow(ctx, flow)
+    finish_flow_owned(ctx, flow_clone(flow))
     (d1, pstop)
 }
 
@@ -2409,7 +2411,7 @@ priv fn h2_reply_rules_buffered(
                 flow.resp_body_len = flow.resp_body.len
                 flow.resp_truncated = false
                 flow.matched_rule = "intercept"
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
                 return (s1, pump.stop)
             }
             "edit" => {
@@ -2427,7 +2429,7 @@ priv fn h2_reply_rules_buffered(
     }
     let final_bytes: Vec<u8> = std.bytes.of_str(mut_final_body)
     let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, dcap, did, final_status, mut_final_headers, final_bytes)
-    let _ = finish_flow(ctx, flow)
+    finish_flow_owned(ctx, flow_clone(flow))
     (s1, pump.stop)
 }
 
@@ -2468,7 +2470,7 @@ priv fn h2_process_upstream(
         flow.resp_body = "${msg}\n"
         flow.resp_body_len = flow.resp_body.len
         flow.error = msg.clone()
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
     let resp_rules: Vec<Rule> = store_rules_clone(ctx.store, "response", host, method, target)
@@ -2491,7 +2493,7 @@ priv fn h2_process_upstream(
             flow.resp_body = "${msg}\n"
             flow.resp_body_len = flow.resp_body.len
             flow.error = msg.clone()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             return (s1, pump.stop)
         }
         let btext: str = std.text.from_utf8_lossy(st2.body.view_of())
@@ -2654,7 +2656,7 @@ priv fn h2_tunnel_relay(
             upstream.close()
             flow.error = "poll failed"
             let r = s.reset_stream(sid, http.H2Code.Internal)
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             return (r, false)
         }
         Option.Some { value: poller } => {
@@ -2760,7 +2762,7 @@ priv fn h2_tunnel_relay(
             let _closed: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
             let s_final: H2Session = if clean_end { s_end } else { s_end.reset_stream(sid, http.H2Code.Internal) }
             up_end.close()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             (s_final, false)
         }
     }
@@ -2799,7 +2801,7 @@ priv fn h2_process_connect(
                     let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
                     flow.status = 502u16
                     flow.error = msg.clone()
-                    let _ = finish_flow(ctx, flow)
+                    finish_flow_owned(ctx, flow_clone(flow))
                     return (s1, pump.stop)
                 }
             }
@@ -2810,7 +2812,7 @@ priv fn h2_process_connect(
                 std.sys.Net.close_quiet(move bridge_fd)
                 std.sys.Net.close_quiet(move child_fd)
                 flow.error = "client write failed"
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
                 return (s1.reset_stream(sid, http.H2Code.Internal), true)
             }
             flow.status = 200u16
@@ -2845,7 +2847,7 @@ priv fn h2_process_connect(
                 let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
                 flow.status = 502u16
                 flow.error = msg.clone()
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
                 (s1, pump.stop)
             }
             UpstreamResult.Open { br: upstream } => {
@@ -2854,7 +2856,7 @@ priv fn h2_process_connect(
                 if !sent {
                     upstream.close()
                     flow.error = "client write failed"
-                    let _ = finish_flow(ctx, flow)
+                    finish_flow_owned(ctx, flow_clone(flow))
                     return (s1.reset_stream(sid, http.H2Code.Internal), true)
                 }
                 flow.status = 200u16
@@ -2871,7 +2873,7 @@ priv fn h2_process_connect(
                 let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
                 flow.status = 502u16
                 flow.error = msg.clone()
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
                 (s1, pump.stop)
             }
             UpstreamResult.Open { br: upstream } => {
@@ -2892,7 +2894,7 @@ priv fn h2_process_connect(
                         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
                         flow.status = 502u16
                         flow.error = msg.clone()
-                        let _ = finish_flow(ctx, flow)
+                        finish_flow_owned(ctx, flow_clone(flow))
                         return (s1, pump.stop)
                     }
                 }
@@ -2910,7 +2912,7 @@ priv fn h2_process_connect(
                         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
                         flow.status = 502u16
                         flow.error = msg.clone()
-                        let _ = finish_flow(ctx, flow)
+                        finish_flow_owned(ctx, flow_clone(flow))
                         (s1, pump.stop)
                     }
                     _ => {
@@ -2923,7 +2925,7 @@ priv fn h2_process_connect(
                                 let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
                                 flow.status = 502u16
                                 flow.error = msg.clone()
-                                let _ = finish_flow(ctx, flow)
+                                finish_flow_owned(ctx, flow_clone(flow))
                                 (s1, pump.stop)
                             }
                             RespRead.Error { message } => {
@@ -2933,7 +2935,7 @@ priv fn h2_process_connect(
                                 let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
                                 flow.status = 502u16
                                 flow.error = msg.clone()
-                                let _ = finish_flow(ctx, flow)
+                                finish_flow_owned(ctx, flow_clone(flow))
                                 (s1, pump.stop)
                             }
                             RespRead.Ok { head: resp_head, raw: _ } => {
@@ -2944,7 +2946,7 @@ priv fn h2_process_connect(
                                     let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
                                     flow.status = 502u16
                                     flow.error = msg.clone()
-                                    let _ = finish_flow(ctx, flow)
+                                    finish_flow_owned(ctx, flow_clone(flow))
                                     return (s1, pump.stop)
                                 }
                                 flow.status = 200u16
@@ -2955,7 +2957,7 @@ priv fn h2_process_connect(
                                 if !sent {
                                     upstream.close()
                                     flow.error = "client write failed"
-                                    let _ = finish_flow(ctx, flow)
+                                    finish_flow_owned(ctx, flow_clone(flow))
                                     return (s1.reset_stream(sid, http.H2Code.Internal), true)
                                 }
                                 h2_tunnel_relay(s1, mut pending, mut ready, cap, sid, upstream, true, ctx, mut flow)
@@ -3002,7 +3004,7 @@ priv fn h2_streaming_intercept_h1(
         flow.resp_body = rule_body.clone()
         flow.resp_body_len = rule_body.len
         flow.error = "blocked by rule ${rout.matched}"
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
     if intercept_resp {
@@ -3030,7 +3032,7 @@ priv fn h2_streaming_intercept_h1(
                 flow.resp_body_len = flow.resp_body.len
                 flow.matched_rule = "intercept"
                 flow.error = msg.clone()
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
                 return (s1, pump.stop)
             }
             "edit" => {
@@ -3044,7 +3046,7 @@ priv fn h2_streaming_intercept_h1(
                     flow.resp_body_len = res.body.len
                     flow.resp_truncated = false
                     flow.matched_rule = "intercept"
-                    let _ = finish_flow(ctx, flow)
+                    finish_flow_owned(ctx, flow_clone(flow))
                     return (s1, pump.stop)
                 }
                 flow.resp_headers = mut_headers.clone()
@@ -3058,7 +3060,7 @@ priv fn h2_streaming_intercept_h1(
     let (s1, pump, _ok, _err) = h2_relay_h1_body(s, mut pending, mut ready, cap, stream, upstream, resp_head.framing, is_head, final_status, final_headers, mut flow)
     flow.kind = if is_sse { "sse" } else { "http" }
     if pump.reset { flow.error = "client reset stream" }
-    let _ = finish_flow(ctx, flow)
+    finish_flow_owned(ctx, flow_clone(flow))
     (s1, pump.stop)
 }
 
@@ -3099,7 +3101,7 @@ priv fn h2_up_stream_headers(
         flow.resp_body = "${msg}\n"
         flow.resp_body_len = flow.resp_body.len
         flow.error = msg.clone()
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
     let rout: RuleOutcome = apply_rules(resp_rules, stv.headers, "", stv.status)
@@ -3117,7 +3119,7 @@ priv fn h2_up_stream_headers(
         flow.resp_body = rule_body.clone()
         flow.resp_body_len = rule_body.len
         flow.error = "blocked by rule ${rout.matched}"
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
     if intercept_resp {
@@ -3145,7 +3147,7 @@ priv fn h2_up_stream_headers(
                 flow.resp_body_len = flow.resp_body.len
                 flow.matched_rule = "intercept"
                 flow.error = msg.clone()
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
                 return (s1, pump.stop)
             }
             "edit" => {
@@ -3159,7 +3161,7 @@ priv fn h2_up_stream_headers(
                     flow.resp_body_len = res.body.len
                     flow.resp_truncated = false
                     flow.matched_rule = "intercept"
-                    let _ = finish_flow(ctx, flow)
+                    finish_flow_owned(ctx, flow_clone(flow))
                     return (s1, pump.stop)
                 }
                 flow.resp_headers = mut_headers.clone()
@@ -3282,7 +3284,7 @@ priv fn h2_process_ws_upstream_h2(
         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
         flow.status = 502u16
         flow.error = msg.clone()
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
     let auth_hdr: str = if authority.len > 0u64 { authority.clone() } else { host_for_header(host, port) }
@@ -3310,7 +3312,7 @@ priv fn h2_process_ws_upstream_h2(
         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
         flow.status = 502u16
         flow.error = msg.clone()
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
     let head_res: (H2Session, bool, u16, str, bool) = loop (u: H2Session = up2) {
@@ -3348,7 +3350,7 @@ priv fn h2_process_ws_upstream_h2(
         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 502u16, "Content-Type: text/plain\r\n", body)
         flow.status = 502u16
         flow.error = msg.clone()
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (s1, pump.stop)
     }
     flow.status = up_status
@@ -3359,7 +3361,7 @@ priv fn h2_process_ws_upstream_h2(
     if !sent || head_end {
         up_end.close()
         if !sent { flow.error = "client write failed" }
-        let _ = finish_flow(ctx, flow)
+        finish_flow_owned(ctx, flow_clone(flow))
         return (d1, false)
     }
     h2_tunnel_relay_h2_up(d1, mut pending, mut ready, cap, sid, up_end, uid, ctx, mut flow)
@@ -3391,7 +3393,7 @@ priv fn h2_tunnel_relay_h2_up(
             let d1: H2Session = d.reset_stream(dsid, http.H2Code.Internal)
             up.close()
             flow.error = "poll failed"
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             (d1, false)
         }
         Option.Some { value: poller } => {
@@ -3565,7 +3567,7 @@ priv fn h2_tunnel_relay_h2_up(
             let _closed: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
             let d_final: H2Session = if clean_end { d_end } else { d_end.reset_stream(dsid, http.H2Code.Internal) }
             u_end.close()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             (d_final, false)
         }
     }
@@ -3627,7 +3629,7 @@ priv fn h2_cleanup_actives(move v: Vec<H2Active>, ctx: ProxyCtx) -> () needs { s
                     H2UpLink.H1 { br } => br.close(),
                     H2UpLink.H2 { up, uid: _ } => up.close(),
                 }
-                let _ = finish_flow(ctx, flow)
+                finish_flow_owned(ctx, flow_clone(flow))
             }
             Option.None => break,
         }
@@ -3650,7 +3652,7 @@ priv fn h2_active_step(
     match move upstream {
         H2UpLink.H2 { up, uid: _ } => {
             up.close()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             (s, H2StepOut.Done)
         }
         H2UpLink.H1 { br } => {
@@ -3672,7 +3674,7 @@ priv fn h2_active_step(
                             flow.resp_body_len = flow.resp_body.len
                             flow.matched_rule = "intercept"
                             flow.error = msg.clone()
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             let _ = pump
                             return (s1, H2StepOut.Done)
                         }
@@ -3687,7 +3689,7 @@ priv fn h2_active_step(
                                 flow.resp_body_len = res.body.len
                                 flow.resp_truncated = false
                                 flow.matched_rule = "intercept"
-                                let _ = finish_flow(ctx, flow)
+                                finish_flow_owned(ctx, flow_clone(flow))
                                 let _ = pump
                                 return (s1, H2StepOut.Done)
                             }
@@ -3705,12 +3707,12 @@ priv fn h2_active_step(
                         if !sent || s1.broken().len > 0u64 {
                             br.close()
                             flow.error = "client write failed"
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             return (s1, H2StepOut.Done)
                         }
                         if bodyless {
                             flow.kind = if headers_contain_type(flow.resp_headers, "text/event-stream") { "sse" } else { "http" }
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             if keep_alive {
                                 return (s1, H2StepOut.Keep { conn: H1PoolConn { br: br, host: host, port: port, scheme: scheme } })
                             }
@@ -3737,7 +3739,7 @@ priv fn h2_active_step(
                         flow.resp_body = "${msg}\n"
                         flow.resp_body_len = flow.resp_body.len
                         flow.error = msg.clone()
-                        let _ = finish_flow(ctx, flow)
+                        finish_flow_owned(ctx, flow_clone(flow))
                         let _ = pump
                         (s1, H2StepOut.Done)
                     }
@@ -3751,7 +3753,7 @@ priv fn h2_active_step(
                         flow.resp_body = "${msg}\n"
                         flow.resp_body_len = flow.resp_body.len
                         flow.error = msg.clone()
-                        let _ = finish_flow(ctx, flow)
+                        finish_flow_owned(ctx, flow_clone(flow))
                         let _ = pump
                         (s1, H2StepOut.Done)
                     }
@@ -3771,7 +3773,7 @@ priv fn h2_active_step(
                                 flow.resp_body_len = out.body.len
                                 flow.error = "blocked by rule ${out.matched}"
                                 flow.matched_rule = out.matched.clone()
-                                let _ = finish_flow(ctx, flow)
+                                finish_flow_owned(ctx, flow_clone(flow))
                                 return (s1, H2StepOut.Done)
                             }
                             rstatus = out.status
@@ -3817,12 +3819,12 @@ priv fn h2_active_step(
                         if !sent || s1.broken().len > 0u64 {
                             up2.close()
                             flow.error = "client write failed"
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             return (s1, H2StepOut.Done)
                         }
                         if bodyless {
                             flow.kind = if headers_contain_type(flow.resp_headers, "text/event-stream") { "sse" } else { "http" }
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             if reuse_ok {
                                 return (s1, H2StepOut.Keep { conn: H1PoolConn { br: up2, host: host, port: port, scheme: scheme } })
                             }
@@ -3861,12 +3863,12 @@ priv fn h2_active_step(
                             if !ok {
                                 up3.close()
                                 flow.error = "client write failed"
-                                let _ = finish_flow(ctx, flow)
+                                finish_flow_owned(ctx, flow_clone(flow))
                                 return (s1, H2StepOut.Done)
                             }
                             if end {
                                 flow.kind = if headers_contain_type(flow.resp_headers, "text/event-stream") { "sse" } else { "http" }
-                                let _ = finish_flow(ctx, flow)
+                                finish_flow_owned(ctx, flow_clone(flow))
                                 if keep_alive {
                                     return (s1, H2StepOut.Keep { conn: H1PoolConn { br: up3, host: host, port: port, scheme: scheme } })
                                 }
@@ -3879,7 +3881,7 @@ priv fn h2_active_step(
                             up2.close()
                             let s1: H2Session = s.reset_stream(did, http.H2Code.Internal)
                             flow.error = "upstream response truncated"
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             (s1, H2StepOut.Done)
                         }
                         IoFlow.WouldBlock => (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } }),
@@ -3887,7 +3889,7 @@ priv fn h2_active_step(
                             up2.close()
                             let s1: H2Session = s.reset_stream(did, http.H2Code.Internal)
                             flow.error = message.clone()
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             (s1, H2StepOut.Done)
                         }
                     }
@@ -3907,7 +3909,7 @@ priv fn h2_active_step(
                                     up2.close()
                                     let s1: H2Session = s.reset_stream(did, http.H2Code.Internal)
                                     flow.error = msg.clone()
-                                    let _ = finish_flow(ctx, flow)
+                                    finish_flow_owned(ctx, flow_clone(flow))
                                     (s1, H2StepOut.Done)
                                 }
                                 Result.Ok { value: consumed } => {
@@ -3926,12 +3928,12 @@ priv fn h2_active_step(
                                         if !ok {
                                             up3.close()
                                             flow.error = "client write failed"
-                                            let _ = finish_flow(ctx, flow)
+                                            finish_flow_owned(ctx, flow_clone(flow))
                                             return (s1, H2StepOut.Done)
                                         }
                                         if done {
                                             flow.kind = if headers_contain_type(flow.resp_headers, "text/event-stream") { "sse" } else { "http" }
-                                            let _ = finish_flow(ctx, flow)
+                                            finish_flow_owned(ctx, flow_clone(flow))
                                             if keep_alive {
                                                 return (s1, H2StepOut.Keep { conn: H1PoolConn { br: up3, host: host, port: port, scheme: scheme } })
                                             }
@@ -3957,14 +3959,14 @@ priv fn h2_active_step(
                                     } else {
                                         flow.error = "client write failed"
                                     }
-                                    let _ = finish_flow(ctx, flow)
+                                    finish_flow_owned(ctx, flow_clone(flow))
                                     (s1, H2StepOut.Done)
                                 }
                                 Result.Err(msg) => {
                                     up2.close()
                                     let s1: H2Session = s.reset_stream(did, http.H2Code.Internal)
                                     flow.error = msg.clone()
-                                    let _ = finish_flow(ctx, flow)
+                                    finish_flow_owned(ctx, flow_clone(flow))
                                     (s1, H2StepOut.Done)
                                 }
                             }
@@ -3974,7 +3976,7 @@ priv fn h2_active_step(
                             up2.close()
                             let s1: H2Session = s.reset_stream(did, http.H2Code.Internal)
                             flow.error = message.clone()
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             (s1, H2StepOut.Done)
                         }
                     }
@@ -3994,7 +3996,7 @@ priv fn h2_active_step(
                             if !ok {
                                 up2.close()
                                 flow.error = "client write failed"
-                                let _ = finish_flow(ctx, flow)
+                                finish_flow_owned(ctx, flow_clone(flow))
                                 return (s1, H2StepOut.Done)
                             }
                             (s1, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } })
@@ -4008,7 +4010,7 @@ priv fn h2_active_step(
                             } else {
                                 flow.error = "client write failed"
                             }
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             (s1, H2StepOut.Done)
                         }
                         IoFlow.WouldBlock => (s, H2StepOut.Continue { active: H2Active { did: did, flow: flow, upstream: H2UpLink.H1 { br: up2 }, phase: phase, frame_kind: frame_kind, rem: rem, dec: dec, is_head: is_head, host: host, port: port, scheme: scheme, keep_alive: keep_alive, wait_iid: wait_iid } }),
@@ -4016,7 +4018,7 @@ priv fn h2_active_step(
                             up2.close()
                             let s1: H2Session = s.reset_stream(did, http.H2Code.Internal)
                             flow.error = message.clone()
-                            let _ = finish_flow(ctx, flow)
+                            finish_flow_owned(ctx, flow_clone(flow))
                             (s1, H2StepOut.Done)
                         }
                     }
@@ -4198,7 +4200,7 @@ priv fn h2_cleanup_pool(move v: Vec<H2PoolConn>, ctx: ProxyCtx) needs { std.sys.
                         let H2PoolStream { uid: _, did: _, flow, headers_sent: _, waiting: _, wait_iid: _, wait_end: _, wait_body: _, wait_trailers: _, wait_has_trailers: _ } = st
                         let f: Flow = flow
                         f.error = "downstream closed"
-                        let _ = finish_flow(ctx, f)
+                        finish_flow_owned(ctx, flow_clone(f))
                     }
                     session.close()
                 }
@@ -4231,7 +4233,7 @@ priv fn h2_pool_finish_stream(
                 f.kind = if headers_contain_type(f.resp_headers, "text/event-stream") { "sse" } else { "http" }
             }
             let ds2: H2Session = if reset_downstream { ds.reset_stream(did, http.H2Code.Internal) } else { ds }
-            let _ = finish_flow(ctx, f)
+            finish_flow_owned(ctx, flow_clone(f))
             ds2
         }
         Option.None => ds,
@@ -4252,7 +4254,7 @@ priv fn h2_pool_fail_all(
                 let f: Flow = flow
                 f.error = error.clone()
                 ds = ds.reset_stream(did, http.H2Code.Internal)
-                let _ = finish_flow(ctx, f)
+                finish_flow_owned(ctx, flow_clone(f))
             }
             Option.None => break,
         }
@@ -4688,7 +4690,7 @@ priv fn h2_fast_error(
     flow.resp_body = "${msg}\n"
     flow.resp_body_len = flow.resp_body.len
     flow.error = msg.clone()
-    let _ = finish_flow(ctx, flow)
+    finish_flow_owned(ctx, flow_clone(flow))
     (s1, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: pump.stop })
 }
 
@@ -4788,19 +4790,20 @@ priv fn h2_start_fast(
     if item.reset {
         let f: Flow = flow_clone(flow)
         f.error = "stream reset by client"
-        let _ = finish_flow(ctx, f)
+        finish_flow_owned(ctx, flow_clone(f))
         return (s, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: false })
     }
     if !item.complete {
         let f: Flow = flow_clone(flow)
         f.error = "stream ended before request completed"
-        let _ = finish_flow(ctx, f)
+        finish_flow_owned(ctx, flow_clone(f))
         return (s, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: false })
     }
     if item.truncated {
         return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 413u16, "request body exceeds 100 MiB HTTP/2 limit", move flow, move pool, move h1pool)
     }
-    if !secured && !auth_proxy_ok(ctx.store, hdrs0) {
+    let plan: RequestPlan = store_request_plan(ctx.store, host.clone(), method.clone(), target.clone(), false, hdrs0.clone(), !secured)
+    if !plan.auth_ok {
         let msg: str = "proxy authentication required"
         let body: Vec<u8> = std.bytes.of_str("${msg}\n")
         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, sid, 407u16, "Content-Type: text/plain\r\nProxy-Authenticate: Basic realm=\"bloodprxy\"\r\n", body)
@@ -4810,12 +4813,13 @@ priv fn h2_start_fast(
         f.resp_body = "${msg}\n"
         f.resp_body_len = f.resp_body.len
         f.error = msg
-        let _ = finish_flow(ctx, f)
+        finish_flow_owned(ctx, flow_clone(f))
         return (s1, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: pump.stop })
     }
+    let plan_intercept_req: bool = plan.intercept_req
     let body: Vec<u8> = move item.body
     let hdrs: str = hdrs0.clone()
-    let req_rules: Vec<Rule> = store_rules_clone(ctx.store, "request", host.clone(), method.clone(), target.clone())
+    let req_rules: Vec<Rule> = plan.rules
     if req_rules.len() > 0u64 {
         let body_text: str = std.text.from_utf8_lossy(body.view_of())
         let out: RuleOutcome = apply_rules(req_rules, hdrs.clone(), body_text, 0u16)
@@ -4828,7 +4832,7 @@ priv fn h2_start_fast(
             flow.resp_body_len = flow.resp_body.len
             flow.error = "blocked by rule ${out.matched}"
             flow.matched_rule = out.matched.clone()
-            let _ = finish_flow(ctx, flow)
+            finish_flow_owned(ctx, flow_clone(flow))
             return (s1, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: pump.stop })
         }
         hdrs = out.headers.clone()
@@ -4840,7 +4844,7 @@ priv fn h2_start_fast(
         flow.req_content_type = header_lookup(hdrs.clone(), "content-type") ?? ""
         flow.matched_rule = out.matched.clone()
     }
-    if store_intercept_enabled(ctx.store, "request") {
+    if plan_intercept_req {
         let body_text: str = std.text.from_utf8_lossy(body.view_of())
         let item_i: InterceptItem = InterceptItem {
             phase: "request",
@@ -4900,8 +4904,12 @@ priv fn h2_start_fast_continue(
         }
         H2LocalTake.Empty => (),
     }
-    let h1pool1: Vec<H1PoolConn> = h1pool
-    let h1take: H1PoolTake = h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone())
+    let local_h1_pair: (Vec<H1PoolConn>, H1PoolTake) = h1_pool_take(move h1pool, host.clone(), port, scheme.clone())
+    let h1pool1: Vec<H1PoolConn> = local_h1_pair.0
+    let h1take: H1PoolTake = match move local_h1_pair.1 {
+        H1PoolTake.Conn { conn } => H1PoolTake.Conn { conn: conn },
+        H1PoolTake.Empty => h1_pool_acquire(ctx.h1_pool, host.clone(), port, scheme.clone()),
+    }
     match h1take {
         H1PoolTake.Conn { conn } => {
             let H1PoolConn { br: pbr, host: _, port: _, scheme: _ } = move conn

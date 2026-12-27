@@ -1,0 +1,124 @@
+/// HTTP/3 QUIC load generator for the benchmark harness.
+namespace bloodprxy.bench
+
+pub fn h3_worker(
+    _id: u64,
+    h3_addr_text: str,
+    h3_host: str,
+    ca_pem_path: str,
+    authority: str,
+    path: str,
+    expected_bytes: u64,
+    warmup_end_ns: u64,
+    deadline_ns: u64,
+) -> WorkerStats needs { quic.Native, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let out0: WorkerStats = WorkerStats { samples: [], errors: 0u64, error_message: "", bytes: 0u64, end_ns: deadline_ns }
+    let pem_res: Result<Vec<u8>, std.sys.IoError> = try { Result.Ok(std.sys.Fs.read(ca_pem_path.clone())?) } catch { e => Result.Err(e) }
+    let pem: Vec<u8> = match pem_res {
+        Result.Ok { value: v } => v,
+        Result.Err { error: e } => {
+            out0.errors = 1u64
+            out0.error_message = std.text.show(e)
+            out0.end_ns = std.perf.now_ns()
+            return out0
+        }
+    }
+    let remote: std.sys.SocketAddr = match parse_socket_addr(h3_addr_text) {
+        Result.Ok { value: a } => a,
+        Result.Err { error: e } => {
+            out0.errors = 1u64
+            out0.error_message = std.text.show(e)
+            out0.end_ns = std.perf.now_ns()
+            return out0
+        }
+    }
+    let qcfg: quic.ClientConfig = quic.ClientConfig {
+        server_name: h3_host.clone(),
+        alpn: [http.h3.ALPN],
+        ca_pem: Option.Some { value: std.bytes.Bytes.from_vec(pem) },
+        verify: quic.VerifyMode.VerifyPeer,
+        transport: quic.TransportConfig {},
+    }
+    let connect_res: Result<http.h3.Client, http.h3.Error> = try {
+        Result.Ok(http.h3.Client.connect(remote, qcfg, http.h3.Config {})?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let cli: http.h3.Client = match connect_res {
+        Result.Ok { value: c } => c,
+        Result.Err { error: e } => {
+            out0.errors = 1u64
+            out0.error_message = std.text.show(e)
+            out0.end_ns = std.perf.now_ns()
+            return out0
+        }
+    }
+    let result: (http.h3.Client, WorkerStats) = loop (cur: http.h3.Client = cli, out: WorkerStats = out0) {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns {
+            out.end_ns = now
+            break (cur, out)
+        }
+        let req: http.h3.Request = http.h3.Request {
+            method: "GET",
+            scheme: "http",
+            authority: authority.clone(),
+            path: path.clone(),
+        }
+        let t0: u64 = now
+        let send_res: Result<quic.StreamId, http.h3.Error> = try {
+            Result.Ok(cur.send_request(req)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let sid: quic.StreamId = match send_res {
+            Result.Ok { value: s } => s,
+            Result.Err { error: e } => {
+                out.errors += 1u64
+                if out.error_message.len == 0u64 { out.error_message = std.text.show(e) }
+                out.end_ns = std.perf.now_ns()
+                break (cur, out)
+            }
+        }
+        let recv_res: Result<http.h3.Response, http.h3.Error> = try {
+            Result.Ok(cur.recv_response(sid, 5_000u64)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        let resp: http.h3.Response = match recv_res {
+            Result.Ok { value: r } => r,
+            Result.Err { error: e } => {
+                out.errors += 1u64
+                if out.error_message.len == 0u64 { out.error_message = std.text.show(e) }
+                out.end_ns = std.perf.now_ns()
+                break (cur, out)
+            }
+        }
+        let status: u16 = resp.status
+        let body_len: u64 = resp.body.len()
+        if status != 200u16 || (expected_bytes > 0u64 && body_len != expected_bytes) {
+            out.errors += 1u64
+            if out.error_message.len == 0u64 { out.error_message = "unexpected HTTP/3 response status ${status} bytes ${body_len}" }
+            out.end_ns = std.perf.now_ns()
+            break (cur, out)
+        }
+        let t1: u64 = std.perf.now_ns()
+        if t0 >= warmup_end_ns {
+            out.samples.push(if t1 > t0 { t1 - t0 } else { 0u64 })
+            out.bytes += body_len
+        }
+        out.end_ns = t1
+        continue(cur, out)
+    }
+    let (c_end, out_end) = result
+    http.h3.Client.close(c_end, http.h3.ERR_NO_ERROR, "benchmark done")
+    out_end
+}
+
+priv fn parse_socket_addr(text: str) -> Result<std.sys.SocketAddr, BenchError> {
+    try {
+        Result.Ok(std.sys.SocketAddr.parse(text)?)
+    } catch {
+        e => Result.Err(bench_err(e)),
+    }
+}

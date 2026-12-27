@@ -1,0 +1,435 @@
+/// Cleartext HTTP/2 (h2c prior knowledge) load generator for the benchmark harness.
+namespace bloodprxy.bench
+
+pub enum H2Out {
+    Event { event: http.H2StreamEvent },
+    Progress,
+    Eof,
+    Error { message: str },
+}
+
+pub linear struct H2Client {
+    priv conn: NetConn,
+    priv h: http.H2Conn,
+    priv rx: std.bytes.Bytes,
+    priv at: u64,
+    priv out: std.bytes.Bytes,
+    priv broken: str,
+    priv eof: bool,
+}
+
+@derive(Eq, Show, Copy)
+pub struct H2BenchStream {
+    pub id: u32 = 0u32,
+    pub start_ns: u64 = 0u64,
+    pub received: u64 = 0u64,
+}
+
+priv fn h2_broken(move s: H2Client, message: str) -> H2Client {
+    let H2Client { conn, h, rx, at, out, broken: _, eof } = move s
+    H2Client { conn: conn, h: h, rx: rx, at: at, out: out, broken: message.clone(), eof: eof }
+}
+
+priv fn h2_flush(move s: H2Client) -> H2Client needs { std.sys.Net } {
+    if s.broken.len > 0u64 || s.out.len() == 0u64 { return s }
+    let H2Client { conn, h, rx, at, out, broken, eof } = move s
+    let (c2, err) = conn.write_all(out.view_of())
+    out.clear()
+    let br: str = if err.len > 0u64 { err.clone() } else { broken }
+    H2Client { conn: c2, h: h, rx: rx, at: at, out: out, broken: br, eof: eof }
+}
+
+pub fn h2_open(addr_text: str) -> H2Client needs { std.sys.Net } fails { BenchError } {
+    let conn: NetConn = try { bench_dial(addr_text)? } catch { e => fail e }
+    let cfg: http.H2Config = http.H2Config.streaming()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let h: http.H2Conn = http.H2Conn.open(http.H2Role.Client, cfg, mut out)
+    let c0: H2Client = H2Client {
+        conn: conn,
+        h: h,
+        rx: std.bytes.Bytes.new(),
+        at: 0u64,
+        out: out,
+        broken: "",
+        eof: false,
+    }
+    h2_flush(c0)
+}
+
+pub fn H2Client.open_stream(move s: H2Client, authority: str, path: str) -> (H2Client, u32, bool) needs { std.sys.Net } {
+    if s.broken.len > 0u64 { return (s, 0u32, false) }
+    let headers: Vec<http.H2Field> = [
+        http.H2Field.new(std.bytes.of_str(":method").view_of(), std.bytes.of_str("GET").view_of()),
+        http.H2Field.new(std.bytes.of_str(":scheme").view_of(), std.bytes.of_str("http").view_of()),
+        http.H2Field.new(std.bytes.of_str(":authority").view_of(), std.bytes.of_str(authority).view_of()),
+        http.H2Field.new(std.bytes.of_str(":path").view_of(), std.bytes.of_str(path).view_of()),
+    ]
+    let H2Client { conn, h, rx, at, out, broken, eof } = move s
+    let res: Result<u32, http.H2Error> = try {
+        let id: u32 = h.open_stream(move headers, true, mut out)?
+        Result.Ok(id)
+    } catch {
+        e => Result.Err(e)
+    }
+    let c0: H2Client = H2Client { conn: conn, h: h, rx: rx, at: at, out: out, broken: broken, eof: eof }
+    let c1: H2Client = h2_flush(c0)
+    match res {
+        Result.Ok { value: id } => {
+            if c1.broken.len > 0u64 { (c1, id, false) } else { (c1, id, true) }
+        }
+        Result.Err { error: e } => {
+            let msg: str = std.text.show(e)
+            (h2_broken(c1, msg), 0u32, false)
+        }
+    }
+}
+
+pub fn H2Client.release_data(move s: H2Client, stream: u32, n: u64) -> H2Client needs { std.sys.Net } {
+    if s.broken.len > 0u64 || n == 0u64 { return s }
+    let H2Client { conn, h, rx, at, out, broken, eof } = move s
+    let res: Result<(), http.H2Error> = try {
+        h.release_stream_capacity(stream, n, mut out)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    let c0: H2Client = H2Client { conn: conn, h: h, rx: rx, at: at, out: out, broken: broken, eof: eof }
+    let c1: H2Client = h2_flush(c0)
+    match res {
+        Result.Ok { value: _ } => c1,
+        Result.Err { error: e } => h2_broken(c1, std.text.show(e)),
+    }
+}
+
+pub fn H2Client.read_event(move s: H2Client) -> (H2Client, H2Out) needs { std.sys.Net } {
+    let start: H2Client = h2_flush(s)
+    if start.broken.len > 0u64 {
+        let msg: str = start.broken.clone()
+        return (start, H2Out.Error { message: msg })
+    }
+    if start.eof { return (start, H2Out.Eof) }
+    let H2Client { conn, h, rx, at, out, broken, eof } = move start
+    let result: (NetConn, http.H2Conn, std.bytes.Bytes, u64, std.bytes.Bytes, str, bool, H2Out) = loop (
+        c: NetConn = conn,
+        hh: http.H2Conn = h,
+        buf: std.bytes.Bytes = rx,
+        cursor: u64 = at,
+        tx: std.bytes.Bytes = out,
+        br: str = broken,
+        pe: bool = eof,
+    ) {
+        if br.len > 0u64 {
+            break (c, hh, buf, cursor, tx, br.clone(), pe, H2Out.Error { message: br })
+        }
+        if pe {
+            break (c, hh, buf, cursor, tx, "", true, H2Out.Eof)
+        }
+        if cursor >= buf.len() {
+            // Drop already consumed prefix before reading more.
+            let c0: NetConn = c
+            if cursor > 0u64 && buf.len() > 0u64 { buf.consume(cursor) }
+            let (nc, ro) = c0.read_some(65_536u64)
+            match ro {
+                ReadOut.Data { bytes } => {
+                    buf.push_bytes(bytes)
+                    continue(nc, hh, buf, 0u64, tx, "", pe)
+                }
+                ReadOut.Eof => {
+                    let fin: Result<(), str> = try {
+                        hh.finish()?
+                        Result.Ok(())
+                    } catch {
+                        e => Result.Err(std.text.show(e))
+                    }
+                    match fin {
+                        Result.Ok(_) => break (nc, hh, buf, 0u64, tx, "", true, H2Out.Eof),
+                        Result.Err(msg) => break (nc, hh, buf, 0u64, tx, msg.clone(), true, H2Out.Error { message: msg }),
+                    }
+                }
+                ReadOut.Error { message } => break (nc, hh, buf, 0u64, tx, message.clone(), pe, H2Out.Error { message: message }),
+            }
+        }
+        let before: u64 = cursor
+        let rec: Result<Option<http.H2StreamEvent>, http.H2Error> = try {
+            let ev: Option<http.H2StreamEvent> = hh.receive_stream(buf.view_of(), mut cursor, mut tx)?
+            Result.Ok(ev)
+        } catch {
+            e => Result.Err(e)
+        }
+        // Flush any WINDOW_UPDATE / queued output produced by receive_stream.
+        let H2Client { conn: c2, h: h2, rx: rx2, at: at2, out: out2, broken: br2, eof: eof2 } = h2_flush(H2Client { conn: c, h: hh, rx: buf, at: cursor, out: tx, broken: "", eof: pe })
+        let (nc2, hh2, buf2, cursor2, tx2, br3, pe2) = (c2, h2, rx2, at2, out2, br2, eof2)
+        match rec {
+            Result.Err { error: e } => {
+                let msg: str = std.text.show(e)
+                break (nc2, hh2, buf2, cursor2, tx2, msg.clone(), pe2, H2Out.Error { message: msg })
+            }
+            Result.Ok { value: ev_opt } => {
+                if br3.len > 0u64 {
+                    break (nc2, hh2, buf2, cursor2, tx2, br3.clone(), pe2, H2Out.Error { message: br3 })
+                }
+                match ev_opt {
+                    Option.Some { value: ev } => break (nc2, hh2, buf2, cursor2, tx2, "", pe2, H2Out.Event { event: ev }),
+                    Option.None => {
+                        if cursor2 == before && cursor2 < buf2.len() {
+                            // Partial frame remains: compact and read more.
+                            if cursor2 > 0u64 { buf2.consume(cursor2) }
+                            let (nc3, ro) = nc2.read_some(65_536u64)
+                            match ro {
+                                ReadOut.Data { bytes } => {
+                                    buf2.push_bytes(bytes)
+                                    continue(nc3, hh2, buf2, 0u64, tx2, "", pe2)
+                                }
+                                ReadOut.Eof => {
+                                    let fin: Result<(), str> = try {
+                                        hh2.finish()?
+                                        Result.Ok(())
+                                    } catch {
+                                        e => Result.Err(std.text.show(e))
+                                    }
+                                    match fin {
+                                        Result.Ok(_) => break (nc3, hh2, buf2, 0u64, tx2, "", true, H2Out.Eof),
+                                        Result.Err(msg) => break (nc3, hh2, buf2, 0u64, tx2, msg.clone(), true, H2Out.Error { message: msg }),
+                                    }
+                                }
+                                ReadOut.Error { message } => break (nc3, hh2, buf2, 0u64, tx2, message.clone(), pe2, H2Out.Error { message: message }),
+                            }
+                        }
+                        if cursor2 > before {
+                            break (nc2, hh2, buf2, cursor2, tx2, "", pe2, H2Out.Progress)
+                        }
+                        continue(nc2, hh2, buf2, cursor2, tx2, "", pe2)
+                    }
+                }
+            }
+        }
+    }
+    let (c, hh, buf, cursor, tx, br, pe, outcome) = result
+    (H2Client { conn: c, h: hh, rx: buf, at: cursor, out: tx, broken: br, eof: pe }, outcome)
+}
+
+pub fn H2Client.close(move s: H2Client) needs { std.sys.Net } {
+    let H2Client { conn, h: _, .. } = move s
+    conn.close()
+}
+
+priv fn h2_status_of(headers: Vec<http.H2Field>) -> u16 {
+    let out: u16 = 0u16
+    for f in headers {
+        if std.bytes.eq(f.name.view_of(), b":status") {
+            out = (std.num.parse_u64(std.text.from_utf8_lossy(f.value.view_of())) ?? 0u64).to_u16()
+        }
+    }
+    out
+}
+
+priv fn h2_find_stream(streams: Vec<H2BenchStream>, id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < streams.len() {
+        if streams[i].id == id { return Option.Some { value: i } }
+        i += 1u64
+    }
+    Option.None
+}
+
+priv fn h2_add_stream(move s: H2Client, move streams: Vec<H2BenchStream>, authority: str, path: str, now: u64) -> (H2Client, Vec<H2BenchStream>, bool) needs { std.sys.Net } {
+    let (s2, id, ok) = s.open_stream(authority, path)
+    if !ok { return (s2, streams, false) }
+    streams.push(H2BenchStream { id: id, start_ns: now, received: 0u64 })
+    (s2, streams, true)
+}
+
+priv fn h2_finish_stream(
+    move s: H2Client,
+    move streams: Vec<H2BenchStream>,
+    move out: WorkerStats,
+    authority: str,
+    path: str,
+    id: u32,
+    now: u64,
+    warmup_end_ns: u64,
+    deadline_ns: u64,
+  ) -> (H2Client, Vec<H2BenchStream>, WorkerStats, bool) needs { std.sys.Net } {
+    match h2_find_stream(streams, id) {
+        Option.None => (s, streams, out, true),
+        Option.Some { value: idx } => {
+            let st: H2BenchStream = streams[idx]
+            let _removed = streams.try_remove(idx)
+            if st.start_ns >= warmup_end_ns {
+                out.samples.push(if now > st.start_ns { now - st.start_ns } else { 0u64 })
+                out.bytes += st.received
+            }
+            out.end_ns = now
+            if now < deadline_ns {
+                let (s2, st2, ok) = h2_add_stream(s, move streams, authority, path, now)
+                if !ok {
+                    out.errors += 1u64
+                    if out.error_message.len == 0u64 { out.error_message = "open_stream failed" }
+                    return (s2, st2, out, false)
+                }
+                return (s2, st2, out, true)
+            }
+            (s, streams, out, true)
+        }
+    }
+}
+
+pub fn h2_worker(
+    _id: u64,
+    listen_addr: str,
+    authority: str,
+    path: str,
+    streams_per_conn: u64,
+    warmup_end_ns: u64,
+    deadline_ns: u64,
+) -> WorkerStats needs { std.sys.Net } {
+    let s_cfg: u64 = if streams_per_conn == 0u64 { 1u64 } else { streams_per_conn }
+    let out0: WorkerStats = WorkerStats { samples: [], errors: 0u64, error_message: "", bytes: 0u64, end_ns: deadline_ns }
+    let opened: Result<H2Client, BenchError> = try { Result.Ok(h2_open(listen_addr.clone())?) } catch { e => Result.Err(e) }
+    let s0: H2Client = match opened {
+        Result.Ok { value: c } => c,
+        Result.Err { error: e } => {
+            out0.errors = 1u64
+            out0.error_message = std.text.show(e)
+            out0.end_ns = std.perf.now_ns()
+            return out0
+        }
+    }
+    let streams0: Vec<H2BenchStream> = Vec.with_capacity<H2BenchStream>(s_cfg)
+    let init: (H2Client, Vec<H2BenchStream>, WorkerStats, bool) = loop (
+        cur: H2Client = s0,
+        st: Vec<H2BenchStream> = streams0,
+        out: WorkerStats = out0,
+        n: u64 = 0u64,
+    ) {
+        if n >= s_cfg { break (cur, st, out, true) }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline_ns { break (cur, st, out, true) }
+        let (cur2, st2, ok) = h2_add_stream(cur, move st, authority, path, now)
+        if !ok {
+            out.errors += 1u64
+            if out.error_message.len == 0u64 { out.error_message = "initial open_stream failed" }
+            out.end_ns = now
+            break (cur2, st2, out, false)
+        }
+        continue(cur2, st2, out, n + 1u64)
+    }
+    let (sc0, streams1, out1, ok) = init
+    if !ok {
+        sc0.close()
+        return out1
+    }
+    let result: (H2Client, Vec<H2BenchStream>, WorkerStats, bool) = loop (
+        cur: H2Client = sc0,
+        st: Vec<H2BenchStream> = streams1,
+        out: WorkerStats = out1,
+        stop: bool = false,
+    ) {
+        if stop { break (cur, st, out, true) }
+        if st.len() == 0u64 {
+            let now0: u64 = std.perf.now_ns()
+            if now0 >= deadline_ns {
+                out.end_ns = now0
+                break (cur, st, out, true)
+            }
+            // Open a fresh batch if all streams completed.
+            let refill: (H2Client, Vec<H2BenchStream>, WorkerStats, bool) = loop (
+                c: H2Client = cur,
+                svec: Vec<H2BenchStream> = st,
+                o: WorkerStats = out,
+                k: u64 = 0u64,
+            ) {
+                let now: u64 = std.perf.now_ns()
+                if k >= s_cfg || now >= deadline_ns { break (c, svec, o, true) }
+                let (c2, sv2, ok2) = h2_add_stream(c, move svec, authority, path, now)
+                if !ok2 {
+                    o.errors += 1u64
+                    if o.error_message.len == 0u64 { o.error_message = "refill open_stream failed" }
+                    o.end_ns = now
+                    break (c2, sv2, o, false)
+                }
+                continue(c2, sv2, o, k + 1u64)
+            }
+            let (cr, sr, or, okr) = refill
+            if !okr { continue(cr, sr, or, true) }
+            continue(cr, sr, or, false)
+        }
+        let (cur2, ev) = cur.read_event()
+        match ev {
+            H2Out.Event { event } => {
+                match event {
+                    http.H2StreamEvent.Headers { stream, headers, end_stream } => {
+                        let status: u16 = h2_status_of(headers)
+                        if status != 200u16 {
+                            out.errors += 1u64
+                            if out.error_message.len == 0u64 { out.error_message = "unexpected H2 status ${status}" }
+                            out.end_ns = std.perf.now_ns()
+                            break (cur2, st, out, true)
+                        }
+                        if end_stream {
+                            let now: u64 = std.perf.now_ns()
+                            let (c3, s3, o3, ok3) = h2_finish_stream(cur2, move st, move out, authority, path, stream, now, warmup_end_ns, deadline_ns)
+                            if !ok3 { break (c3, s3, o3, true) }
+                            continue(c3, s3, o3, false)
+                        }
+                        continue(cur2, st, out, false)
+                    }
+                    http.H2StreamEvent.Data { stream, bytes, end_stream } => {
+                        let n: u64 = bytes.len()
+                        match h2_find_stream(st, stream) {
+                            Option.Some { value: idx } => {
+                                st[idx].received += n
+                            }
+                            Option.None => (),
+                        }
+                        let c3: H2Client = cur2.release_data(stream, n)
+                        if end_stream {
+                            let now: u64 = std.perf.now_ns()
+                            let (c4, s4, o4, ok4) = h2_finish_stream(c3, move st, move out, authority, path, stream, now, warmup_end_ns, deadline_ns)
+                            if !ok4 { break (c4, s4, o4, true) }
+                            continue(c4, s4, o4, false)
+                        }
+                        continue(c3, st, out, false)
+                    }
+                    http.H2StreamEvent.Trailers { stream, trailers: _ } => {
+                        let now: u64 = std.perf.now_ns()
+                        let (c3, s3, o3, ok3) = h2_finish_stream(cur2, move st, move out, authority, path, stream, now, warmup_end_ns, deadline_ns)
+                        if !ok3 { break (c3, s3, o3, true) }
+                        continue(c3, s3, o3, false)
+                    }
+                    http.H2StreamEvent.Informational { stream: _, headers: _ } => continue(cur2, st, out, false),
+                    http.H2StreamEvent.Reset { stream: _, code: _ } => {
+                        out.errors += 1u64
+                        if out.error_message.len == 0u64 { out.error_message = "stream reset" }
+                        out.end_ns = std.perf.now_ns()
+                        break (cur2, st, out, true)
+                    }
+                    http.H2StreamEvent.GoAway { last: _, code: _ } => {
+                        out.errors += 1u64
+                        if out.error_message.len == 0u64 { out.error_message = "goaway" }
+                        out.end_ns = std.perf.now_ns()
+                        break (cur2, st, out, true)
+                    }
+                }
+            }
+            H2Out.Progress => continue(cur2, st, out, false),
+            H2Out.Eof => {
+                if st.len() > 0u64 {
+                    out.errors += 1u64
+                    if out.error_message.len == 0u64 { out.error_message = "eof before responses complete" }
+                }
+                out.end_ns = std.perf.now_ns()
+                break (cur2, st, out, true)
+            }
+            H2Out.Error { message } => {
+                out.errors += 1u64
+                if out.error_message.len == 0u64 { out.error_message = message }
+                out.end_ns = std.perf.now_ns()
+                break (cur2, st, out, true)
+            }
+        }
+    }
+    let (c_end, _st_end, out_end, _) = result
+    c_end.close()
+    out_end
+}

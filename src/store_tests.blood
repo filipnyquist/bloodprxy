@@ -4,9 +4,9 @@ test "flow store captures lists filters and encodes JSON" {
     let store = store_new("127.0.0.1:8080", "127.0.0.1:8081", "/tmp/ca", "/tmp/ca/flows.jsonl", 100u64)
     let f1 = Flow { started_ms: 100u64, duration_ms: 5u64, method: "GET", host: "a.test", port: 80u16, path: "/one", status: 200u16, resp_body_len: 12u64 }
     let f2 = Flow { started_ms: 200u64, duration_ms: 9u64, method: "POST", host: "b.test", port: 443u16, path: "/two", status: 500u16, tls: true, mcp: true, mcp_tool: "lookup" }
-    let i1: u64 = store_add_flow(store, f1)
-    let i2: u64 = store_add_flow(store, f2)
-    assert i1 == 1u64 && i2 == 2u64
+    let i1: Option<u64> = store_record_flow_owned(store, move f1)
+    let i2: Option<u64> = store_record_flow_owned(store, move f2)
+    assert i1 == Option.Some { value: 1u64 } && i2 == Option.Some { value: 2u64 }
     let all: str = store_flows_json(store, "", "", "", 10u64, 0u64)
     assert all.contains("\"total\":2")
     assert all.contains("\"host\":\"b.test\"")
@@ -85,11 +85,11 @@ test "intercept queue pauses and resolves edited headers and body" {
 
 test "scope helpers filter capture and mark TLS passthrough" {
     let store = store_new("", "", "", "", 0u64)
-    assert store_scope_allowed(store, "anything.test")
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "anything.test", path: "/" }) == Option.Some { value: 1u64 }
     assert !store_tls_passthrough(store, "anything.test")
     store_set_scope(store, ["example.test"], ["pinned.test"])
-    assert store_scope_allowed(store, "api.example.test")
-    assert !store_scope_allowed(store, "other.test")
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "api.example.test", path: "/" }) == Option.Some { value: 2u64 }
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "other.test", path: "/" }) is Option.None
     assert store_tls_passthrough(store, "pinned.test")
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
@@ -145,8 +145,8 @@ test "history persists to flows.jsonl, reloads with ids, clears, and exports HAR
         assert restored == 2u64
         assert store_flow_clone(store, 5u64) is Option.Some { .. }
         assert store_flow_clone(store, 2u64) is Option.Some { .. }
-        let new_id: u64 = store_add_flow(store, Flow { method: "GET", host: "n.test", path: "/", status: 200u16 })
-        assert new_id == 6u64
+        let new_id: Option<u64> = store_record_flow_owned(store, Flow { method: "GET", host: "n.test", path: "/", status: 200u16 })
+        assert new_id == Option.Some { value: 6u64 }
         let har: str = store_export_har(store)
         assert har.contains("\"version\":\"1.2\"")
         assert har.contains("\"url\":\"https://h.test/a?x=1&y=2\"")
@@ -194,11 +194,11 @@ test "rules, scope, and intercept toggles persist through state.json" {
 
 test "H1 and H2 fast paths gate response rules and interception correctly" {
     let store = store_new("", "", "", "", 1u64)
-    assert store_request_rules_fast_enabled(store) && store_h2_fast_enabled(store)
+    assert store_request_plan(store, "a.test", "GET", "/", false, "", false).fast && store_h2_fast_enabled(store)
     let _r1: u64 = store_add_rule(store, Rule { name: "req", phase: "request", action: "set_header", header_name: "X-A", header_value: "1" })
-    assert store_request_rules_fast_enabled(store) && store_h2_fast_enabled(store)
+    assert store_request_plan(store, "a.test", "GET", "/", false, "", false).fast && store_h2_fast_enabled(store)
     let _r2: u64 = store_add_rule(store, Rule { name: "resp", phase: "response", action: "block" })
-    assert !store_request_rules_fast_enabled(store)
+    assert !store_request_plan(store, "a.test", "GET", "/", false, "", false).fast
     assert store_h2_fast_enabled(store)
     let _r3: u64 = store_add_rule(store, Rule { name: "resp-body", phase: "response", action: "replace_body", replace: "x" })
     assert !store_h2_fast_enabled(store)
@@ -206,7 +206,7 @@ test "H1 and H2 fast paths gate response rules and interception correctly" {
     let _del2: bool = store_delete_rule(store, 3u64)
     assert store_h2_fast_enabled(store)
     store_flags_set_ex(store, true, true, false, false, false)
-    assert !store_request_rules_fast_enabled(store) && store_h2_fast_enabled(store)
+    assert !store_request_plan(store, "a.test", "GET", "/", false, "", false).fast && store_h2_fast_enabled(store)
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }
 
@@ -228,13 +228,48 @@ test "leaf cache reuses unexpired certificates and drops expired entries" {
 test "capture scope and TLS passthrough match host boundaries and wildcards" {
     let store = store_new("", "", "", "", 1u64)
     store_set_scope(store, ["example.test", "*.wild.test"], ["pinned.test"])
-    assert store_scope_allowed(store, "example.test")
-    assert store_scope_allowed(store, "API.Example.Test")
-    assert store_scope_allowed(store, "api.wild.test")
-    assert !store_scope_allowed(store, "other.test")
-    assert !store_scope_allowed(store, "badexample.test")
-    assert !store_scope_allowed(store, "wild.test")
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "example.test", path: "/" }) is Option.Some { .. }
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "API.Example.Test", path: "/" }) is Option.Some { .. }
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "api.wild.test", path: "/" }) is Option.Some { .. }
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "other.test", path: "/" }) is Option.None
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "badexample.test", path: "/" }) is Option.None
+    assert store_record_flow_owned(store, Flow { method: "GET", host: "wild.test", path: "/" }) is Option.None
     assert store_tls_passthrough(store, "PINNED.TEST")
     assert !store_tls_passthrough(store, "evilpinned.test")
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}
+
+test "request plan merges auth, fast-path flag, interception, and rules" {
+    let store = store_new("", "", "", "", 1u64)
+    let hdr_ok: str = "Proxy-Authorization: Basic ${auth_token("user:pass")}\r\n"
+    let p0: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, "", false)
+    assert p0.auth_ok && p0.fast && !p0.intercept_req && p0.rules.len() == 0u64
+    store_set_auth(store, "user:pass", "")
+    assert !store_request_plan(store, "api.test", "GET", "/x", false, "", true).auth_ok
+    assert store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true).auth_ok
+    let _r1: u64 = store_add_rule(store, Rule { name: "req-set", phase: "request", action: "set_header", match_path: "/x", header_name: "X-A", header_value: "1" })
+    let p1: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true)
+    assert p1.fast && p1.rules.len() == 1u64
+    let p_strict: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", true, "", false)
+    assert !p_strict.fast
+    let _r2: u64 = store_add_rule(store, Rule { name: "resp-set", phase: "response", action: "set_header" })
+    assert !store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok.clone(), true).fast
+    store_flags_set_ex(store, true, true, false, false, false)
+    let p_int: RequestPlan = store_request_plan(store, "api.test", "GET", "/x", false, hdr_ok, true)
+    assert !p_int.fast && p_int.intercept_req
+    let _ = std.sync.Shared.release_mutex<FlowStore>(store)
+}
+
+test "owned flow recording enforces scope and assigns monotonic ids" {
+    let store = store_new("", "", "", "", 1u64)
+    store_set_scope(store, ["allowed.test"], [])
+    let blocked: Option<u64> = store_record_flow_owned(store, Flow { method: "GET", host: "other.test", path: "/" })
+    assert blocked is Option.None
+    let id1: Option<u64> = store_record_flow_owned(store, Flow { method: "GET", host: "api.allowed.test", path: "/a" })
+    let id2: Option<u64> = store_record_flow_owned(store, Flow { method: "GET", host: "allowed.test", path: "/b" })
+    assert id1 == Option.Some { value: 1u64 } && id2 == Option.Some { value: 2u64 }
+    let flows: str = store_flows_json(store, "", "", "", 10u64, 0u64)
+    assert flows.contains("\"total\":2")
+    assert store_flow_clone(store, 1u64) is Option.Some { .. }
     let _ = std.sync.Shared.release_mutex<FlowStore>(store)
 }

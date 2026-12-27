@@ -31,8 +31,7 @@ priv fn auth_parse_basic(value: str) -> Option<str> {
     Option.Some { value: token.clone() }
 }
 
-pub fn auth_proxy_ok(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, headers: str) -> bool {
-    let creds: str = store_proxy_auth(store)
+pub fn auth_proxy_ok_creds(creds: str, headers: str) -> bool {
     if creds.len == 0u64 { return true }
     let expected: str = auth_token(creds)
     match header_lookup(headers, "proxy-authorization") {
@@ -42,6 +41,11 @@ pub fn auth_proxy_ok(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, headers:
         },
         Option.None => false,
     }
+}
+
+pub fn auth_proxy_ok(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, headers: str) -> bool {
+    let creds: str = store_proxy_auth(store)
+    auth_proxy_ok_creds(creds, headers)
 }
 
 pub fn auth_admin_ok(store: std.sync.Shared<std.sync.Mutex<FlowStore>>, headers: str, query_token: str) -> bool {

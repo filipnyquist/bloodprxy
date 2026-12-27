@@ -1,0 +1,297 @@
+/// Throughput and latency benchmark driver for a running bloodprxy server.
+///
+/// Starts a local HTTP/1.1 keep-alive origin, drives a fixed-duration closed-loop load through the
+/// proxy (or straight to the origin), and reports throughput and latency percentiles.
+namespace bloodprxy.bench
+
+const BENCH_USAGE: str = "Usage: bloodprxy-bench [OPTIONS]\n\n  --mode h1|h1-new|h1-origin|h2|h3  workload (default h1)\n  --proxy HOST:PORT                proxy listener (default 127.0.0.1:18080)\n  --h3-addr HOST:PORT              HTTP/3 UDP proxy listener (default 127.0.0.1:8443)\n  --h3-host NAME                   HTTP/3 leaf certificate host (default localhost)\n  --ca-pem PATH                    proxy CA certificate for HTTP/3 TLS verification\n  --concurrency N                  parallel connections/workers 1..64 (default 1)\n  --streams N                      HTTP/2 streams per connection (default 1)\n  --duration-ms N                  measured window in ms (default 3000)\n  --warmup-ms N                    warmup window in ms (default 500)\n  --response-bytes N               origin response body bytes (default 64)\n  --path PATH                      request path (default /bench)\n  --origin-workers N               origin handler slots 1..512 (default auto)\n  -h, --help                       show this help\n"
+
+@derive(Eq, Show)
+pub struct BenchOpts {
+    pub mode: str = "h1"
+    pub proxy: str = "127.0.0.1:18080"
+    pub concurrency: u64 = 1u64
+    pub streams: u64 = 1u64
+    pub duration_ms: u64 = 3000u64
+    pub warmup_ms: u64 = 500u64
+    pub response_bytes: u64 = 64u64
+    pub path: str = "/bench"
+    pub origin_workers: u64 = 0u64
+    pub h3_addr: str = "127.0.0.1:8443"
+    pub h3_host: str = "localhost"
+    pub ca_pem: str = ""
+}
+
+priv fn need_value(args: Vec<str>, i: u64, flag: str) -> Result<str, BenchError> {
+    if i + 1u64 >= args.len() { return Result.Err(BenchError.Msg { text: "${flag} needs a value" }) }
+    Result.Ok(args[i + 1u64].clone())
+}
+
+priv fn parse_flag_u64(label: str, raw: str) -> Result<u64, BenchError> {
+    match parse_u64_opt(raw) {
+        Option.Some { value: v } => Result.Ok(v),
+        Option.None => Result.Err(BenchError.Msg { text: "${label} must be a non-negative integer" }),
+    }
+}
+
+pub fn parse_opts(args: Vec<str>) -> Result<BenchOpts, BenchError> {
+    let opts: BenchOpts = BenchOpts {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let flag: str = args[i].clone()
+        if flag == "--help" || flag == "-h" {
+            return Result.Ok { value: opts }
+        } else if flag == "--mode" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => { opts.mode = v; i += 2u64 }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--proxy" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => { opts.proxy = v; i += 2u64 }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--h3-addr" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => { opts.h3_addr = v; i += 2u64 }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--h3-host" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => { opts.h3_host = v; i += 2u64 }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--ca-pem" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => { opts.ca_pem = v; i += 2u64 }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--path" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => { opts.path = v; i += 2u64 }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--concurrency" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => match parse_flag_u64("--concurrency", v.clone()) {
+                    Result.Ok { value: n } => { opts.concurrency = n; i += 2u64 }
+                    Result.Err { error: e } => return Result.Err(e),
+                }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--streams" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => match parse_flag_u64("--streams", v.clone()) {
+                    Result.Ok { value: n } => { opts.streams = n; i += 2u64 }
+                    Result.Err { error: e } => return Result.Err(e),
+                }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--duration-ms" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => match parse_flag_u64("--duration-ms", v.clone()) {
+                    Result.Ok { value: n } => { opts.duration_ms = n; i += 2u64 }
+                    Result.Err { error: e } => return Result.Err(e),
+                }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--warmup-ms" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => match parse_flag_u64("--warmup-ms", v.clone()) {
+                    Result.Ok { value: n } => { opts.warmup_ms = n; i += 2u64 }
+                    Result.Err { error: e } => return Result.Err(e),
+                }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--response-bytes" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => match parse_flag_u64("--response-bytes", v.clone()) {
+                    Result.Ok { value: n } => { opts.response_bytes = n; i += 2u64 }
+                    Result.Err { error: e } => return Result.Err(e),
+                }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else if flag == "--origin-workers" {
+            match need_value(args, i, flag) {
+                Result.Ok { value: v } => match parse_flag_u64("--origin-workers", v.clone()) {
+                    Result.Ok { value: n } => { opts.origin_workers = n; i += 2u64 }
+                    Result.Err { error: e } => return Result.Err(e),
+                }
+                Result.Err { error: e } => return Result.Err(e),
+            }
+        } else {
+            return Result.Err(BenchError.Msg { text: "unknown option '${flag}' (try --help)" })
+        }
+    }
+    if opts.mode != "h1" && opts.mode != "h1-new" && opts.mode != "h1-origin" && opts.mode != "h2" && opts.mode != "h3" {
+        return Result.Err(BenchError.Msg { text: "unsupported --mode '${opts.mode}'" })
+    }
+    if opts.concurrency < 1u64 || opts.concurrency > 64u64 {
+        return Result.Err(BenchError.Msg { text: "--concurrency must be between 1 and 64" })
+    }
+    if opts.streams < 1u64 || opts.streams > 64u64 {
+        return Result.Err(BenchError.Msg { text: "--streams must be between 1 and 64" })
+    }
+    if opts.duration_ms < 1u64 {
+        return Result.Err(BenchError.Msg { text: "--duration-ms must be at least 1" })
+    }
+    if opts.origin_workers > 512u64 {
+        return Result.Err(BenchError.Msg { text: "--origin-workers must be between 0 and 512" })
+    }
+    if opts.mode == "h3" && opts.ca_pem.len == 0u64 {
+        return Result.Err(BenchError.Msg { text: "--mode h3 requires --ca-pem PATH" })
+    }
+    Result.Ok { value: opts }
+}
+
+pub fn pct_ns(sorted: [u64], pct: u64) -> u64 {
+    let n: u64 = sorted.len()
+    if n == 0u64 { return 0u64 }
+    let idx: u64 = ((n - 1u64) * pct) / 100u64
+    sorted[idx]
+}
+
+priv fn emit_result(opts: BenchOpts, requests: u64, errors: u64, bytes: u64, elapsed_ns: u64, samples: [u64], errmsg: str) -> () needs { std.sys.Stdio } {
+    let secs: f64 = if elapsed_ns == 0u64 { 0.000001f64 } else { elapsed_ns.to_f64() / 1_000_000_000.0f64 }
+    let rps: f64 = requests.to_f64() / secs
+    let mibps: f64 = (bytes.to_f64() / 1_048_576.0f64) / secs
+    let p50: str = std.text.fmt_f64_fixed(pct_ns(samples, 50u64).to_f64() / 1000.0f64, 2u64)
+    let p90: str = std.text.fmt_f64_fixed(pct_ns(samples, 90u64).to_f64() / 1000.0f64, 2u64)
+    let p99: str = std.text.fmt_f64_fixed(pct_ns(samples, 99u64).to_f64() / 1000.0f64, 2u64)
+    let pmax: str = std.text.fmt_f64_fixed(pct_ns(samples, 100u64).to_f64() / 1000.0f64, 2u64)
+    let err_json: str = std.json.encode<str>(errmsg)
+    let line: str = "RESULT mode=${opts.mode} concurrency=${opts.concurrency} streams=${opts.streams} response_bytes=${opts.response_bytes} duration_ms=${opts.duration_ms} requests=${requests} errors=${errors} rps=${std.text.fmt_f64_fixed(rps, 2u64)} mibps=${std.text.fmt_f64_fixed(mibps, 2u64)} p50_us=${p50} p90_us=${p90} p99_us=${p99} max_us=${pmax} error=${err_json}\n"
+    try {
+        std.sys.Stdio.write_out(line)?
+    } catch {
+        e => std.sys.Stdio.eprintln(std.text.show(e)),
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, std.sys.Dns, std.sys.TlsRoots, std.os.Libc, quic.Native } fails { BenchError } {
+    let opts: BenchOpts = match parse_opts(args) {
+        Result.Ok { value: o } => move o,
+        Result.Err { error: e } => fail e,
+    }
+    if opts.mode == "h1-origin" && opts.proxy == "127.0.0.1:18080" {
+        // The proxy field is unused in direct mode.
+    }
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 1024i32 })?
+    } catch {
+        e => fail bench_err(e)
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let origin_port: u16 = try {
+        std.sys.Net.local_port(listener)?
+    } catch {
+        e => fail bench_err(e)
+    }
+    let listener_raw: i32 = listener.borrow().raw_fd()
+    let proxy_mode: bool = opts.mode != "h1-origin"
+    let listen_addr: str = if proxy_mode { opts.proxy.clone() } else { "127.0.0.1:${origin_port}" }
+    let new_conn: bool = opts.mode == "h1-new"
+    let origin_slots: u64 = if opts.origin_workers > 0u64 {
+        opts.origin_workers
+    } else if opts.mode == "h2" {
+        let want: u64 = opts.concurrency * opts.streams
+        if want > 512u64 { 512u64 } else if want < 1u64 { 1u64 } else { want }
+    } else if opts.mode == "h3" {
+        opts.concurrency
+    } else {
+        opts.concurrency
+    }
+
+    let ch: std.sync.Channel<NetConn> = std.sync.Channel.new<NetConn>(4096u64)
+    let sink: std.sync.Sink<NetConn> = ch.sink()
+    let sink_box: std.sync.Shared<std.sync.Mutex<std.sync.Sink<NetConn>>> = std.sync.Shared.new_mutex<std.sync.Sink<NetConn>>(sink)
+    let stop: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+    let authority: str = "127.0.0.1:${origin_port}"
+    let warmup_ns: u64 = opts.warmup_ms * 1_000_000u64
+    let duration_ns: u64 = opts.duration_ms * 1_000_000u64
+
+    let results: Vec<WorkerStats> = scope {
+        let acceptor = fork { origin_accept_loop(listener_raw, stop.share(), sink_box.share(), opts.response_bytes) };
+        let pool = fork { origin_workers(ch, opts.response_bytes, origin_slots, stop.share()) };
+        let warmup_end: u64 = std.perf.now_ns() + warmup_ns
+        let deadline: u64 = warmup_end + duration_ns
+        let mode: str = opts.mode.clone()
+        let assigned: Vec<WorkerStats> = if mode == "h3" {
+            std.tasks.for_n_bounded<WorkerStats>(opts.concurrency, opts.concurrency, |i: u64| -> WorkerStats {
+                h3_worker(i, opts.h3_addr.clone(), opts.h3_host.clone(), opts.ca_pem.clone(), authority.clone(), opts.path.clone(), opts.response_bytes, warmup_end, deadline)
+            })
+        } else if mode == "h2" {
+            std.tasks.for_n_bounded<WorkerStats>(opts.concurrency, opts.concurrency, |i: u64| -> WorkerStats {
+                h2_worker(i, listen_addr.clone(), authority.clone(), opts.path.clone(), opts.streams, warmup_end, deadline)
+            })
+        } else {
+            std.tasks.for_n_bounded<WorkerStats>(opts.concurrency, opts.concurrency, |i: u64| -> WorkerStats {
+                h1_keepalive_worker(i, proxy_mode, listen_addr.clone(), origin_port, opts.path.clone(), new_conn, warmup_end, deadline)
+            })
+        }
+        std.sync.Shared.with_mutex<u32, ()>(stop, |mut flag: u32| { flag = 1u32 })
+        let _ = acceptor.join()
+        origin_release_sink_box(move sink_box)
+        let _ = pool.join()
+        std.sync.Shared.release_mutex<u32>(move stop)
+        std.sync.Channel.close_drain<NetConn>(move ch, |move c: NetConn| { c.close() })
+        assigned
+    }
+
+    let samples: Vec<u64> = []
+    let errors: u64 = 0u64
+    let bytes: u64 = 0u64
+    let errmsg: str = ""
+    let max_end: u64 = 0u64
+    for w in results {
+        errors += w.errors
+        bytes += w.bytes
+        if errmsg.len == 0u64 && w.error_message.len > 0u64 { errmsg = w.error_message.clone() }
+        if w.end_ns > max_end { max_end = w.end_ns }
+        for s in w.samples {
+            samples.push(s)
+        }
+    }
+    samples.sort()
+    let requests: u64 = samples.len()
+    let start_ns: u64 = std.perf.now_ns()
+    // The measured window is the configured duration; workers stop at the shared deadline.
+    let _ = start_ns
+    let elapsed: u64 = duration_ns
+    emit_result(opts, requests, errors, bytes, elapsed, samples.view_of(), errmsg)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.Random.Live,
+        std.sys.SystemStdio,
+        std.sys.Net.Live,
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks,
+        std.os.Libc,
+        quic.Native,
+    } {
+        let args: Vec<str> = std.os.args()
+        if args.contains("--help") || args.contains("-h") {
+            try {
+                std.sys.Stdio.write_out(BENCH_USAGE)?
+            } catch {
+                e => std.sys.Stdio.eprintln(std.text.show(e)),
+            }
+            return 0u8
+        }
+        match try { run(args)? } {
+            Result.Ok { value: code } => code,
+            Result.Err { error: e } => {
+                std.sys.Stdio.eprintln("bloodprxy-bench: ${std.text.show(e)}")
+                1u8
+            }
+        }
+    }
+}

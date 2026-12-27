@@ -224,3 +224,24 @@ fallbacks for older libngtcp2. Add a CI job that builds `pkg/quic/` against the 
 
 **Tests:** build `quic_shim.c` against the oldest supported distro libngtcp2 headers in CI, and
 an endpoint loopback test to confirm the fallback paths behave the same.
+
+## Candidate 13 — `std.tasks.for_n_unordered` caps blocking worker concurrency at 64
+
+**Where:** `std/tasks.blood` (`PAR_MAX_RUNS = 64`, `for_n_unordered`, `parallel_for`).
+
+**Problem:** `for_n_unordered(n, max_concurrency, f)` clamps the number of workers to 64. For
+side-effecting blocking work where each `f(i)` loops for the lifetime of a connection (proxy
+handler slots, tunnel workers) or runs a full-duration benchmark worker, indices beyond 64 are
+never started until an earlier worker returns. That silently caps `--h1-handlers 128` to 64
+effective slots per proxy worker and makes a benchmark with 128 concurrent origin connections hang
+unless callers manually split workers into nested groups of 64. The same ceiling applies to
+`parallel_for` and `for_n_bounded` when closures are long-lived rather than short per-index tasks.
+
+**Suggested API:** expose the 64-run ceiling in the docs/signature (for example a
+`for_n_unordered_with_limit` or an error when `max_concurrency > PAR_MAX_RUNS`), or let the
+scheduler create blocking OS workers beyond 64 for blocking/`from` closures. At minimum document
+that long-lived blocking `f(i)` callers must partition `n` into groups of at most 64.
+
+**Tests:** run 80 blocking workers that each wait on a barrier/channel and assert all 80 enter
+concurrently (or assert the documented grouped workaround), and a `bloodprxy`-style accept loop
+test with `--h1-handlers 128`.
