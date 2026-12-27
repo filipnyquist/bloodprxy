@@ -1186,7 +1186,7 @@ priv fn serve_h1_client_loop(
                         let (cb, body_out) = read_raw_request_body(cur2, true, 0u64, BUFFER_BODY_CAP)
                         match body_out {
                             RawBodyOutcome.Ok { raw: _, decoded, total: _, truncated } => {
-                                if truncated { (cb, Vec.new(), false, "chunked request body exceeds 16 MiB") }
+                                if truncated { (cb, Vec.new(), false, "chunked request body exceeds 100 MiB") }
                                 else { (cb, decoded, true, "") }
                             }
                             RawBodyOutcome.Error { message } => (cb, Vec.new(), false, message),

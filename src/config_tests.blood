@@ -75,3 +75,7 @@ test "worker split keeps proxy and admin workers alive at the minimum count" {
     let full: WorkerSplit = worker_split(64u64, false)
     assert full.exporter == 0u64 && full.admin == 5u64 && full.proxy == 59u64
 }
+
+test "buffered body cap allows 100 MiB responses" {
+    assert BUFFER_BODY_CAP == 104_857_600u64
+}

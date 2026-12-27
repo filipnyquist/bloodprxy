@@ -2,7 +2,10 @@
 namespace bloodprxy
 
 pub const CAPTURE_CAP: u64 = 262_144u64
-pub const BUFFER_BODY_CAP: u64 = 16_777_216u64
+/// Maximum body bytes buffered in memory for response body rewrites, interception, paused
+/// HTTP/2 streams, h2c conversion, and HTTP/3 forwarding (100 MiB). Transparent streaming
+/// paths relay larger bodies without buffering the full payload.
+pub const BUFFER_BODY_CAP: u64 = 104_857_600u64
 
 @derive(Eq, Show)
 pub enum BodyOutcome {

@@ -975,7 +975,7 @@ priv fn h2_process_stream(
         return (s, false)
     }
     if item.truncated {
-        let msg: str = "request body exceeds 16 MiB HTTP/2 limit"
+        let msg: str = "request body exceeds 100 MiB HTTP/2 limit"
         let body: Vec<u8> = std.bytes.of_str("${msg}\n")
         let (s1, _ok, pump) = h2_reply_buffered(s, mut pending, mut ready, cap, stream, 413u16, "Content-Type: text/plain\r\n", body)
         flow.status = 413u16
@@ -4385,7 +4385,7 @@ priv fn h2_pool_step_event(
                         let cur_len: u64 = streams[idx].wait_body.len()
                         if cur_len + n > BUFFER_BODY_CAP {
                             let sr: H2Session = sess2.reset_stream(uid, http.H2Code.Cancel)
-                            let dsx: H2Session = h2_pool_finish_stream(ds, mut streams, idx, "intercepted response body exceeds 16 MiB", true, ctx)
+                            let dsx: H2Session = h2_pool_finish_stream(ds, mut streams, idx, "intercepted response body exceeds 100 MiB", true, ctx)
                             return (dsx, sr)
                         }
                         streams[idx].wait_body.push_bytes(bytes)
@@ -4798,7 +4798,7 @@ priv fn h2_start_fast(
         return (s, H2StartOut.Stopped { pool: pool, h1pool: h1pool, stop: false })
     }
     if item.truncated {
-        return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 413u16, "request body exceeds 16 MiB HTTP/2 limit", move flow, move pool, move h1pool)
+        return h2_fast_error(s, mut pending, mut ready, cap, sid, ctx, 413u16, "request body exceeds 100 MiB HTTP/2 limit", move flow, move pool, move h1pool)
     }
     if !secured && !auth_proxy_ok(ctx.store, hdrs0) {
         let msg: str = "proxy authentication required"

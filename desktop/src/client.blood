@@ -142,7 +142,7 @@ pub fn http_request(
         }
     }
     let acc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
-    let max_bytes: u64 = 16_777_216u64
+    let max_bytes: u64 = 104_857_600u64
     let mut_ok: bool = true
     let mut_err: str = ""
     let done_buf: std.bytes.Bytes = loop (buf: std.bytes.Bytes = acc) {
@@ -156,7 +156,7 @@ pub fn http_request(
                 if n == 0u64 { break buf }
                 if buf.len() > max_bytes {
                     mut_ok = false
-                    mut_err = "response exceeds 16 MiB"
+                    mut_err = "response exceeds 100 MiB"
                     break buf
                 }
                 continue(buf)

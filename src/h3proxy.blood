@@ -434,7 +434,7 @@ pub fn h3_proxy_serve(move server: http.h3.Server, ctx: ProxyCtx, max_requests: 
                             req.body_len += n
                             if fin {
                                 let out: H3ResponseOut = if req.too_large {
-                                    h3_simple_response(413u16, "request body exceeds 16 MiB HTTP/3 limit\n")
+                                    h3_simple_response(413u16, "request body exceeds 100 MiB HTTP/3 limit\n")
                                 } else {
                                     h3_exchange(ctx, move req)
                                 }
@@ -453,7 +453,7 @@ pub fn h3_proxy_serve(move server: http.h3.Server, ctx: ProxyCtx, max_requests: 
                     match pending.remove(key) {
                         Option.Some { value: req } => {
                             let out: H3ResponseOut = if req.too_large {
-                                h3_simple_response(413u16, "request body exceeds 16 MiB HTTP/3 limit\n")
+                                h3_simple_response(413u16, "request body exceeds 100 MiB HTTP/3 limit\n")
                             } else {
                                 h3_exchange(ctx, req)
                             }
