@@ -35,6 +35,7 @@ pub fn ws_intercept_feed(
     store: std.sync.Shared<std.sync.Mutex<FlowStore>>,
     host: str,
     path: str,
+    tag: str,
     mut log: str,
     mut frames: u64,
 ) -> WsFeedOut needs { std.sys.Clock, std.sys.Net, std.sys.Random } {
@@ -104,6 +105,7 @@ pub fn ws_intercept_feed(
                     headers: headers,
                     body: std.text.from_utf8_lossy(frame.payload.view_of()),
                     body_b64: std.enc.base64_str(frame.payload.view_of(), std.enc.Base64.Standard),
+                    tag: tag.clone(),
                     created_ms: now_ms(),
                 }
                 let iid: u64 = store_intercept_create(store, item)

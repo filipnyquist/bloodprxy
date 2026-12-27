@@ -1028,6 +1028,7 @@ priv fn h2_process_stream(
             status: 0u16,
             headers: hdrs.clone(),
             body: body_text.clone(),
+            tag: flow.tag.clone(),
             created_ms: now_ms(),
         }
         let iid: u64 = store_intercept_create(ctx.store, item_i)
@@ -1173,6 +1174,7 @@ priv fn h2_process_stream(
                                                 status: final_status,
                                                 headers: mut_final_headers.clone(),
                                                 body: mut_final_body.clone(),
+                                                tag: flow.tag.clone(),
                                                 created_ms: now_ms(),
                                             }
                                             let iid: u64 = store_intercept_create(ctx.store, item_i)
@@ -2400,6 +2402,7 @@ priv fn h2_reply_rules_buffered(
             status: final_status,
             headers: mut_final_headers.clone(),
             body: mut_final_body.clone(),
+            tag: flow.tag.clone(),
             created_ms: now_ms(),
         }
         let iid: u64 = store_intercept_create(ctx.store, item_i)
@@ -2582,7 +2585,7 @@ priv fn h2_tunnel_event(
                 let s2: H2Session = s.release_capacity(sid, n)
                 flow.req_body_len += n
                 if is_ws {
-                    let wr: WsFeedOut = ws_intercept_feed(true, bytes.view_of(), mut cbuf, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut ws_frames)
+                    let wr: WsFeedOut = ws_intercept_feed(true, bytes.view_of(), mut cbuf, ctx.store, flow.host.clone(), flow.path.clone(), flow.tag.clone(), mut flow.resp_body, mut ws_frames)
                     let fwd: Vec<u8> = wr.forward
                     if fwd.len() == 0u64 { return (s2, upstream, true) }
                     let (up2, wf) = upstream.write(fwd.view_of())
@@ -2724,7 +2727,7 @@ priv fn h2_tunnel_relay(
                             let n2: u64 = bytes.len()
                             flow.resp_body_len += n2
                             if is_ws {
-                                let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut wframes)
+                                let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, flow.host.clone(), flow.path.clone(), flow.tag.clone(), mut flow.resp_body, mut wframes)
                                 let fwd: Vec<u8> = wr.forward
                                 if fwd.len() == 0u64 {
                                     continue(ss, up2, true, false, cb, ub, wframes)
@@ -3021,6 +3024,7 @@ priv fn h2_streaming_intercept_h1(
             status: final_status,
             headers: mut_headers.clone(),
             body: "",
+            tag: flow.tag.clone(),
             created_ms: now_ms(),
         }
         let iid: u64 = store_intercept_create(ctx.store, item_i)
@@ -3136,6 +3140,7 @@ priv fn h2_up_stream_headers(
             status: final_status,
             headers: mut_headers.clone(),
             body: "",
+            tag: flow.tag.clone(),
             created_ms: now_ms(),
         }
         let iid: u64 = store_intercept_create(ctx.store, item_i)
@@ -3218,7 +3223,7 @@ priv fn h2_h2_tunnel_client_event(
                 let n: u64 = bytes.len()
                 let d2: H2Session = d.release_capacity(dsid, n)
                 flow.req_body_len += n
-                let wr: WsFeedOut = ws_intercept_feed(true, bytes.view_of(), mut cb, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut wframes)
+                let wr: WsFeedOut = ws_intercept_feed(true, bytes.view_of(), mut cb, ctx.store, flow.host.clone(), flow.path.clone(), flow.tag.clone(), mut flow.resp_body, mut wframes)
                 let fwd: Vec<u8> = wr.forward
                 if fwd.len() == 0u64 && !end_stream {
                     return (d2, up, true)
@@ -3435,7 +3440,7 @@ priv fn h2_tunnel_relay_h2_up(
                                         let n: u64 = bytes.len()
                                         let u3: H2Session = u2.release_capacity(usid, n)
                                         flow.resp_body_len += n
-                                        let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut wframes)
+                                        let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, flow.host.clone(), flow.path.clone(), flow.tag.clone(), mut flow.resp_body, mut wframes)
                                         let fwd: Vec<u8> = wr.forward
                                         if fwd.len() == 0u64 && !end_stream {
                                             continue(dd, u3, true, false, cb, ub, wframes)
@@ -3518,7 +3523,7 @@ priv fn h2_tunnel_relay_h2_up(
                                         let n: u64 = bytes.len()
                                         let u3: H2Session = u2.release_capacity(usid, n)
                                         flow.resp_body_len += n
-                                        let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, flow.host.clone(), flow.path.clone(), mut flow.resp_body, mut wframes)
+                                        let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, flow.host.clone(), flow.path.clone(), flow.tag.clone(), mut flow.resp_body, mut wframes)
                                         let fwd: Vec<u8> = wr.forward
                                         if fwd.len() == 0u64 && !end_stream {
                                             continue(dd, u3, true, false, cb, ub, wframes)
@@ -3814,6 +3819,7 @@ priv fn h2_active_step(
                                 status: rstatus,
                                 headers: rheaders.clone(),
                                 body: "",
+                                tag: flow.tag.clone(),
                                 created_ms: now_ms(),
                             }
                             let iid: u64 = store_intercept_create(ctx.store, item_i)
@@ -4336,6 +4342,7 @@ priv fn h2_pool_step_event(
                                         status: rstatus,
                                         headers: rheaders.clone(),
                                         body: "",
+                                        tag: streams[idx].flow.tag.clone(),
                                         created_ms: now_ms(),
                                     }
                                     let iid: u64 = store_intercept_create(ctx.store, item_i)
@@ -4862,6 +4869,7 @@ priv fn h2_start_fast(
             status: 0u16,
             headers: hdrs.clone(),
             body: body_text.clone(),
+            tag: flow.tag.clone(),
             created_ms: now_ms(),
         }
         let iid: u64 = store_intercept_create(ctx.store, item_i)

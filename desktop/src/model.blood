@@ -104,6 +104,7 @@ pub struct InterceptItemView {
     pub body_b64: str = ""
     pub resolved: bool = false
     pub created_ms: u64 = 0u64
+    pub tag: str = ""
 }
 
 @derive(std.Json)

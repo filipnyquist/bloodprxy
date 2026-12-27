@@ -457,6 +457,7 @@ priv fn respond_buffered(
                     status: final_status,
                     headers: final_headers.clone(),
                     body: final_body.clone(),
+                    tag: f.tag.clone(),
                     created_ms: now_ms(),
                 }
                 let iid: u64 = store_intercept_create(ctx.store, item)
@@ -535,6 +536,7 @@ priv fn respond_streaming_intercept(
             status: final_status,
             headers: mut_headers.clone(),
             body: "",
+            tag: f.tag.clone(),
             created_ms: now_ms(),
         }
         let iid: u64 = store_intercept_create(ctx.store, item)
@@ -730,6 +732,7 @@ pub fn exchange_http(
             status: 0u16,
             headers: hdrs.clone(),
             body: body_text.clone(),
+            tag: flow.tag.clone(),
             created_ms: now_ms(),
         }
         let iid: u64 = store_intercept_create(ctx.store, item)
@@ -804,7 +807,7 @@ pub fn exchange_http(
                                         finish_flow(ctx, flow)
                                     }
                                     _ => {
-                                        let tr: TunnelResult = relay_tunnel(c2, upstream, is_ws, ctx, host, target)
+                                        let tr: TunnelResult = relay_tunnel(c2, upstream, is_ws, ctx, host, target, flow.tag.clone())
                                         flow.kind = "ws"
                                         flow.resp_body = tr.frames.clone()
                                         flow.resp_body_len = tr.client_bytes + tr.upstream_bytes
@@ -999,7 +1002,7 @@ priv fn handle_connect(
                         return finish_flow(ctx, flow)
                     }
                     _ => {
-                        let tr: TunnelResult = relay_tunnel(c2, upstream, false, ctx, auth.host, "")
+                        let tr: TunnelResult = relay_tunnel(c2, upstream, false, ctx, auth.host, "", flow.tag.clone())
                         flow.status = 200u16
                         flow.resp_body_len = tr.client_bytes + tr.upstream_bytes
                         flow.error = tr.error.clone()

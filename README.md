@@ -87,7 +87,7 @@ blood build bloodprxy.desktop.main -o /tmp/bloodprxy-desktop
 - **HTTP/3 QUIC:** opt-in UDP forward-proxy listener terminating QUIC/TLS with a CA leaf, forwarding to HTTP/1.1 origins with capture, rules, and interception.
 - **Rules, interception, replay:** host/method/path-scoped header/status/body rules; pause and edit requests, responses, and WebSocket frames (including concurrent H2 streams); replay any flow with method/path/headers/body overrides.
 - **Streaming and capture:** SSE (`kind=sse`), WebSocket frame relay/capture (`kind=ws`), chunked bodies, MCP-aware JSON-RPC detection, JSONL history, and HAR 1.2 export. Captures retain 256 KiB per direction; buffered bodies (rewrites/interception/HTTP/3) allow 100 MiB.
-- **Agent & tool tagging:** Basic-auth usernames tag captured flows (`username:pass@proxy`), with sidebar agent filters, row badges, filter chips, MCP `tag` filtering, HAR/JSONL/ClickHouse export, and inherited tags on replay.
+- **Agent & tool tagging:** Basic-auth usernames tag captured flows (`username:pass@proxy`), with sidebar agent filters, row badges, filter chips, paused intercept-item tags, MCP `tag` filtering, HAR/JSONL/ClickHouse export, and inherited tags on replay.
 - **Interfaces and export:** dark Burp/Caido-inspired web console with HTTP History, Intercept, Repeater, Rules, Scope, MCP, and Settings; native desktop addon with agent filters and Request/Response/Replay tabs; admin REST/SSE API; stateless MCP `2026-07-28` at `POST /mcp` plus `mcp-stdio`; async batched ClickHouse export via bloodhouse; optional proxy/admin Basic auth and upstream proxy chaining; `ca init|show|mint`.
 
 ## Docs and layout

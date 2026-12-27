@@ -422,7 +422,7 @@ pub fn ws_feed(
 }
 
 /// Bidirectional raw tunnel relay (CONNECT passthrough and WebSocket/upgrade).
-pub fn relay_tunnel(move client: BufRead, move upstream: BufRead, is_ws: bool, ctx: ProxyCtx, host: str, path: str) -> TunnelResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
+pub fn relay_tunnel(move client: BufRead, move upstream: BufRead, is_ws: bool, ctx: ProxyCtx, host: str, path: str, tag: str) -> TunnelResult needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random } {
     let cfd: i32 = client.fd()
     let ufd: i32 = upstream.fd()
     let poller_opt: Option<std.sys.Poller> = try {
@@ -476,7 +476,7 @@ pub fn relay_tunnel(move client: BufRead, move upstream: BufRead, is_ws: bool, c
                         IoFlow.Data { bytes } => {
                             let n2: u64 = bytes.len()
                             if is_ws {
-                                let wr: WsFeedOut = ws_intercept_feed(true, bytes.view_of(), mut cb, ctx.store, host, path, mut log, mut frames)
+                                let wr: WsFeedOut = ws_intercept_feed(true, bytes.view_of(), mut cb, ctx.store, host, path, tag, mut log, mut frames)
                                 let fwd: Vec<u8> = wr.forward
                                 if fwd.len() == 0u64 {
                                     continue(next_c, u, cb, ub, ctot + n2, utot, log, frames)
@@ -505,7 +505,7 @@ pub fn relay_tunnel(move client: BufRead, move upstream: BufRead, is_ws: bool, c
                         IoFlow.Data { bytes } => {
                             let n2: u64 = bytes.len()
                             if is_ws {
-                                let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, host, path, mut log, mut frames)
+                                let wr: WsFeedOut = ws_intercept_feed(false, bytes.view_of(), mut ub, ctx.store, host, path, tag, mut log, mut frames)
                                 let fwd: Vec<u8> = wr.forward
                                 if fwd.len() == 0u64 {
                                     continue(c, next_u, cb, ub, ctot, utot + n2, log, frames)

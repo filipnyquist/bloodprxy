@@ -621,6 +621,9 @@ priv fn draw_intercept(s: AppState, mut v: ui.View<Msg>) {
                                 v.row("line1", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
                                     v.text_box("phase", it.phase.clone(), .Hug, .Hug, text_style(mut v, COL_ACCENT2, 9.5, ui.FACE_BOLD))
                                     v.text_box("m", it.method.clone(), .Hug, .Hug, text_style(mut v, method_rgb(it.method.clone()), 10.0, ui.FACE_BOLD))
+                                    if it.tag.len > 0u64 {
+                                        v.text_box("tag", it.tag.clone(), .Hug, .Hug, text_style(mut v, COL_TEAL, 9.5, ui.FACE_MONO))
+                                    }
                                     v.text_box("id", "#${it.id}", .Fill, .Hug, text_style(mut v, COL_FAINT, 9.5, ui.FACE_MONO))
                                 }
                                 v.text_box("host", it.host.clone(), .Fill, .Hug, text_style(mut v, COL_MUTED, 10.5, ui.FACE_REGULAR))
@@ -658,6 +661,7 @@ priv fn draw_intercept_detail(s: AppState, mut v: ui.View<Msg>) {
                 v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
                     draw_pill(mut v, "phase_pill", it.phase.clone(), COL_ACCENT2)
                     v.text_box("method", it.method.clone(), .Hug, .Hug, text_style(mut v, method_rgb(it.method.clone()), 11.5, ui.FACE_BOLD))
+                    if it.tag.len > 0u64 { draw_pill(mut v, "tag_pill", it.tag.clone(), COL_TEAL) }
                     v.text_box("url", "${it.host}${it.path}", .Fill, .Hug, text_style(mut v, COL_TEXT, 11.5, ui.FACE_MEDIUM))
                     v.text_box("id", "#${it.id}", .Hug, .Hug, text_style(mut v, COL_FAINT, 9.5, ui.FACE_MONO))
                 }

@@ -185,6 +185,7 @@ pub struct InterceptItem {
     pub edit_headers: str = ""
     pub edit_body: str = ""
     pub created_ms: u64 = 0u64
+    pub tag: str = ""
 }
 
 pub fn intercept_item_clone(i: InterceptItem) -> InterceptItem {
@@ -203,6 +204,7 @@ pub fn intercept_item_clone(i: InterceptItem) -> InterceptItem {
         edit_headers: i.edit_headers.clone(),
         edit_body: i.edit_body.clone(),
         created_ms: i.created_ms,
+        tag: i.tag.clone(),
     }
 }
 

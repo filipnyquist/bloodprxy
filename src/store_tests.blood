@@ -82,10 +82,11 @@ test "intercept queue pauses and resolves edited headers and body" {
     assert !store_intercept_enabled(store, "response")
     let id: u64 = store_intercept_create(store, InterceptItem {
         phase: "request", method: "POST", host: "h.test", path: "/p",
-        headers: "Host: h.test\r\n", body: "old",
+        headers: "Host: h.test\r\n", body: "old", tag: "claude-code",
     })
     assert store_intercept_poll(store, id) is Option.None
-    assert store_intercept_list_json(store).contains("h.test")
+    let listed: str = store_intercept_list_json(store)
+    assert listed.contains("h.test") && listed.contains("\"tag\":\"claude-code\"")
     assert store_intercept_resolve(store, id, "edit", "Host: h.test\r\nX: 1\r\n", "new")
     let res: Option<InterceptResolution> = store_intercept_poll(store, id)
     let r: InterceptResolution = match res {

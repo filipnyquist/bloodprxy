@@ -194,6 +194,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
             status: 0u16,
             headers: mut_hdrs.clone(),
             body: mut_body_text.clone(),
+            tag: flow.tag.clone(),
             created_ms: now_ms(),
         }
         let iid: u64 = store_intercept_create(ctx.store, item)
@@ -303,6 +304,7 @@ priv fn h3_exchange(ctx: ProxyCtx, move req: H3PendingReq) -> H3ResponseOut need
                             status: mut_status,
                             headers: mut_headers.clone(),
                             body: std.text.from_utf8_lossy(mut_resp_body.view_of()),
+                            tag: flow.tag.clone(),
                             created_ms: now_ms(),
                         }
                         let iid: u64 = store_intercept_create(ctx.store, item)

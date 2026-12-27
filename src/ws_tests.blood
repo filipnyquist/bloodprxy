@@ -20,7 +20,7 @@ test "WebSocket frame feed forwards raw bytes and logs frames when interception 
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         let log: str = ""
         let frames: u64 = 0u64
-        let out: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf, store, "h.test", "/ws", mut log, mut frames)
+        let out: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf, store, "h.test", "/ws", "claude-code", mut log, mut frames)
         assert out.dropped == 0u64
         assert out.forward.len() == frame.len()
         assert frames == 1u64
@@ -40,7 +40,7 @@ test "WebSocket frame interception edits and drops frames for selected direction
         let frames: u64 = 0u64
         scope {
             let resolver = fork { ws_test_resolve(store, "edit", "world") }
-            let out: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf, store, "h.test", "/ws", mut log, mut frames)
+            let out: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf, store, "h.test", "/ws", "claude-code", mut log, mut frames)
             let _ = resolver.join()
             assert out.dropped == 0u64 && out.forward.len() > 0u64
             let dec: http.WsDecoded = http.ws_decode_frame(out.forward.view_of(), 4096u64)
@@ -59,7 +59,7 @@ test "WebSocket frame interception edits and drops frames for selected direction
         let frames2: u64 = 0u64
         scope {
             let resolver = fork { ws_test_resolve(store2, "drop", "") }
-            let out2: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf2, store2, "h.test", "/ws", mut log2, mut frames2)
+            let out2: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf2, store2, "h.test", "/ws", "claude-code", mut log2, mut frames2)
             let _ = resolver.join()
             assert out2.dropped == 1u64 && out2.forward.len() == 0u64
             assert log2.contains("[dropped]")
@@ -81,7 +81,7 @@ test "WebSocket frame interception supports binary-safe base64 edits" {
         let b64: str = std.enc.base64_str(raw_edit.view_of(), std.enc.Base64.Standard)
         scope {
             let resolver = fork { ws_test_resolve(store, "edit_b64", b64.clone()) }
-            let out: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf, store, "h.test", "/ws", mut log, mut frames)
+            let out: WsFeedOut = ws_intercept_feed(true, frame.view_of(), mut buf, store, "h.test", "/ws", "claude-code", mut log, mut frames)
             let _ = resolver.join()
             assert out.dropped == 0u64 && out.forward.len() > 0u64
             assert log.contains("[edited -> 7 bytes]")
