@@ -21,7 +21,7 @@ Loopback release build on 28 logical CPUs: **298k RPS** HTTP/1.1 keep-alive at 6
 
 ## Quick start
 
-Requires Blood 0.0.22+, Clang 16+, and the `pkg/http/h3` native QUIC stack (`libngtcp2` 1.25+, `libngtcp2_crypto_ossl`, OpenSSL 3.5+ headers/libraries). The proxy binary links these even without `--h3-addr`.
+Requires Blood 0.0.25+, Clang 16+, and the `pkg/http/h3` native QUIC stack (`libngtcp2` 1.25+, `libngtcp2_crypto_ossl`, OpenSSL 3.5+ headers/libraries). The proxy binary links these even without `--h3-addr`.
 
 ```sh
 blood pkg lock

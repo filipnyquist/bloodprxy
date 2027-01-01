@@ -12,7 +12,7 @@ and bottleneck notes live in [`../docs/benchmarks.md`](../docs/benchmarks.md).
 ## Build
 
 The benchmark package uses the same toolchain and native HTTP/3 prerequisites as the root package
-(Blood 0.0.22+, Clang, `libngtcp2` 1.25+, OpenSSL 3.5+):
+(Blood 0.0.25+, Clang, `libngtcp2` 1.25+, OpenSSL 3.5+):
 
 ```sh
 cd bench

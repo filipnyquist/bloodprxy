@@ -12,7 +12,8 @@ comparisons and regression hunting, not as a capacity guarantee.
 
 - Host: Linux `7.0.0-43-generic` x86_64, 28 logical CPUs, 61 GiB RAM.
 - Data directory on `/tmp` (tmpfs).
-- Blood 0.0.22, release build (`blood build ... --release`).
+- Blood 0.0.22, release build (`blood build ... --release`). The package now tracks Blood 0.0.25;
+  these numbers were recorded on 0.0.22.
 - Each result: 500 ms warmup then a 1500 ms measured closed-loop window; `bloodprxy` and the
   benchmark harness run on loopback; no ClickHouse export.
 - The harness starts a local keep-alive HTTP/1.1 origin and the load workers in one process. Its
